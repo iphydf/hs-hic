@@ -15,6 +15,8 @@ module Language.Hic.TypeSystem.Core.Base
     , lookupType
     , insert
     , foldArray
+    , arrayNullability
+    , declaredArray
     , vars
     , builtin
     , getTemplates
@@ -51,7 +53,6 @@ module Language.Hic.TypeSystem.Core.Base
     , stripAllWrappers
     , isPointerLike
     , getInnerType
-    , promoteNonnull
     , lookupMemberType
     , descrToTypeInfo
     , isVarArg
@@ -230,12 +231,43 @@ insert name ty = do
             State.modify . first $ Map.insert nameText ty
             return [TypeRef UnresolvedRef (fmap TIdName name) []]
 
+unVar :: TypeInfo p -> TypeInfo p
+unVar (Var _ ty) = ty
+unVar ty         = ty
+
+-- | Apply the nullability qualifier from an array declarator (e.g.,
+-- @x[_Nullable N]@) to a type.
+arrayNullability :: C.Nullability -> TypeInfo p -> TypeInfo p
+arrayNullability = \case
+    C.Nullable               -> Nullable
+    C.Nonnull                -> Nonnull
+    C.NullabilityUnspecified -> id
+
+-- | Apply the nullability from the outermost brackets of an array declarator
+-- (e.g., @x[_Nullable N]@). Unqualified arrays default to non-null in
+-- 'toFlat'.
+declaredArray :: [C.Node (Lexeme Text)] -> TypeInfo p -> TypeInfo p
+declaredArray dims = case dims of
+    Fix (C.DeclSpecArray n _) : _ -> arrayNullability n
+    []                            -> id
+    _ : _                         -> id
+
+-- | Build the 'Var' type for an array declarator from its dimension specs and
+-- element type, lifting any nullability qualifier from the outermost brackets
+-- (e.g., @x[_Nonnull N][M]@) to the whole array.
 foldArray :: Lexeme Text -> [[TypeInfo 'Global]] -> TypeInfo 'Global -> TypeInfo 'Global
-foldArray name arrs baseTy = Var (fmap TIdName name) (merge baseTy (concat arrs))
+foldArray name arrs baseTy = Var (fmap TIdName name) (outer (merge baseTy dims))
   where
-    merge ty (Array Nothing dims:xs) = merge (Array (Just ty) dims) xs
-    merge ty []                      = ty
-    merge ty xs                      = error (show (ty, xs))
+    dims = concat arrs
+    outer = case dims of
+        Nullable _ : _ -> Nullable
+        Nonnull _ : _  -> Nonnull
+        _              -> id
+    merge ty (Nullable d:xs)       = merge ty (d:xs)
+    merge ty (Nonnull d:xs)        = merge ty (d:xs)
+    merge ty (Array Nothing ds:xs) = merge (Array (Just ty) ds) xs
+    merge ty []                    = ty
+    merge ty xs                    = error (show (ty, xs))
 
 
 vars :: [[TypeInfo 'Global]] -> [(Lexeme Text, TypeInfo 'Global)]
@@ -296,6 +328,9 @@ builtin (L _ _         "in_port_t")  = BuiltinType U16Ty
 builtin (L _ _       "sa_family_t")  = BuiltinType U16Ty
 builtin (L _ _             "DWORD")  = BuiltinType U32Ty
 builtin (L _ _            "LPDWORD") = Pointer (BuiltinType U32Ty)
+builtin (L _ _            "SOCKET")  = BuiltinType SizeTy
+builtin (L _ _            "HANDLE")  = Pointer (BuiltinType VoidTy)
+builtin (L _ _            "nfds_t")  = BuiltinType U64Ty
 builtin (L _ _              "WORD")  = BuiltinType U16Ty
 builtin (L _ _              "BYTE")  = BuiltinType U08Ty
 builtin (L _ _               "INT")  = BuiltinType S32Ty
@@ -311,7 +346,14 @@ builtin (L _ _            "double")  = BuiltinType F64Ty
 
 builtin (L _ _               "int")  = BuiltinType S32Ty
 builtin (L _ _              "long")  = BuiltinType S64Ty
+builtin (L _ _         "long long")  = BuiltinType S64Ty
+builtin (L _ _          "long int")  = BuiltinType S64Ty
+builtin (L _ _             "short")  = BuiltinType S16Ty
+builtin (L _ _    "unsigned short")  = BuiltinType U16Ty
 builtin (L _ _     "unsigned long")  = BuiltinType U64Ty
+builtin (L _ _ "unsigned long long") = BuiltinType U64Ty
+builtin (L _ _     "uint_fast16_t")  = BuiltinType U16Ty
+builtin (L _ _         "uintptr_t")  = BuiltinType SizeTy
 builtin (L _ _      "unsigned int")  = BuiltinType U32Ty
 builtin (L _ _          "unsigned")  = BuiltinType U32Ty
 builtin (L _ _   "long signed int")  = BuiltinType S64Ty
@@ -346,8 +388,6 @@ normalizeDescr tys =
 normalizeMems :: [(Lexeme Text, TypeInfo 'Global)] -> ([(Lexeme Text, TypeInfo 'Global)], [TemplateId 'Global])
 normalizeMems mems =
     let (tys', ts) = normalizeDescr [ Var (fmap TIdName l) ty | (l, ty) <- mems ]
-        unVar (Var _ t) = t
-        unVar t         = t
         mems' = zip (map fst mems) (map unVar tys')
     in (mems', ts)
 
@@ -367,8 +407,11 @@ collectTypes node = case node of
     LiteralExpr ConstId name     -> return [NameLit (fmap TIdName name)]
     LiteralExpr Int lit          -> return [IntLit (fmap TIdName lit)]
 
-    DeclSpecArray _ Nothing        -> return []
-    DeclSpecArray _ (Just arr)     -> return [Array Nothing arr]
+    DeclSpecArray n Nothing        -> return [arrayNullability n (Array Nothing [])]
+    -- Recognize a single literal, constant name, or enum member as the size;
+    -- any other expression (e.g., a sum) still yields one Unconstrained
+    -- dimension.
+    DeclSpecArray n (Just arr)     -> return [arrayNullability n (Array Nothing [dimension arr])]
     CallbackDecl ty name         -> return [Var (fmap TIdName name) (TypeRef FuncRef (fmap TIdName ty) [])]
     VarDecl ty name []           -> return $ map (Var (fmap TIdName name)) ty
     VarDecl ty name arrs         -> return $ map (foldArray name arrs) ty
@@ -379,8 +422,10 @@ collectTypes node = case node of
     Enumerator name _            -> return [EnumMem (fmap TIdName name)]
     EnumConsts (Just dcl) mems   -> enum dcl mems
     EnumDecl dcl mems _          -> enum dcl mems
-    Typedef [BuiltinType ty] dcl _ -> insert dcl (AliasDescr dcl [] (BuiltinType ty))
-    Typedef [ty] dcl _             -> case normalizeDescr [ty] of
+    Typedef [BuiltinType ty] dcl [] -> insert dcl (AliasDescr dcl [] (BuiltinType ty))
+    -- Array typedefs (e.g., `typedef uint8_t Key[32];`) carry their dimensions
+    -- on the declarator, just like variable declarations.
+    Typedef [ty] dcl arrs          -> case normalizeDescr [unVar (foldArray dcl arrs ty)] of
                                       ([ty'], ts) -> insert dcl (AliasDescr dcl ts ty')
                                       _ -> error "normalizeDescr returned empty list"
 
@@ -449,6 +494,11 @@ collectTypes node = case node of
   where
     aggregate cons dcl mems = insert dcl (cons dcl (vars mems))
     enum dcl mems = insert dcl (EnumDescr dcl (concat mems))
+    dimension = \case
+        [d@IntLit{}]  -> d
+        [d@NameLit{}] -> d
+        [d@EnumMem{}] -> d
+        _             -> Unconstrained
 
 
 type CollectState = (TypeSystem, Int)
@@ -596,7 +646,7 @@ getDescrTemplates = \case
 
 class PhaseOps (p :: Phase) where
     fromGlobalId :: TemplateId 'Global -> TemplateId p
-    fromPoly :: Integer -> Int -> Maybe Text -> Origin -> TemplateId p
+    fromPoly :: Int -> Int -> Maybe Text -> Origin -> TemplateId p
 
 instance PhaseOps 'Global where
     fromGlobalId = \case
@@ -614,7 +664,7 @@ instance PhaseOps 'Local where
         TIdRec i           -> TIdRec i
     fromPoly ph i h o = TIdPoly ph i h o
 
-instantiateDescr :: PhaseOps q => Integer -> Origin -> Map (TemplateId 'Global) (TypeInfo q) -> TypeDescr 'Global -> TypeDescr q
+instantiateDescr :: PhaseOps q => Int -> Origin -> Map (TemplateId 'Global) (TypeInfo q) -> TypeDescr 'Global -> TypeDescr q
 instantiateDescr ph origin m descr =
     case descr of
         StructDescr l _ mems invs ->
@@ -628,7 +678,7 @@ instantiateDescr ph origin m descr =
         IntDescr l std -> IntDescr l std
         EnumDescr l mems -> EnumDescr l (map (instantiate ph origin m) mems)
 
-instantiateInvariant :: PhaseOps q => Integer -> Origin -> Map (TemplateId 'Global) (TypeInfo q) -> Invariant 'Global -> Invariant q
+instantiateInvariant :: PhaseOps q => Int -> Origin -> Map (TemplateId 'Global) (TypeInfo q) -> Invariant 'Global -> Invariant q
 instantiateInvariant ph origin m = \case
     InvCallable f as r -> InvCallable (inst f) (map inst as) (inst r)
     InvEquality t1 t2  -> InvEquality (inst t1) (inst t2)
@@ -637,7 +687,7 @@ instantiateInvariant ph origin m = \case
   where
     inst = instantiate ph origin m
 
-instantiate :: PhaseOps q => Integer -> Origin -> Map (TemplateId 'Global) (TypeInfo q) -> TypeInfo 'Global -> TypeInfo q
+instantiate :: PhaseOps q => Int -> Origin -> Map (TemplateId 'Global) (TypeInfo q) -> TypeInfo 'Global -> TypeInfo q
 instantiate ph origin m = foldFix alg
   where
     alg f = case f of
@@ -663,7 +713,7 @@ instantiateGlobal m = foldFix alg
                 Nothing  -> Fix f
         _ -> Fix f
 
-toLocal :: Integer -> Origin -> TypeInfo 'Global -> TypeInfo 'Local
+toLocal :: Int -> Origin -> TypeInfo 'Global -> TypeInfo 'Local
 toLocal ph origin = instantiate ph origin Map.empty
 
 getTypeParams :: PhaseOps p => TypeSystem -> TypeInfo p -> Maybe [TypeInfo p]
@@ -854,11 +904,6 @@ getInnerType t = case unwrap t of
     Pointer inner        -> inner
     Array (Just inner) _ -> inner
     _                    -> t
-
-promoteNonnull :: TypeInfo p -> TypeInfo p
-promoteNonnull = foldFix $ \case
-    QualifiedF qs t -> Qualified (Set.insert QNonnull (Set.delete QNullable qs)) t
-    f           -> Fix f
 
 descrToTypeInfo :: TypeDescr p -> TypeInfo p
 descrToTypeInfo = \case

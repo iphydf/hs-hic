@@ -5,6 +5,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 module Language.Hic.TypeSystem.Core.TransitionSpec (spec) where
 
+import           Data.Fix                                      (foldFix)
 import           Data.Functor                                  (void)
 import           Data.Maybe                                    (fromJust,
                                                                 fromMaybe)
@@ -43,13 +44,16 @@ spec = do
     let term = (TS.Unconstrained, TS.Conflict)
     let getQuals t = case fromJust (toRigid t) of
             RFunction _ _ c _ -> (Q.QUnspecified, Q.QNonOwned', c)
-            RValue (VPointer _ n o) c _ -> (n, o, c)
-            RValue (VTemplate _ n o) c _ -> (n, o, c)
-            RValue _ c _ -> (Q.QUnspecified, Q.QNonOwned', c)
-            _ -> (Q.QUnspecified, Q.QNonOwned', Q.QMutable')
+            RValue v c _      -> let (n, o) = valueQuals v in (n, o, c)
+            _                 -> (Q.QUnspecified, Q.QNonOwned', Q.QMutable')
     let getStructure t = fromJust (toRigid t)
     let lookupNode t = toRigid t
     let stepB ps a b = stepTransition ps lookupNode getQuals term (a == b) (getStructure a) (getStructure b)
+
+    let hasConst :: TypeInfo 'Local -> Bool
+        hasConst = foldFix (\n -> case n of
+            TS.QualifiedF qs x -> Set.member TS.QConst qs || x
+            _                  -> or n)
 
     let isJoinId t = TS.isUnconstrained t
     let isMeetId t = TS.isConflict t
@@ -169,7 +173,10 @@ spec = do
                counterexample ("res2: " ++ show (void res2, getQualsFromNode res2)) $
                void res1 == void res2 && getQualsFromNode res1 == getQualsFromNode res2
 
+        -- Join order matters when a Const operand shields a level (see
+        -- "depends on the order of joins across a const side" below).
         prop "stepTransition is associative (Join)" $ \q (t1 :: TypeInfo 'Local) t2 t3 ->
+            not (any hasConst [t1, t2, t3]) ==>
             let ps = ProductState PJoin q q False
                 step a b = stepB ps a b
 
@@ -188,6 +195,54 @@ spec = do
                void res1 == void res2 && getQualsFromNode res1 == getQualsFromNode res2
 
     describe "Properties Repro" $ do
+        it "takes a sized identity as the identity when joining pointer targets" $ do
+            -- Associativity requires treating Sized Unconstrained as the join
+            -- identity in an unshielded context.
+            let ps = ProductState PJoin QualUnshielded QualUnshielded False
+                sizedIdentity = TS.Sized Unconstrained (C.L (C.AlexPn 0 0 0) C.IdVar (TS.TIdName "n"))
+                t1 = Pointer sizedIdentity
+                t2 = Array Nothing []
+                t3 = Pointer Conflict
+            void (stepB ps t1 (joinDeep ps t2 t3)) `shouldBe` void (stepB ps (joinDeep ps t1 t2) t3)
+
+        it "joins nullptr, an array and a const nullptr the same either way round" $ do
+            let ps = ProductState PJoin QualUnshielded QualUnshielded False
+                t1 = BuiltinType NullPtrTy
+                t2 = Array Nothing []
+                t3 = TS.Qualified (Set.fromList [TS.QConst]) (TS.BuiltinType TS.NullPtrTy)
+                res1 = stepB ps t1 (joinDeep ps t2 t3)
+                res2 = stepB ps (joinDeep ps t1 t2) t3
+            (void res1, getQualsFromNode res1) `shouldBe` (void res2, getQualsFromNode res2)
+
+        it "joins a pointer to Conflict and pointers whose targets differ the same either way round" $ do
+            let ps = ProductState PJoin QualUnshielded QualUnshielded False
+                t1 = Pointer Conflict
+                t2 = Pointer (Pointer TS.VarArg)
+                t3 = Pointer (Pointer (BuiltinType TS.U64Ty))
+                res1 = stepB ps t1 (joinDeep ps t2 t3)
+                res2 = stepB ps (joinDeep ps t1 t2) t3
+            (void res1, getQualsFromNode res1) `shouldBe` (void res2, getQualsFromNode res2)
+
+        it "depends on the order of joins across a const side" $ do
+            -- Joining with the Const operand first shields the level, so the
+            -- differing array dimensions do not collapse to Conflict.
+            let ps = ProductState PJoin QualUnshielded QualUnshielded False
+                t1 = Array Nothing []
+                t2 = Array Nothing [Conflict]
+                t3 = TS.Qualified (Set.fromList [TS.QConst]) (Array Nothing [])
+            void (stepB ps (joinDeep ps t1 t2) t3) `shouldBe` RSpecial SConflict
+            getQualsFromNode (stepB ps t1 (joinDeep ps t2 t3)) `shouldBe` (Q.QNonnull', Q.QNonOwned', Q.QConst')
+
+        it "widens a mutable side joined with a const one at a level that can be shielded" $ do
+            -- The first join introduces Const at a shieldable level; joining
+            -- that Const result with the remaining mutable operand yields a
+            -- Const type and allows widening in either association order.
+            let ps = ProductState PJoin QualShieldable QualShieldable False
+                t1 = Singleton S32Ty 24
+                t2 = BuiltinType U32Ty
+                t3 = Singleton S16Ty 37
+            void (stepB ps t1 (joinDeep ps t2 t3)) `shouldBe` void (stepB ps (joinDeep ps t1 t2) t3)
+
         it "is symmetric (Case 1)" $ do
             let ps = ProductState PJoin QualTop QualTop False
             let t1 = Pointer (BuiltinType VoidTy)
@@ -251,12 +306,12 @@ spec = do
                 tL = Pointer TS.Unconstrained
                 tR = BuiltinType TS.S32Ty
                 -- Array vs Pointer -> sameConstructor = False in stepStructure
-                nL = RValue (VArray (Just tL) []) Q.QMutable' Nothing
+                nL = RValue (VArray (Just tL) [] Q.QNonnull' Q.QNonOwned') Q.QMutable' Nothing
                 nR = RValue (VPointer tR Q.QUnspecified Q.QNonOwned') Q.QMutable' Nothing
                 res = stepTransition ps lookupNode getQuals term False nL nR
 
             case res of
-                RValue (VArray (Just (tL_res, tR_res, _)) _) _ _ -> do
+                RValue (VArray (Just (tL_res, tR_res, _)) _ _ _) _ _ -> do
                     tL_res `shouldBe` tL
                     tR_res `shouldBe` tR
                 _ -> expectationFailure $ "Expected RArray, but got: " ++ show res
@@ -300,7 +355,7 @@ spec = do
                 let t2 = Array (Just (BuiltinType S32Ty)) []
                 let res = stepB ps t1 t2
                 case res of
-                    RValue (VArray (Just _) []) _ _ -> return ()
+                    RValue (VArray (Just _) [] _ _) _ _ -> return ()
                     _ -> expectationFailure "Expected VArray with empty elements"
 
             it "handles pointer variance (covariance allowed at top)" $ do
@@ -319,25 +374,35 @@ spec = do
                 let t2 = Array (Just Unconstrained) []
                 let res = stepB ps t1 t2
                 case res of
-                    RValue (VArray (Just (tL, tR, _)) _) _ _ -> do
+                    RValue (VArray (Just (tL, tR, _)) _ _ _) _ _ -> do
                         tL `shouldBe` Array (Just Unconstrained) []
                         tR `shouldBe` Unconstrained
                     _ -> expectationFailure "Expected VArray"
 
-            it "joins nullptr_t and Array to Pointer (decay)" $ do
+            it "joins nullptr_t and a nullable Array to the Array" $ do
+                let t1 = BuiltinType NullPtrTy
+                let t2 = Nullable (Array (Just (BuiltinType S32Ty)) [])
+                let res = stepB (ProductState PJoin QualTop QualTop False) t1 t2
+                case res of
+                    RValue (VArray _ _ Q.QNullable' _) _ _ -> return ()
+                    _ -> expectationFailure $ "Expected a nullable VArray, but got: " ++ show res
+
+            it "joins nullptr_t and an Array that can't be null to an Array of unspecified nullability" $ do
+                -- Bare arrays default to QNonnull', so joining with NullPtrTy
+                -- widens nullability to QUnspecified, matching pointer behavior.
                 let t1 = BuiltinType NullPtrTy
                 let t2 = Array (Just (BuiltinType S32Ty)) []
                 let res = stepB (ProductState PJoin QualTop QualTop False) t1 t2
                 case res of
-                    RValue (VPointer _ Q.QNullable' _) _ _ -> return ()
-                    _ -> expectationFailure $ "Expected VPointer with Q.QNullable', but got: " ++ show res
+                    RValue (VArray _ _ Q.QUnspecified _) _ _ -> return ()
+                    _ -> expectationFailure $ "Expected a VArray of unspecified nullability, but got: " ++ show res
 
             it "uses QualTop for array dimensions in Join" $ do
                 let t1 = Array (Just (BuiltinType S32Ty)) [Singleton S32Ty 10]
                 let t2 = Array (Just (BuiltinType S32Ty)) [Singleton S32Ty 10]
                 let res = stepB (ProductState PJoin QualTop QualTop False) t1 t2
                 case res of
-                    RValue (VArray _ [(_, _, ps')]) _ _ -> do
+                    RValue (VArray _ [(_, _, ps')] _ _) _ _ -> do
                         psQualL ps' `shouldBe` QualTop
                         psQualR ps' `shouldBe` QualTop
                     _ -> expectationFailure "Expected VArray with dimension"
@@ -419,7 +484,6 @@ spec = do
 
     describe "C Pointer Variance Rules" $ do
         it "allows sound T** to T* const* conversion (C rule)" $ do
-            pendingWith "Rigid transition's strict invariance rules currently violate this C subtyping rule"
             -- Join(T**, T* const*) should be T* const*
             let ps = ProductState PJoin QualTop QualTop False
             let t = BuiltinType S32Ty
@@ -431,7 +495,7 @@ spec = do
             case res1 of
                 RValue (VPointer (_, _, ps') _ _) _ _ -> do
                     psQualL ps' `shouldBe` QualLevel1Mutable
-                    psQualR ps' `shouldBe` QualLevel1Mutable
+                    psQualR ps' `shouldBe` QualLevel1Const
                 _ -> expectationFailure "Expected VPointer"
 
         it "meets T** and T* const* to T** (Deep Meet)" $ do
@@ -517,12 +581,13 @@ spec = do
             let (_, _, c) = getQualsFromNode res
             c `shouldBe` Q.QMutable'
 
-        it "synthesizes const for decay in invariant context" $ do
-            -- If we are in invariance mode (e.g. nested pointer), Array and Pointer should join to Pointer.
-            -- If targets are identical, no const is needed.
+        it "decays an Array to a Pointer of the same nullability in invariant context" $ do
+            -- In invariance mode (e.g. nested pointer), an Array and a
+            -- Pointer join to a Pointer if their nullability is the same; with
+            -- identical targets, no const is needed.
             let ps = ProductState PJoin Q.QualUnshielded Q.QualUnshielded False
             let t = BuiltinType S32Ty
-            let t_ptr = getStructure (Pointer t)
+            let t_ptr = getStructure (Nonnull (Pointer t))
             let t_arr = getStructure (Array (Just t) [])
             let res = stepTransition ps lookupNode getQuals term False t_ptr t_arr
             case res of
@@ -530,13 +595,23 @@ spec = do
                     psForceConst ps' `shouldBe` False
                 _ -> expectationFailure "Expected VPointer"
 
-        it "returns lower bound in Meet(int, long) in invariant context" $ do
+        it "doesn't join an Array to a Pointer that may be null in invariant context" $ do
+            -- A bare Array is QNonnull' while Pointer t has QUnspecified
+            -- nullability; in an unshielded invariant context they cannot
+            -- widen, so the join produces SConflict.
+            let ps = ProductState PJoin Q.QualUnshielded Q.QualUnshielded False
+            let t = BuiltinType S32Ty
+            let res = stepTransition ps lookupNode getQuals term False (getStructure (Pointer t)) (getStructure (Array (Just t) []))
+            void res `shouldBe` RSpecial SConflict
+
+        it "returns bottom in Meet(int, long) in invariant context" $ do
             let ps = ProductState PMeet QualUnshielded QualUnshielded False
             let t1 = BuiltinType S32Ty
             let t2 = BuiltinType S64Ty
             let res = stepB ps t1 t2
-            -- In the pure lattice, meet(int, long) -> int, regardless of context.
-            res `shouldBe` RValue (VBuiltin S32Ty) Q.QMutable' Nothing
+            -- At invariant positions, different integer types are incomparable,
+            -- so the meet is bottom (Unconstrained).
+            res `shouldBe` RSpecial SUnconstrained
 
     describe "Lattice Property Regressions" $ do
         it "satisfies lower bound for Sized Pointer and Array" $ do
@@ -1155,6 +1230,60 @@ spec = do
             void res1 `shouldBe` void res2
             getQualsFromNode res1 `shouldBe` getQualsFromNode res2
 
+        -- Found by "stepTransition is associative (Join)" (seed 1853669682):
+        -- Conflict is top even at an invariant level, so two incompatible
+        -- element types (an array and a uint16) join to Conflict without
+        -- adding Const to the enclosing level.
+        it "is associative for Join (Associativity failure repro 8)" $ do
+            let q = QualShieldable
+                t1 = Array (Just (Array Nothing [])) []
+                t2 = Array (Just (BuiltinType U16Ty)) []
+                t3 = Array (Just TS.Conflict) []
+                ps = ProductState PJoin q q False
+
+                step a b = stepB ps a b
+                res1 = step t1 (joinDeep ps t2 t3)
+                res2 = step (joinDeep ps t1 t2) t3
+
+            void res1 `shouldBe` void res2
+            getQualsFromNode res1 `shouldBe` getQualsFromNode res2
+
+        -- Found by "stepTransition is associative (Join)" (seed 1991192535):
+        -- incompatible number and pointer element types join to Conflict at an
+        -- unshielded invariant level.
+        it "is associative for Join (Associativity failure repro 9)" $ do
+            let q = QualUnshielded
+                t1 = Pointer TS.VarArg
+                t2 = Const (Array (Just (BuiltinType U32Ty)) [])
+                t3 = Array (Just (Pointer (Singleton U08Ty 19))) []
+                ps = ProductState PJoin q q False
+
+                step a b = stepB ps a b
+                res1 = step t1 (joinDeep ps t2 t3)
+                res2 = step (joinDeep ps t1 t2) t3
+
+            void res1 `shouldBe` void res2
+            getQualsFromNode res1 `shouldBe` getQualsFromNode res2
+
+        -- Found by "stepTransition is associative (Join)" after fixing repro 8
+        -- (also fails without that fix): at QualUnshielded, joining nullptr
+        -- with mutable Pointer Unconstrained yields Conflict, whereas joining
+        -- it with Const (Pointer S32Ty) yields the pointer.
+        it "is associative for Join (Associativity failure repro 10)" $ do
+            pendingWith "nullptr and a pointer where a level can neither differ nor be made const"
+            let q = QualUnshielded
+                t1 = Const (Pointer (BuiltinType S32Ty))
+                t2 = Pointer Unconstrained
+                t3 = Singleton NullPtrTy (-90)
+                ps = ProductState PJoin q q False
+
+                step a b = stepB ps a b
+                res1 = step t1 (joinDeep ps t2 t3)
+                res2 = step (joinDeep ps t1 t2) t3
+
+            void res1 `shouldBe` void res2
+            getQualsFromNode res1 `shouldBe` getQualsFromNode res2
+
     describe "Absorption Repro" $ do
         it "does not add const when joining with Pointer Unconstrained at top level (Covariant)" $ do
             let ps = ProductState PJoin QualTop QualTop False
@@ -1171,7 +1300,7 @@ spec = do
             let res = stepB ps t1 t2
             -- In pure lattice, invariant mismatch preserves structure.
             case res of
-                RValue (VArray (Just (tL, tR, _)) _) _ _ -> do
+                RValue (VArray (Just (tL, tR, _)) _ _ _) _ _ -> do
                     let res' = stepB (ProductState PJoin Q.QualLevel1Mutable Q.QualLevel1Mutable False) tL tR
                     case res' of
                         RValue (VPointer _ _ _) _ _ -> return ()
@@ -1193,7 +1322,7 @@ spec = do
             let t2 = Conflict
             let res = stepB ps t1 t2
             case res of
-                RValue (VArray _ _) _ _ -> return ()
+                RValue (VArray _ _ _ _) _ _ -> return ()
                 _ -> expectationFailure $ "Expected VArray, but got: " ++ show res
 
         it "collapses Array to Unconstrained in Meet with Unconstrained (Zero)" $ do
@@ -1206,9 +1335,7 @@ spec = do
 getQualsFromNode :: RigidNodeF tid a -> (Q.Nullability, Q.Ownership, Q.Constness)
 getQualsFromNode = \case
     RFunction _ _ c _ -> (Q.QUnspecified, Q.QNonOwned', c)
-    RValue (VPointer _ n o) c _ -> (n, o, c)
-    RValue (VTemplate _ n o) c _ -> (n, o, c)
-    RValue _ c _ -> (Q.QUnspecified, Q.QNonOwned', c)
+    RValue v c _ -> let (n, o) = valueQuals v in (n, o, c)
     _ -> (Q.QUnspecified, Q.QNonOwned', Q.QMutable')
 
 rnfSize' :: RigidNodeF tid a -> Maybe (C.Lexeme tid)

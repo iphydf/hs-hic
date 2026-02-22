@@ -1,9 +1,11 @@
 {-# LANGUAGE DataKinds         #-}
 {-# LANGUAGE FlexibleContexts  #-}
+{-# LANGUAGE LambdaCase        #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms   #-}
 module Language.Hic.TypeSystem.Ordered.BaseSpec (spec) where
 
+import           Data.Fix                                             (foldFix)
 import           Data.List                                            (nub)
 import           Data.Map.Strict                                      (Map)
 import qualified Data.Map.Strict                                      as Map
@@ -13,6 +15,7 @@ import qualified Language.Cimple.Program                              as Program
 import           Language.Hic.Core.Errors                             (ErrorInfo (..))
 import           Language.Hic.Core.Pretty                             (ppErrorInfo,
                                                                        renderPlain)
+import           Language.Hic.Core.TypeSystem                         (TypeInfoF (ConflictF))
 import           Language.Hic.TestUtils                               (mustParse)
 import           Language.Hic.TypeSystem.Core.Base                    (Phase (..),
                                                                        TypeInfo,
@@ -29,8 +32,10 @@ import           Language.Hic.TypeSystem.Ordered.Invariants           (runInvari
 import           Language.Hic.TypeSystem.Ordered.Nullability          (runNullabilityAnalysis)
 import           Test.Hspec
 
+-- | Runs the ordered analysis pipeline and rejects any inferred signature
+-- containing 'TS.Conflict'.
 runFullAnalysis :: Program.Program Text -> OrderedSolverResult
-runFullAnalysis prog =
+runFullAnalysis prog = withoutConflicts $
     let ts = GSA.garTypeSystem $ GSA.runGlobalStructuralAnalysis prog
         aur = runArrayUsageAnalysis ts prog
         cg = runCallGraphAnalysis prog
@@ -38,6 +43,22 @@ runFullAnalysis prog =
         ir = runInvariantAnalysis ts (cgrSccs cg) prog
         cgr = runConstraintGeneration ts aur nr prog
     in runOrderedSolver ts aur ir (cgrSccs cg) cgr
+
+-- | Asserts that no inferred signature contains 'TS.Conflict'. The ordered
+-- solver should never produce one (no constraint asks for it, and joins are
+-- only against bottom); if a 'TS.Conflict' slipped into an inferred type it
+-- would silently satisfy later checks, so any change that introduces one must
+-- report an error where it arises.
+withoutConflicts :: OrderedSolverResult -> OrderedSolverResult
+withoutConflicts res = case [ f | (f, sig) <- Map.toList (osrInferredSigs res), hasConflict sig ] of
+    [] -> res
+    fs -> error $ "the ordered solver inferred a type with Conflict in it for " ++ show fs
+            ++ ": it must be reported where it arises"
+
+hasConflict :: TypeInfo p -> Bool
+hasConflict = foldFix $ \case
+    ConflictF -> True
+    f         -> or f
 
 errorsShouldMatch :: HasCallStack => [ErrorInfo 'Local] -> [Text] -> Expectation
 errorsShouldMatch errors expected =
@@ -58,6 +79,24 @@ shouldHaveNoErrors errors =
 
 spec :: Spec
 spec = do
+    it "finds a Conflict in what a function is inferred to be, however deep" $ do
+        hasConflict (Function (BuiltinType TS.S32Ty) [TS.Pointer (TS.Pointer TS.Conflict)]) `shouldBe` True
+        hasConflict (Function (BuiltinType TS.S32Ty) [TS.Pointer (BuiltinType TS.U08Ty)]) `shouldBe` False
+
+    it "reports a nullable array parameter passed where a non-null pointer is required" $ do
+        prog <- mustParse
+            [ "void use(const uint8_t *_Nonnull p);"
+            , "void f(const uint8_t key[_Nullable 32]) { use(key); }"
+            ]
+        osrErrors (runFullAnalysis prog) `shouldSatisfy` (not . null)
+
+    it "passes a non-null array parameter where a non-null pointer is required" $ do
+        prog <- mustParse
+            [ "void use(const uint8_t *_Nonnull p);"
+            , "void f(const uint8_t key[_Nonnull 32]) { use(key); }"
+            ]
+        shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
+
     it "handles nullary functions with (void)" $ do
         prog <- mustParse ["void f(void); void g() { f(); }"]
         shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
@@ -515,9 +554,9 @@ spec = do
     it "disallows member access on a non-struct" $ do
         prog <- mustParse ["void f(void *p) { ((int)p).x = 1; }"]
         osrErrors (runFullAnalysis prog) `errorsShouldMatch`
-            [ "test.c:1: type mismatch: expected int32_t, got T0*"
+            [ "test.c:1: cast type mismatch: expected int32_t, got T0*"
             , "  expected int32_t, but got T0*"
-            , "  while unifying int32_t and T0* (general mismatch)"
+            , "  while unifying int32_t and T0* (cast)"
             , ""
             , "  where template T0 was bound to p due to type mismatch: expected T0, got p"
             , "        template p is unbound"
@@ -1441,6 +1480,18 @@ spec = do
                 ]
             shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
 
+        it "handles mutual recursion with generic pointer exchange" $ do
+            -- Mutually recursive functions that pass void* to each other,
+            -- creating indirect template cycles (T_f -> ...T_g..., T_g -> ...T_f...)
+            -- that must be resolved correctly by resolveBindings.
+            prog <- mustParse
+                [ "void my_b(void *q);"
+                , "void my_a(void *p) { my_b(p); }"
+                , "void my_b(void *q) { my_a(q); }"
+                , "void test(int *x) { my_a(x); }"
+                ]
+            shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
+
         it "infers polymorphic type through multiple recursive calls" $ do
             prog <- mustParse
                 [ "void h(void *p) { h(p); }"
@@ -1591,10 +1642,10 @@ spec = do
                 , "}"
                 ]
             prog `shouldHaveErrors`
-                [ "test.c:5: type mismatch: expected struct My_B, got struct My_A"
+                [ "test.c:5: cast type mismatch: expected struct My_B, got struct My_A"
                 , "  expected struct My_B, but got struct My_A"
-                , "  while unifying struct My_B and struct My_A (general mismatch)"
-                , "  while unifying struct My_B* and T0* (general mismatch)"
+                , "  while unifying struct My_B and struct My_A (cast)"
+                , "  while unifying struct My_B* and T0* (cast)"
                 , ""
                 , "  where template T0 was bound to struct My_A due to type mismatch: expected T0, got p"
                 ]
@@ -1778,5 +1829,77 @@ spec = do
             , ""
             , "  where template T13(userdata) indexed by int32_t=0"
             ]
+
+    describe "False positive regressions" $ do
+        it "allows nullptr assignment to nullable pointer" $ do
+            prog <- mustParse
+                [ "void f(int *_Nullable items, int n) {"
+                , "    items = nullptr;"
+                , "}"
+                ]
+            shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
+
+        it "allows nullptr assignment to Sized nullable pointer (member access only)" $ do
+            prog <- mustParse
+                [ "struct My_Struct { int *_Nullable items; int num_items; };"
+                , "void f(struct My_Struct *s) {"
+                , "    s->items = nullptr;"
+                , "}"
+                ]
+            shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
+
+        it "allows nullptr assignment to Sized nullable pointer" $ do
+            prog <- mustParse
+                [ "struct My_Struct { int *_Nullable items; int num_items; };"
+                , "void f(struct My_Struct *s) {"
+                , "    s->items[0] = 1;"
+                , "    s->items = nullptr;"
+                , "}"
+                ]
+            shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
+
+        it "allows struct pointer argument to void* nullable parameter" $ do
+            prog <- mustParse
+                [ "void mem_delete(void *_Nullable ptr);"
+                , "struct My_S { int x; };"
+                , "void f(struct My_S *_Nullable s) {"
+                , "    mem_delete(s);"
+                , "}"
+                ]
+            shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
+
+        it "handles realloc pattern with void* and cast" $ do
+            prog <- mustParse
+                [ "void *_Nullable mem_vrealloc(void *_Nullable ptr, int n, int sz);"
+                , "struct My_S { int x; };"
+                , "void f(struct My_S *_Nullable items) {"
+                , "    struct My_S *new_items = (struct My_S *)mem_vrealloc(items, 10, sizeof(struct My_S));"
+                , "}"
+                ]
+            shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
+
+        it "handles realloc pattern assigning back to Sized member" $ do
+            prog <- mustParse
+                [ "void *_Nullable mem_vrealloc(void *_Nullable ptr, uint32_t n, uint32_t sz);"
+                , "struct My_Item { void *_Nullable data; int x; };"
+                , "struct My_Container { struct My_Item *_Nullable items; uint32_t items_length; };"
+                , "void f(struct My_Container *c, uint32_t num) {"
+                , "    c->items[0].x = 1;"
+                , "    struct My_Item *new_items = (struct My_Item *)mem_vrealloc(c->items, num, sizeof(struct My_Item));"
+                , "    if (new_items == nullptr) { return; }"
+                , "    c->items = new_items;"
+                , "}"
+                ]
+            shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
+
+        it "does not propagate nonnull to scalar through array access" $ do
+            prog <- mustParse
+                [ "void f(const int *_Nullable data) {"
+                , "    if (data != nullptr) {"
+                , "        int x = data[0] != 0;"
+                , "    }"
+                , "}"
+                ]
+            shouldHaveNoErrors $ osrErrors $ runFullAnalysis prog
 
 -- end of tests

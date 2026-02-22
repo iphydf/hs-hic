@@ -34,16 +34,15 @@ import           Language.Hic.Core.TypeSystem                  (Phase (Local),
 import           Language.Hic.TypeSystem.Core.Base             (isNetworkingStruct)
 import qualified Language.Hic.TypeSystem.Core.Base             as TS
 import qualified Language.Hic.TypeSystem.Core.Canonicalization as Canonicalization
+import           Language.Hic.TypeSystem.Core.Subtype          (subtypeOfGraph)
 import           Language.Hic.TypeSystem.Core.Transition       (Polarity (..),
                                                                 RigidNodeF (..),
                                                                 ValueStructure (..))
 import           Language.Hic.TypeSystem.Core.TypeGraph        (TypeGraph,
-                                                                normalizeGraph,
                                                                 productConstruction)
 import qualified Language.Hic.TypeSystem.Core.TypeGraph        as TG
-import           Language.Hic.TypeSystem.Core.Subtype          (subtypeOfGraph)
 
-subtypeOf :: forall p. (Ord (TS.TemplateId p)) => TypeInfo p -> TypeInfo p -> Bool
+subtypeOf :: forall p. TypeInfo p -> TypeInfo p -> Bool
 subtypeOf t1 t2 =
     let g1 = TG.minimizeGraph (TG.fromTypeInfo t1)
         g2 = TG.minimizeGraph (TG.fromTypeInfo t2)
@@ -63,14 +62,14 @@ joinGraph isVar g1 g2 =
     let isVarNode = \case
             RValue (VTemplate ft _ _) _ _ -> isVar (fmap (const TS.Unconstrained) ft)
             _ -> False
-    in productConstruction isVarNode TG.PJoin (normalizeGraph g1) (normalizeGraph g2)
+    in productConstruction isVarNode TG.PJoin g1 g2
 
 meetGraph :: forall p. (TS.FullTemplate p -> Bool) -> TypeGraph p -> TypeGraph p -> TypeGraph p
 meetGraph isVar g1 g2 =
     let isVarNode = \case
             RValue (VTemplate ft _ _) _ _ -> isVar (fmap (const TS.Unconstrained) ft)
             _ -> False
-    in productConstruction isVarNode TG.PMeet (normalizeGraph g1) (normalizeGraph g2)
+    in productConstruction isVarNode TG.PMeet g1 g2
 
 meet :: TypeInfo p -> TypeInfo p -> TypeInfo p
 meet = meetSymbolic (const False)

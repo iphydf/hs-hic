@@ -6,6 +6,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms   #-}
 {-# LANGUAGE RecordWildCards   #-}
+{-# LANGUAGE StrictData        #-}
 {-# LANGUAGE TupleSections     #-}
 {-# OPTIONS_GHC -Wno-unused-top-binds #-}
 module Language.Hic.TypeSystem.Ordered.Base
@@ -35,6 +36,7 @@ import           Data.Fix                                             (Fix (..),
 import           Data.List                                            (find,
                                                                        foldl',
                                                                        nub)
+import qualified Data.IntMap.Strict                                    as IntMap
 import           Data.Map.Strict                                      (Map)
 import qualified Data.Map.Strict                                      as Map
 import           Data.Maybe                                           (fromMaybe,
@@ -89,7 +91,6 @@ import           Language.Hic.TypeSystem.Core.Base                    (isPointer
                                                                        stripAllWrappers,
                                                                        unwrap)
 import qualified Language.Hic.TypeSystem.Core.Base                    as TS
-import           Language.Hic.TypeSystem.Core.Constraints             (mapTypes)
 import qualified Language.Hic.TypeSystem.Core.GraphSolver             as GS
 import qualified Language.Hic.TypeSystem.Core.TypeGraph               as TG
 import           Language.Hic.TypeSystem.Ordered.ArrayUsage           (ArrayUsageResult (..))
@@ -117,16 +118,19 @@ data OrderedSolverResult = OrderedSolverResult
 instance ToJSON OrderedSolverResult
 
 data SolverState = SolverState
-    { ssBindings     :: Map (FullTemplate 'Local) (TypeInfo 'Local, Provenance 'Local)
-    , ssErrors       :: [ErrorInfo 'Local]
-    , ssTypeSystem   :: TypeSystem
-    , ssArrayUsage   :: ArrayUsageResult
-    , ssInferred     :: Map Text (TypeInfo 'Local)
-    , ssInvariants   :: InvariantResult
-    , ssFuncPhases   :: Map Text Integer
-    , ssActivePhases :: Set Integer
-    , ssNextId       :: Int
-    , ssFinalPass    :: Bool
+    { ssBindings      :: Map (FullTemplate 'Local) (TypeInfo 'Local, Provenance 'Local)
+    , ssBindingsIndex :: Map (TemplateId 'Local) (Set (FullTemplate 'Local))
+    , ssCyclicKeys    :: Set (FullTemplate 'Local)
+    , ssErrors        :: [ErrorInfo 'Local]
+    , ssTypeSystem    :: TypeSystem
+    , ssArrayUsage    :: ArrayUsageResult
+    , ssInferred      :: Map Text (TypeInfo 'Local)
+    , ssInvariants    :: InvariantResult
+    , ssFuncPhases    :: Map Text Int
+    , ssActivePhases  :: Set Int
+    , ssNextId        :: Int
+    , ssFinalPass     :: Bool
+    , ssResolvedKeys  :: Set (FullTemplate 'Local)
     }
 
 type Solver = State SolverState
@@ -134,9 +138,17 @@ type Solver = State SolverState
 runOrderedSolver :: TypeSystem -> ArrayUsageResult -> InvariantResult -> [SccType] -> ConstraintGenResult -> OrderedSolverResult
 runOrderedSolver _ aur ir sccs cgr =
     let ts = irTypeSystem ir
-        initialState = SolverState Map.empty [] ts aur Map.empty ir (cgrFuncPhases cgr) Set.empty 0 True
+        initialState = SolverState Map.empty Map.empty Set.empty [] ts aur Map.empty ir (cgrFuncPhases cgr) Set.empty 0 True Set.empty
         finalState = execState (mapM_ (solveScc (cgrConstraints cgr)) sccs) initialState
-    in OrderedSolverResult (ssErrors finalState) (ssInferred finalState)
+    in OrderedSolverResult (reverse $ ssErrors finalState) (ssInferred finalState)
+
+-- | Classify whether a constraint is "dependent" -- i.e. it needs resolved
+-- bindings to look up function signatures, struct members, or check triggers.
+isDependent :: Constraint 'Local -> Bool
+isDependent Callable{}         = True
+isDependent HasMember{}        = True
+isDependent CoordinatedPair{}  = True
+isDependent _                  = False
 
 solveScc :: Map Text [Constraint 'Local] -> SccType -> Solver ()
 solveScc constrMap scc = do
@@ -161,25 +173,61 @@ solveScc constrMap scc = do
         Cyclic funcs -> do
             State.modify $ \s -> s { ssFinalPass = False }
             let constrs = concatMap (\f -> Map.findWithDefault [] f constrMap) funcs
-            -- Structural Pass 1: Build initial structural bindings
+                depConstrs = filter isDependent constrs
+            -- Pass 1: Build initial structural bindings from all constraints
             mapM_ solveConstraint constrs
             resolveBindings
-            -- Structural Pass 2: Resolve HasMember/Callable using Pass 1 info
-            mapM_ solveConstraint constrs
+            -- Pass 2: Re-process only dependent constraints (Callable/HasMember/
+            -- CoordinatedPair) which need resolved bindings to look up function
+            -- signatures and struct members.  Structural constraints (Equality/
+            -- Subtype) already established bindings in pass 1.
+            mapM_ solveConstraint depConstrs
             resolveBindings
-            -- Pass 3: Final propagation and settling
+            -- Pass 3: Final propagation and error reporting
             State.modify $ \s -> s { ssFinalPass = True }
             mapM_ solveConstraint constrs
             resolveBindings
             mapM_ (`captureSignature` constrs) funcs
 
 -- | Resolves all current bindings co-inductively to their fixed points.
+-- Uses incremental resolution: only processes bindings added since the last
+-- call, using the graph solver.  Already-resolved bindings are pre-substituted
+-- into new binding types so the graph solver only operates on the small new set.
 resolveBindings :: Solver ()
 resolveBindings = do
     bindings <- State.gets ssBindings
-    let graph = Map.map (\(ty, _) -> Set.singleton (TG.fromTypeInfo ty)) bindings
-        resolvedMap = GS.solveAll graph (Map.keys bindings)
-    State.modify $ \s -> s { ssBindings = Map.mapWithKey (\k (ty, prov) -> (maybe ty TG.toTypeInfo (Map.lookup k resolvedMap), prov)) (ssBindings s) }
+    resolvedKeys <- State.gets ssResolvedKeys
+    cyclicKeys <- State.gets ssCyclicKeys
+    let newKeys = Map.keysSet bindings `Set.difference` resolvedKeys
+    if Set.null newKeys then return ()
+    else do
+        let resolvedBindings = Map.restrictKeys bindings resolvedKeys
+            newBindings = Map.restrictKeys bindings newKeys
+            -- Pre-substitute already-resolved binding values into new binding types
+            -- so the graph solver only needs to handle new-to-new dependencies.
+            preSubst = Map.map (\(ty, prov) -> (substBindings resolvedBindings ty, prov)) newBindings
+            -- Phase 3: Only use graph solver if there are cyclic bindings among new keys
+            hasCyclic = not (Set.null (Set.intersection newKeys cyclicKeys))
+        if not hasCyclic
+          then do
+            -- Tier 1: Deep chain substitution for non-cyclic bindings
+            let allBindings = resolvedBindings `Map.union` preSubst
+                resolvedNew = Map.map (\(ty, prov) -> (resolveDeep allBindings Set.empty ty, prov)) preSubst
+            State.modify $ \s -> s
+                { ssBindings = Map.union resolvedNew (ssBindings s)
+                , ssResolvedKeys = Map.keysSet bindings
+                }
+          else do
+            -- Tier 2: Full graph solver for cyclic bindings
+            let graph = Map.map (\(ty, _) -> Set.singleton (TG.fromTypeInfo ty)) preSubst
+                resolvedMap = GS.solveAll graph (Map.keys preSubst)
+            State.modify $ \s -> s
+                { ssBindings = Map.mapWithKey (\k (ty, prov) ->
+                    if Set.member k newKeys
+                    then (maybe ty TG.toTypeInfo (Map.lookup k resolvedMap), prov)
+                    else (ty, prov)) (ssBindings s)
+                , ssResolvedKeys = Map.keysSet bindings
+                }
 
 captureSignature :: Text -> [Constraint 'Local] -> Solver ()
 captureSignature func _ = do
@@ -224,6 +272,20 @@ captureSignature func _ = do
         TIdAnonymous i h -> TIdAnonymous i h
         TIdRec i         -> TIdRec i
 
+-- | Create a 'UnifyState' from the current solver state.
+mkUnifyState :: SolverState -> U.UnifyState
+mkUnifyState st = U.UnifyState (ssBindings st) (ssBindingsIndex st) Set.empty [] (ssTypeSystem st) IntMap.empty (ssNextId st) (ssFinalPass st)
+
+-- | Merge results from a completed 'UnifyState' back into the solver state.
+mergeUnifyState :: Bool -> U.UnifyState -> SolverState -> SolverState
+mergeUnifyState collectErrors us s = s
+    { ssBindings = U.usBindings us
+    , ssBindingsIndex = U.usBindingsIndex us
+    , ssCyclicKeys = U.usCyclicKeys us `Set.union` ssCyclicKeys s
+    , ssErrors = if collectErrors then U.usErrors us ++ ssErrors s else ssErrors s
+    , ssNextId = U.usNextId us
+    }
+
 solveConstraint :: Constraint 'Local -> Solver ()
 solveConstraint c = do
     State.gets ssFinalPass >>= \final -> when final $ dtraceM $ "solveConstraint: " ++ show c
@@ -233,14 +295,10 @@ solveConstraint c = do
             Subtype actual expected loc ctx reason -> void $ U.subtype actual expected reason loc ctx
             _ -> return ()
 
-    let initialState = U.UnifyState (ssBindings st) [] (ssTypeSystem st) Set.empty (ssNextId st) (ssFinalPass st)
+    let initialState = mkUnifyState st
     let finalUnifyState = execState action initialState
 
-    State.modify $ \s -> s
-        { ssBindings = U.usBindings finalUnifyState
-        , ssErrors = if ssFinalPass st then ssErrors s ++ U.usErrors finalUnifyState else ssErrors s
-        , ssNextId = U.usNextId finalUnifyState
-        }
+    State.modify $ mergeUnifyState (ssFinalPass st) finalUnifyState
 
     case c of
         Callable ft atys rt loc ctx csId shouldRefresh ->
@@ -251,10 +309,10 @@ solveConstraint c = do
             solveCoordinatedPair trigger actual expected loc ctx mCsId
         _ -> return ()
 
-solveCoordinatedPair :: TypeInfo 'Local -> TypeInfo 'Local -> TypeInfo 'Local -> Maybe (Lexeme Text) -> [Context 'Local] -> Maybe Integer -> Solver ()
+solveCoordinatedPair :: TypeInfo 'Local -> TypeInfo 'Local -> TypeInfo 'Local -> Maybe (Lexeme Text) -> [Context 'Local] -> Maybe Int -> Solver ()
 solveCoordinatedPair trigger actual expected loc ctx mCsId = do
     st <- State.get
-    let initialState = U.UnifyState (ssBindings st) [] (ssTypeSystem st) Set.empty (ssNextId st) (ssFinalPass st)
+    let initialState = mkUnifyState st
     let tr = evalState (U.resolveType =<< U.applyBindings trigger) initialState
     let ft = TS.toFlat tr
     dtraceM $ "solveCoordinatedPair trigger=" ++ show tr ++ " quals=" ++ show (TS.ftQuals ft)
@@ -262,11 +320,7 @@ solveCoordinatedPair trigger actual expected loc ctx mCsId = do
         then do
             expected' <- refreshTemplates mCsId expected
             let finalUnifyState = execState (void $ U.unify actual expected' GeneralMismatch loc ctx) initialState
-            State.modify $ \s -> s
-                { ssBindings = U.usBindings finalUnifyState
-                , ssErrors = ssErrors s ++ U.usErrors finalUnifyState
-                , ssNextId = U.usNextId finalUnifyState
-                }
+            State.modify $ mergeUnifyState True finalUnifyState
         else return ()
 
 solveMemberAccess :: TypeInfo 'Local -> Text -> TypeInfo 'Local -> MismatchReason -> Maybe (Lexeme Text) -> [Context 'Local] -> Solver ()
@@ -299,13 +353,9 @@ solveMemberAccess t field mt reason ml ctx = do
                             let mty' = TS.instantiate 0 (TS.Source name) argMap mty
                             let mty'' = maybe mty' (`Spec.specializeType` mty') mIdx
                             st <- State.get
-                            let initialState = U.UnifyState (ssBindings st) [] (ssTypeSystem st) Set.empty (ssNextId st) (ssFinalPass st)
+                            let initialState = mkUnifyState st
                             let finalUnifyState = execState (U.unify mty'' mt reason ml ctx) initialState
-                            State.modify $ \s -> s
-                                { ssBindings = U.usBindings finalUnifyState
-                                , ssErrors = ssErrors s ++ U.usErrors finalUnifyState
-                                , ssNextId = U.usNextId finalUnifyState
-                                }
+                            State.modify $ mergeUnifyState True finalUnifyState
 
                             -- TRIGGER STRUCT INVARIANTS
                             let invariants = case descr of
@@ -332,7 +382,8 @@ bind tid index ty reason ml ctx = do
                         _ | occurs tid' index' ty -> reportError ml ctx (InfiniteType (T.pack $ show tid') ty)
                         _ -> do
                             let prov = FromContext (ErrorInfo ml ctx (TypeMismatch (Template tid' index') ty reason Nothing) [])
-                            State.modify $ \s -> s { ssBindings = Map.insert k (ty, prov) (ssBindings s) }
+                            State.modify $ \s -> s { ssBindings = Map.insert k (ty, prov) (ssBindings s)
+                                                   , ssBindingsIndex = Map.insertWith Set.union tid' (Set.singleton k) (ssBindingsIndex s) }
         _ -> solveConstraint (Equality rep ty ml ctx reason)
 
 occurs :: TemplateId p -> Maybe (TypeInfo p) -> TypeInfo p -> Bool
@@ -365,19 +416,35 @@ applyBindingsWith seen ty = case unFix ty of
 applyBindingsDeep :: TypeInfo 'Local -> Solver (TypeInfo 'Local)
 applyBindingsDeep ty = do
     bindings <- State.gets ssBindings
-    let graph = Map.map (\(ty', _) -> Set.singleton (TG.fromTypeInfo ty')) bindings
-        initialKeys = TS.collectUniqueTemplateVars [ty]
-        resolvedMap = GS.solveAll graph initialKeys
-    return $ foldFix (alg resolvedMap) ty
-  where
-    alg m (TemplateF (FullTemplate tid i)) =
-        maybe (Template tid i) TG.toTypeInfo (Map.lookup (FullTemplate tid i) m)
-    alg _ f = Fix f
+    return $ resolveDeep bindings Set.empty ty
+
+-- | Deeply resolves a type expression by recursively substituting bound
+-- template variables.  Cycle detection via the 'seen' set prevents infinite
+-- loops for equi-recursive types.
+resolveDeep :: Map (FullTemplate 'Local) (TypeInfo 'Local, Provenance 'Local) -> Set (FullTemplate 'Local) -> TypeInfo 'Local -> TypeInfo 'Local
+resolveDeep bindings seen = foldFix $ \case
+    TemplateF ft@(FullTemplate tid i)
+        | Set.member ft seen -> Template tid i
+        | otherwise -> case Map.lookup ft bindings of
+            Just (resolved, _) -> resolveDeep bindings (Set.insert ft seen) resolved
+            Nothing            -> Template tid i
+    f -> Fix f
+
+-- | Substitutes all bound template variables in a type expression (one level).
+-- Assumes that binding values are already fully resolved (e.g. after
+-- 'resolveBindings').
+substBindings :: Map (FullTemplate 'Local) (TypeInfo 'Local, Provenance 'Local) -> TypeInfo 'Local -> TypeInfo 'Local
+substBindings bindings = foldFix $ \case
+    TemplateF ft@(FullTemplate tid i) ->
+        case Map.lookup ft bindings of
+            Just (resolved, _) -> resolved
+            Nothing            -> Template tid i
+    f -> Fix f
 
 resolveType :: TypeInfo 'Local -> Solver (TypeInfo 'Local)
 resolveType ty = do
     st <- State.get
-    let initialState = U.UnifyState (ssBindings st) [] (ssTypeSystem st) Set.empty (ssNextId st) (ssFinalPass st)
+    let initialState = mkUnifyState st
     return $ evalState (U.resolveType ty) initialState
 
 reportError :: Maybe (Lexeme Text) -> [Context 'Local] -> TypeError 'Local -> Solver ()
@@ -389,11 +456,11 @@ reportError ml ctx err = do
                 TypeMismatch expected actual _ _ -> expected : actual : concatMap getContextTypes ctx
                 _ -> concatMap getContextTypes ctx
         let expls = concatMap (P.explainType bindings) allTypes
-        State.modify $ \s -> s { ssErrors = ssErrors s ++ [ErrorInfo ml ctx err (P.dedupDocs expls)] }
+        State.modify $ \s -> s { ssErrors = ErrorInfo ml ctx err (P.dedupDocs expls) : ssErrors s }
   where
     getContextTypes = \case { InUnification e a _ -> [e, a]; _ -> [] }
 
-solveCallable :: TypeInfo 'Local -> [TypeInfo 'Local] -> TypeInfo 'Local -> MismatchReason -> Maybe (Lexeme Text) -> [Context 'Local] -> Maybe Integer -> Bool -> Solver ()
+solveCallable :: TypeInfo 'Local -> [TypeInfo 'Local] -> TypeInfo 'Local -> MismatchReason -> Maybe (Lexeme Text) -> [Context 'Local] -> Maybe Int -> Bool -> Solver ()
 solveCallable ft atys rt reason ml ctx mCsId shouldRefresh = do
     ft' <- case ft of
         TypeRef TS.FuncRef (L _ _ tid) _ -> do
@@ -439,7 +506,7 @@ solveCallable ft atys rt reason ml ctx mCsId shouldRefresh = do
                 nExpected = length expectedParams
                 nActual = length atys
             st <- State.get
-            let initialState = U.UnifyState (ssBindings st) [] (ssTypeSystem st) Set.empty (ssNextId st) (ssFinalPass st)
+            let initialState = mkUnifyState st
             let action = do
                     void $ U.unify ret rt reason ml ctx
                     if isVariadic then
@@ -450,11 +517,7 @@ solveCallable ft atys rt reason ml ctx mCsId shouldRefresh = do
                         else if nActual > nExpected then U.reportError ml ctx (TooManyArgs nExpected nActual)
                         else mapM_ (uncurry (\a p -> void $ U.subtype a p reason ml ctx)) (zip atys expectedParams)
             let finalUnifyState = execState action initialState
-            State.modify $ \s -> s
-                { ssBindings = U.usBindings finalUnifyState
-                , ssErrors = ssErrors s ++ U.usErrors finalUnifyState
-                , ssNextId = U.usNextId finalUnifyState
-                }
+            State.modify $ mergeUnifyState True finalUnifyState
         Template tid i -> do
             bindings <- State.gets ssBindings
             case mCsId of
@@ -483,7 +546,7 @@ deVoidify = snd . foldFix alg
             return $ Pointer (applyWrappers orig tp)
         _ -> Fix <$> traverse snd f)
 
-refreshTemplates :: Maybe Integer -> TypeInfo 'Local -> Solver (TypeInfo 'Local)
+refreshTemplates :: Maybe Int -> TypeInfo 'Local -> Solver (TypeInfo 'Local)
 refreshTemplates mCsId ty = State.evalStateT (snd (foldFix alg ty)) Map.empty
   where
     alg f = (Fix (fmap fst f), do

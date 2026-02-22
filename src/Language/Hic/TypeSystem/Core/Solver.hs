@@ -104,7 +104,7 @@ resolveCallableG ts bindings ty =
 -- | Solves a list of constraints for a given set of templates.
 -- Uses SCC-based graph reduction to find the least specific
 -- types that satisfy all constraints.
-solveConstraints :: TypeSystem -> Set Integer -> Map (FullTemplate 'Local) (TypeInfo 'Local) -> [Constraint 'Local] -> Map (FullTemplate 'Local) (TypeInfo 'Local)
+solveConstraints :: TypeSystem -> Set Int -> Map (FullTemplate 'Local) (TypeInfo 'Local) -> [Constraint 'Local] -> Map (FullTemplate 'Local) (TypeInfo 'Local)
 solveConstraints ts activePhases initialBindingsMap constraints =
     let initialBindingsG = Map.map TG.fromTypeInfo initialBindingsMap
         -- Pass 1: Structural constraints
@@ -158,8 +158,8 @@ solveConstraints ts activePhases initialBindingsMap constraints =
                             let tid = TS.ftId ft
                                 baseIdx = case tid of
                                     TIdSolver idx _    -> idx * 100
-                                    TIdPoly ph idx _ _ -> fromIntegral ph * 1000 + idx * 100
-                                    TIdInst idx _      -> fromIntegral idx * 100
+                                    TIdPoly ph idx _ _ -> ph * 1000 + idx * 100
+                                    TIdInst idx _      -> idx * 100
                                     _                  -> 0
                                 mkT j h = Fix (TemplateF (FullTemplate (TIdSolver (baseIdx + j) (Just h)) Nothing))
                                 retT = mkT 99 "ret"
@@ -212,7 +212,7 @@ solveConstraints ts activePhases initialBindingsMap constraints =
         Equality t1 t2 _ _ _ -> decomposeEquality graph t1 t2
         Subtype actual expected _ _ _ -> decomposeSubtype graph actual expected
         Lub t t_list _ _ _ ->
-            foldl' (\acc t_in -> addEdge acc t t_in) graph t_list
+            foldl' (\acc t_in -> decomposeLub acc t t_in) graph t_list
         _ -> graph
 
     decomposeEquality graph t1 t2 =
@@ -228,7 +228,8 @@ solveConstraints ts activePhases initialBindingsMap constraints =
                 in foldl' (\g (pp1, pp2) -> decomposeEquality g pp1 pp2) gRet (zip p1 p2)
             (QualifiedF qs1 a, QualifiedF qs2 b) | qs1 == qs2 -> decomposeEquality graph a b
             (VarF _ a, VarF _ b) -> decomposeEquality graph a b
-            _ -> graph
+            -- Structural mismatch: no assignment can make these equal.
+            _ -> markConflict graph [t1, t2]
 
     decomposeSubtype graph actual expected =
         case (unFix actual, unFix expected) of
@@ -243,14 +244,42 @@ solveConstraints ts activePhases initialBindingsMap constraints =
                 -- Contravariant parameters: expected <: actual for parameters
                 in foldl' (\g (pActual, pExpected) -> decomposeSubtype g pExpected pActual) gRet (zip p1 p2)
             (QualifiedF qs1 a, QualifiedF qs2 b) ->
-                if subtypeQuals qs1 qs2 then decomposeSubtype graph a b else graph
+                if subtypeQuals qs1 qs2 then decomposeSubtype graph a b else markConflict graph [actual, expected]
             (VarF _ a, VarF _ b) -> decomposeSubtype graph a b
             -- Peeling wrappers
             (QualifiedF qs a, b) ->
-                if subtypeQuals qs Set.empty then decomposeSubtype graph a (Fix b) else graph
+                if subtypeQuals qs Set.empty then decomposeSubtype graph a (Fix b) else markConflict graph [actual, expected]
             (a, QualifiedF es b) ->
-                if subtypeQuals Set.empty es then decomposeSubtype graph (Fix a) b else graph
-            _ -> graph
+                if subtypeQuals Set.empty es then decomposeSubtype graph (Fix a) b else markConflict graph [actual, expected]
+            -- Structural mismatch: no assignment can satisfy this subtype relationship.
+            _ -> markConflict graph [actual, expected]
+
+    -- | Decompose a Lub constraint: t_in <: t (each list element is a lower bound for the target).
+    -- When the target contains templates wrapped in structure, we push requirements
+    -- into nested templates.  On structural mismatch, any templates in the target
+    -- are marked Conflict because no assignment can satisfy the constraint.
+    decomposeLub graph t t_in =
+        case (unFix t, unFix t_in) of
+            -- Target is a bare template: add t_in as a lower bound.
+            (TemplateF _, _) -> addEdge graph t t_in
+            -- Element is a bare template: add t as its lower bound (t_in <: t).
+            (_, TemplateF _) -> addEdge graph t_in t
+            -- Bottom is <: anything; skip.
+            (_, ConflictF) -> graph
+            -- Top is always a valid upper bound; skip.
+            (_, UnconstrainedF) -> graph
+            -- Matching structure: decompose into children.
+            (PointerF a, PointerF b) -> decomposeLub graph a b
+            (ArrayF (Just a) _, ArrayF (Just b) _) -> decomposeLub graph a b
+            (FunctionF r1 p1, FunctionF r2 p2) | length p1 == length p2 ->
+                -- Covariant return: r_in <: r  (accumulate lower bounds for r's templates)
+                let gRet = decomposeLub graph r1 r2
+                -- Contravariant params: p <: p_in  (use subtype decomposition)
+                in foldl' (\g (pTarget, pIn) -> decomposeSubtype g pTarget pIn) gRet (zip p1 p2)
+            (QualifiedF qs1 a, QualifiedF qs2 b) | subtypeQuals qs2 qs1 -> decomposeLub graph a b
+            (VarF _ a, VarF _ b) -> decomposeLub graph a b
+            -- Structural mismatch: mark all templates in both sides as Conflict.
+            _ -> markConflict graph [t, t_in]
 
     decomposeEqualityG graph g1 g2 =
         let t1 = TG.toTypeInfo g1
@@ -293,6 +322,11 @@ solveConstraints ts activePhases initialBindingsMap constraints =
                 if subtypeQuals Set.empty es then decomposeSubtypeG graph g1 (TG.fromTypeInfo b) else graph
             _ -> graph
 
+    -- | Mark all templates in the given types as Conflict (unsatisfiable constraint).
+    markConflict graph tys =
+        let templates = collectUniqueTemplateVars tys
+        in foldl' (\g ft -> Map.insertWith Set.union ft (Set.singleton TS.Conflict) g) graph templates
+
     addEdge graph (Fix (TemplateF ft)) val =
         let res = if ft `elem` TS.collectUniqueTemplateVars [val]
                   then Map.insertWith Set.union ft (Set.singleton (TS.Unsupported "recursive type")) graph
@@ -323,13 +357,13 @@ isTemplate :: TypeInfo p -> Bool
 isTemplate (Fix (TemplateF _)) = True
 isTemplate _                   = False
 
-refreshTemplates :: Set Integer -> Maybe Integer -> TypeInfo 'Local -> Map (FullTemplate 'Local) (TypeInfo 'Local) -> TypeInfo 'Local
+refreshTemplates :: Set Int -> Maybe Int -> TypeInfo 'Local -> Map (FullTemplate 'Local) (TypeInfo 'Local) -> TypeInfo 'Local
 refreshTemplates activePhases mCsId ty bindings =
     case mCsId of
         Just csId -> foldFix (alg csId) ty
         Nothing   -> ty
   where
-    alg :: Integer -> TypeInfoF (TemplateId 'Local) (TypeInfo 'Local) -> TypeInfo 'Local
+    alg :: Int -> TypeInfoF (TemplateId 'Local) (TypeInfo 'Local) -> TypeInfo 'Local
     alg csId f = case f of
         TemplateF (FullTemplate tid mIdx) ->
             case tid of
@@ -357,7 +391,7 @@ applyBindings bindings ty = go Set.empty ty
 
 -- | Verifies that all constraints are satisfied by the given bindings.
 -- Returns a list of errors for unsatisfied constraints.
-verifyConstraints :: TypeSystem -> Set Integer -> Map (FullTemplate 'Local) (TypeInfo 'Local) -> [Constraint 'Local] -> [ErrorInfo 'Local]
+verifyConstraints :: TypeSystem -> Set Int -> Map (FullTemplate 'Local) (TypeInfo 'Local) -> [Constraint 'Local] -> [ErrorInfo 'Local]
 verifyConstraints ts activePhases bindings constraints =
     concatMap verify constraints
   where

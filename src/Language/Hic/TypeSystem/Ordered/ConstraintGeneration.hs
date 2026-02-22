@@ -50,6 +50,7 @@ import           Language.Hic.Core.AstUtils                      (getAlexPosn,
 import           Language.Hic.Core.Errors                        (Context (..),
                                                                   MismatchReason (..))
 import           Language.Hic.Core.TypeSystem                    (Phase (..),
+                                                                  Qualifier (..),
                                                                   StdType (..),
                                                                   TemplateId (..),
                                                                   TypeDescr (..),
@@ -66,7 +67,9 @@ import           Language.Hic.Core.TypeSystem                    (Phase (..),
                                                                   pattern Nullable,
                                                                   pattern Owner,
                                                                   pattern Pointer,
+                                                                  pattern Qualified,
                                                                   pattern Singleton,
+                                                                  pattern Sized,
                                                                   pattern Template,
                                                                   pattern TypeRef,
                                                                   pattern Unsupported,
@@ -74,7 +77,6 @@ import           Language.Hic.Core.TypeSystem                    (Phase (..),
 import           Language.Hic.TypeSystem.Core.Base               (getInnerType,
                                                                   isPointerLike,
                                                                   promote,
-                                                                  promoteNonnull,
                                                                   stripAllWrappers,
                                                                   unwrap)
 import qualified Language.Hic.TypeSystem.Core.Base               as TS
@@ -94,7 +96,7 @@ dtraceM msg = if debugging then Debug.traceM msg else return ()
 data ConstraintGenResult = ConstraintGenResult
     { cgrConstraints :: Map Text [Constraint 'Local] -- FunctionName -> [Constraint]
     , cgrDiagnostics :: [Text]               -- Unhandled nodes or other issues
-    , cgrFuncPhases  :: Map Text Integer      -- FunctionName -> PhaseId
+    , cgrFuncPhases  :: Map Text Int           -- FunctionName -> PhaseId
     } deriving (Show, Generic)
 
 instance ToJSON ConstraintGenResult
@@ -105,9 +107,9 @@ data ExtractionState = ExtractionState
     , esTypeSystem  :: TypeSystem
     , esContext     :: [Context 'Local]
     , esNextId      :: Int
-    , esCallSiteId  :: Integer
-    , esPhaseId     :: Integer
-    , esFuncPhases  :: Map Text Integer
+    , esCallSiteId  :: Int
+    , esPhaseId     :: Int
+    , esFuncPhases  :: Map Text Int
     , esReturnType  :: Maybe (TypeInfo 'Local)
     , esGlobals     :: Set Text
     , esArrayUsage  :: ArrayUsageResult
@@ -164,7 +166,7 @@ nextTemplate mHint = do
     dtraceM $ "nextTemplate: " ++ show res
     return res
 
-nextPhaseId :: Extract Integer
+nextPhaseId :: Extract Int
 nextPhaseId = do
     ph <- State.gets esPhaseId
     State.modify $ \s -> s { esPhaseId = ph + 1 }
@@ -224,6 +226,14 @@ lookupVar name = do
                 _ -> return $ Unsupported $ "undefined variable: " <> name
     dtraceM $ "lookupVar result: " ++ show res
     return res
+
+-- | Promote Nullable to Nonnull in qualifier wrappers, but stop at structural
+-- types (Pointer, Array, etc.) to avoid corrupting pointee qualifiers.
+promoteNonnull :: TypeInfo p -> TypeInfo p
+promoteNonnull (Qualified qs t) = Qualified (Set.insert QNonnull (Set.delete QNullUnspecified (Set.delete QNullable qs))) (promoteNonnull t)
+promoteNonnull (Var l t)        = Var l (promoteNonnull t)
+promoteNonnull (Sized t l)      = Sized (promoteNonnull t) l
+promoteNonnull t                = t
 
 traverseNode :: Node (Lexeme Text) -> Extract (TypeInfo 'Local)
 traverseNode = snd . foldFix alg
@@ -403,6 +413,7 @@ traverseNode = snd . foldFix alg
                 return $ BuiltinType VoidTy
 
             C.AttrPrintf _ _ (_, nAction) -> nAction >> return (BuiltinType VoidTy)
+            C.AttrAllocSize _ (_, nAction) -> nAction >> return (BuiltinType VoidTy)
 
             C.PreprocDefine l -> do
                 State.modify $ \s -> s { esMacros = Map.insert (C.lexemeText l) ([], Fix (C.LiteralExpr C.Int (L (C.AlexPn 0 0 0) C.IdVar "1"))) (esMacros s) }
@@ -451,7 +462,7 @@ registerParam = snd . foldFix alg
         _ -> sequence_ (fmap snd f))
 
 addArrays :: TypeInfo 'Local -> [Node (Lexeme Text)] -> Extract (TypeInfo 'Local)
-addArrays = foldM add
+addArrays ty0 dims = TS.declaredArray dims <$> foldM add ty0 dims
   where
     add ty (Fix node) = case node of
         C.DeclSpecArray _ (Just n) -> case unFix n of
@@ -809,7 +820,7 @@ inferExpr (Fix node') = do
                 then return t
                 else do
                     ctx <- State.gets esContext
-                    addConstraint $ Subtype et t (getLexeme e) ctx GeneralMismatch
+                    addConstraint $ Subtype et t (getLexeme e) ctx CastMismatch
                     return t
         C.CompoundLiteral ty e -> do
             t <- convertToTypeInfo ty

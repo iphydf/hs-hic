@@ -5,7 +5,8 @@
 module Main (main) where
 
 import qualified Control.Exception                                    as E
-import           Control.Monad                                        (when)
+import           Control.Monad                                        (foldM,
+                                                                       when)
 import           Data.Aeson                                           (encode)
 import qualified Data.ByteString                                      as B
 import qualified Data.ByteString.Lazy                                 as BL
@@ -15,7 +16,9 @@ import           Data.Functor.Identity                                (Identity 
                                                                        runIdentity)
 import           Data.List                                            (find,
                                                                        intercalate,
-                                                                       nub)
+                                                                       isSuffixOf,
+                                                                       nub,
+                                                                       sortOn)
 import           Data.Map.Strict                                      (Map)
 import qualified Data.Map.Strict                                      as Map
 import           Data.Maybe                                           (fromMaybe,
@@ -35,24 +38,28 @@ import qualified Language.Cimple.Program                              as Program
 import           Language.Hic                                         (HicState (..),
                                                                        Phase (..),
                                                                        emptyState,
+                                                                       executePhase,
                                                                        runToPhase)
 import           Language.Hic.Ast                                     (HicNode (..),
                                                                        Node,
                                                                        NodeF (..))
 import           Language.Hic.Core.Errors                             (Context (..),
-                                                                       ErrorInfo (..))
+                                                                       ErrorInfo (..),
+                                                                       TypeError (..))
 import           Language.Hic.Core.Pretty                             (ppErrorInfo)
 import           Language.Hic.Inference.Analyze                       (nodeName)
 import           Language.Hic.Inference.Program                       (Program (..),
                                                                        fromCimple,
+                                                                       fromCimpleWith,
                                                                        toCimple)
 import           Language.Hic.Pretty                                  (ppNode)
-import           Language.Hic.Refined.Inference                       (ProductState (..),
-                                                                       RefinedResult (..),
-                                                                       inferRefined)
-import           Language.Hic.Refined.Pretty                          (ppAnyRefinedType)
-import           Language.Hic.Refined.Registry                        (Registry (..))
-import           Language.Hic.Refined.Types                           (AnyRigidNodeF (..))
+import           Language.Hic.Refined.BufferSize                      (World (..))
+import           Language.Hic.Refined.Inference                       (RefinedResult (..),
+                                                                       collectRefined,
+                                                                       collectedSize,
+                                                                       solveCollectedWith)
+import           Language.Hic.Refined.Registry                        (Registry (..),
+                                                                       TypeDefinition (..))
 import           Language.Hic.TypeSystem.Ordered.ArrayUsage           (runArrayUsageAnalysis)
 import           Language.Hic.TypeSystem.Ordered.Base                 (OrderedSolverResult (..),
                                                                        runOrderedSolver)
@@ -69,21 +76,31 @@ import qualified Language.Hic.TypeSystem.Standard.Constraints         as TC
 import           Language.Hic.TypeSystem.Standard.Solver              (solveConstraints)
 import           Options.Applicative
 import           Prettyprinter                                        (Doc,
-                                                                       Pretty (..),
                                                                        defaultLayoutOptions,
                                                                        layoutPretty,
-                                                                       unAnnotate,
-                                                                       (<+>))
+                                                                       unAnnotate)
 import qualified Prettyprinter.Render.Terminal                        as Terminal
 import qualified Prettyprinter.Render.Text                            as TextRender
 import           System.Exit                                          (ExitCode (..),
                                                                        exitFailure,
                                                                        exitSuccess)
-import           System.IO                                            (hIsTerminalDevice,
+import           System.IO                                            (hFlush,
+                                                                       hIsTerminalDevice,
                                                                        stdout)
 import           System.Process                                       (callProcess)
 import           Text.Groom                                           (groom)
 import           Text.Printf                                          (printf)
+
+runTimed :: String -> IO a -> IO a
+runTimed name phase = do
+    putStr $ "Phase: " ++ name ++ "..."
+    hFlush stdout
+    start <- getCurrentTime
+    res <- phase
+    end <- getCurrentTime
+    let duration = realToFrac (diffUTCTime end start) :: Double
+    printf " (%.3fs)\n" duration
+    return res
 
 parsePhase :: String -> Either String Phase
 parsePhase s =
@@ -114,18 +131,21 @@ parseSolver :: String -> Either String SolverType
 parseSolver s =
     case find (\(p) -> solverName p == s) [minBound .. maxBound] of
         Just p  -> Right p
-        Nothing -> Left $ "Unknown solver: " ++ s
+        Nothing -> Left $ "Unknown solver: " ++ s ++ " (available: " ++ intercalate ", " (map solverName [minBound .. maxBound]) ++ ")"
 
 data Options = Options
-    { optInputs     :: [FilePath]
-    , optExemplars  :: Bool
-    , optDumpJson   :: Maybe FilePath
-    , optStopAfter  :: Maybe Phase
-    , optMaxErrors  :: Int
-    , optSolver     :: SolverType
-    , optNoOwner    :: Bool
-    , optNoNullable :: Bool
-    , optColor      :: Bool
+    { optInputs        :: [FilePath]
+    , optExemplars     :: Bool
+    , optDumpJson      :: Maybe FilePath
+    , optStopAfter     :: Maybe Phase
+    , optMaxErrors     :: Int
+    , optSolver        :: SolverType
+    , optNoOwner       :: Bool
+    , optNoNullable    :: Bool
+    , optColor         :: Bool
+    , optCostReport    :: Int
+    , optAllowCasts    :: [FilePath]
+    , optCalledOutside :: Maybe FilePath
     }
 
 options :: Parser Options
@@ -155,6 +175,44 @@ options = Options
     <*> switch (long "no-owner" <> help "Disable owner checks")
     <*> switch (long "no-nullable" <> help "Disable nullable/nonnull checks")
     <*> switch (long "color" <> help "Always output color diagnostics")
+    <*> option auto
+        (  long "cost-report"
+        <> metavar "COUNT"
+        <> value 0
+        <> help "Show the COUNT functions that make the most type nodes and solver steps"
+        )
+    <*> many (strOption
+        (  long "allow-casts"
+        <> metavar "FILE"
+        <> help "Don't report casts between incompatible types in FILE (e.g. OS glue code)"
+        ))
+    <*> optional (strOption
+        (  long "called-outside"
+        <> metavar "FILE"
+        <> help "The functions (one name per line) code not given may call: every call of every other function is in the input"
+        ))
+
+-- | Print the top @n@ cost contributors in the refined analysis: functions by
+-- collected type nodes, functions by solver steps, and structs by type
+-- parameter count.
+costReport :: Int -> RefinedResult -> IO ()
+costReport n res = do
+    let functionOf (Just file) line = case Map.lookupLE line =<< Map.lookup file (rrFunctionStarts res) of
+            Just (_, name) -> (file, name)
+            Nothing        -> (file, "<top level>")
+        functionOf Nothing _ = ("<unknown>", "<unknown>")
+        steps = Map.fromListWith (+) [ (functionOf file line, k) | ((file, line), k) <- Map.toList (rrStepsByOrigin res) ]
+        top m = take n $ sortOn (negate . snd) $ Map.toList m
+        printRow ((file, name), k) = printf "    %9d  %s (%s)\n" k (T.unpack name) (reverse (takeWhile (/= '/') (reverse file)))
+    putStrLn $ "  Type nodes by function (top " ++ show n ++ "):"
+    mapM_ printRow (top (rrNodesByFunction res))
+    putStrLn $ "  Solver steps by function (top " ++ show n ++ "):"
+    mapM_ printRow (top steps)
+    -- Each void* field held directly or in by-value nested structs becomes a
+    -- type parameter propagated to every use of the struct.
+    let params = [ (C.lexemeText l, length ps) | (_, StructDef l ps _) <- Map.toList (regDefinitions (rrRegistry res)) ]
+    putStrLn $ "  Structs with the most type parameters (top " ++ show n ++ "):"
+    mapM_ (\(name, k) -> printf "    %9d  %s\n" k (T.unpack name)) (take n (sortOn (negate . snd) params))
 
 renderDoc :: Bool -> Doc Terminal.AnsiStyle -> IO ()
 renderDoc forceColor doc = do
@@ -163,11 +221,12 @@ renderDoc forceColor doc = do
         then Terminal.renderIO stdout (layoutPretty defaultLayoutOptions doc)
         else TextRender.renderIO stdout (layoutPretty defaultLayoutOptions (unAnnotate doc))
 
+-- | Strip annotations disabled by command-line options (@--no-owner@,
+-- @--no-nullable@), returning the program unchanged if none are disabled.
 filterProgram :: Options -> Program.Program Text -> Program.Program Text
-filterProgram opts prog =
-    let tus = Program.toList prog
-        tus' = runIdentity $ C.mapAst actions tus
-    in case Program.fromList tus' of
+filterProgram opts prog
+    | not (optNoOwner opts || optNoNullable opts) = prog
+    | otherwise = case Program.fromList (runIdentity (C.mapAst actions (Program.toList prog))) of
         Left err -> error $ "filterProgram: " ++ err
         Right p  -> p
   where
@@ -195,7 +254,7 @@ main = do
 
     E.handle handler $ E.finally (do
         opts <- execParser (info (options <**> helper) fullDesc)
-        result <- CIO.parseProgram (optInputs opts)
+        result <- runTimed "Parsing" $ CIO.parseProgram (optInputs opts)
         case result of
             Left err -> do
                 putStrLn $ "Parse error: " ++ err
@@ -204,7 +263,18 @@ main = do
                 let program = filterProgram opts program'
                 let targetPhase = fromMaybe maxBound (optStopAfter opts)
 
-                hicState <- runToPhase putStrLn targetPhase (emptyState program)
+                let runPhaseLogger msg = do
+                        putStr msg
+                        hFlush stdout
+
+                let phasesToRun = case optStopAfter opts of
+                        Just p  -> [minBound .. p]
+                        Nothing -> case optSolver opts of
+                            SolverOrdered -> [minBound .. maxBound]
+                            SolverSimple  -> []
+                            SolverRefined -> [PhaseGlobalStructural]
+
+                hicState <- foldM (executePhase runPhaseLogger) (emptyState program) phasesToRun
 
                 let dump p res = case optDumpJson opts of
                         Just base -> do
@@ -220,10 +290,10 @@ main = do
                 dump PhaseConstraintGen (hsConstraintGen hicState)
                 dump PhaseSolving (hsOrderedResult hicState)
 
-                let errors = case optSolver opts of
-                        SolverOrdered -> maybe [] osrErrors (hsOrderedResult hicState)
-                        SolverSimple  -> map snd (typeCheckProgram program)
-                        _ -> []
+                errors <- case optSolver opts of
+                    SolverOrdered -> return $ maybe [] osrErrors (hsOrderedResult hicState)
+                    SolverSimple  -> runTimed "Standard Type Checking" $ E.evaluate $ map snd (typeCheckProgram program)
+                    _ -> return []
 
                 let extractPath ei = case find isFile (errContext ei) of
                         Just (InFile p) -> p
@@ -257,20 +327,22 @@ main = do
                             putStrLn $ "... and " ++ show (length errors - optMaxErrors opts) ++ " more errors elided."
 
                 -- Hic Inference
-                let hicProgram = fromCimple program
+                -- Reuse the type system already built by the global structural
+                -- phase instead of recomputing it during inference.
+                hicProgram <- runTimed "Global Inference" $ E.evaluate $
+                    maybe fromCimple (fromCimpleWith . garTypeSystem) (hsGlobalStruct hicState) program
                 when (targetPhase >= PhaseSolving) $ do
-                    putStrLn "Global Inference..."
                     let stats = collectStats hicProgram
 
                     if optExemplars opts
                         then showExemplars (optColor opts) hicProgram
                         else do
-                            putStrLn "Comparing round-tripped ASTs..."
-                            let loweredProgram = toCimple hicProgram
-                            let originalList = Program.toList program
-                            let loweredMap = Map.fromList $ Program.toList loweredProgram
+                            runTimed "AST Round-tripping" $ do
+                                let loweredProgram = toCimple hicProgram
+                                let originalList = Program.toList program
+                                let loweredMap = Map.fromList $ Program.toList loweredProgram
 
-                            mapM_ (checkFile loweredMap) originalList
+                                mapM_ (checkFile loweredMap) originalList
 
                             putStrLn "\nDiagnostics:"
                             if null (progDiagnostics hicProgram)
@@ -286,19 +358,29 @@ main = do
                 when (optSolver opts == SolverRefined && targetPhase >= PhaseSolving) $ do
                     putStrLn "Refined Type Analysis..."
                     let ts = maybe Map.empty (garTypeSystem) (hsGlobalStruct hicState)
-                    let refinedResult = inferRefined ts hicProgram
-                    let hasWork = not (Map.null (rrSolverStates refinedResult))
+                    collected <- runTimed "Refined Constraint Collection" $ E.evaluate $ collectRefined ts hicProgram
+                    let graphSize = collectedSize collected
+                    putStrLn $ "  Graph size: " ++ show graphSize ++ " nodes"
+                    world <- maybe (return OpenWorld) (fmap (ClosedExcept . Set.fromList . filter (not . T.null) . map T.strip . T.lines) . Text.readFile) (optCalledOutside opts)
+                    refinedResult <- runTimed "Refined Solving" $ E.evaluate $ solveCollectedWith world hicProgram collected
+                    let hasWork = graphSize /= 0
                     if not hasWork
                         then putStrLn "  No refined types to analyze."
                         else do
-                            putStrLn $ "  Graph size: " ++ show (Map.size (rrSolverStates refinedResult)) ++ " nodes"
+                            putStrLn $ "  Solver steps: " ++ show (rrSolverSteps refinedResult)
+                            when (optCostReport opts > 0) $ costReport (optCostReport opts) refinedResult
                             putStrLn $ "  Registry size: " ++ show (Map.size (regDefinitions (rrRegistry refinedResult))) ++ " types"
-                            case rrSolved refinedResult of
-                                Right _ -> putStrLn "  Refined check successful."
-                                Left ps -> do
+                            -- Filter out cast-mismatch errors in files passed
+                            -- via --allow-casts before reporting errors.
+                            let allowedCast ei = case errType ei of
+                                    RefinedCastMismatch -> any (`isFileSuffix` extractPath ei) (optAllowCasts opts)
+                                    _                   -> False
+                                isFileSuffix file path = path == file || ('/' : file) `isSuffixOf` path
+                            case filter (not . allowedCast) (rrErrors refinedResult) of
+                                [] -> putStrLn "  Refined check successful."
+                                errors' -> do
                                     putStrLn "  Refined check failed."
 
-                                    let errors' = rrErrors refinedResult
                                     let paths' = nub $ map extractPath errors'
                                     fileCache' <- Map.fromList <$> mapM (\p -> do
                                         if p == "unknown"
@@ -318,19 +400,7 @@ main = do
                                                         else Nothing
                                                 Nothing -> Nothing
 
-                                        let states = rrSolverStates refinedResult
-                                        let ppN i = case Map.lookup i states of
-                                                Just n  -> ppAnyRefinedType ppN n
-                                                Nothing -> pretty i
-
                                         renderDoc (optColor opts) (ppErrorInfo path ei mSnippet)
-                                        putStrLn ""
-
-                                        let nodeL = Map.lookup (psNodeL ps) states
-                                        let nodeR = Map.lookup (psNodeR ps) states
-                                        renderDoc (optColor opts) $ "    NodeL:" <+> maybe "Nothing" (ppAnyRefinedType ppN) nodeL
-                                        putStrLn ""
-                                        renderDoc (optColor opts) $ "    NodeR:" <+> maybe "Nothing" (ppAnyRefinedType ppN) nodeR
                                         putStrLn "") (take (optMaxErrors opts) errors')
 
                                     exitFailure
@@ -375,10 +445,24 @@ countNode = foldFix $ \case
     CimpleNode f -> Map.unionsWith (+) f
     HicNode h    -> Map.insertWith (+) (nodeName h) 1 (Map.unionsWith (+) h)
 
+-- | Normalize AST nodes for round-trip comparison by stripping source
+-- locations and flattening 'C.Group' nodes in a single pass (equivalent to
+-- @'C.removeSloc' . 'C.elideGroups'@).
+comparable :: [C.Node (C.Lexeme Text)] -> [C.Node (C.Lexeme Text)]
+comparable = map (runIdentity . C.mapAst actions)
+  where
+    actions :: C.IdentityActions Identity Text
+    actions = C.identityActions
+        { C.doLexeme = \_ (C.L _ c t) _ -> pure (C.L (C.AlexPn 0 0 0) c t)
+        , C.doNodes = \_ _ next -> concatMap flatten <$> next
+        }
+    flatten (Fix (C.Group ns)) = concatMap flatten ns
+    flatten n                  = [n]
+
 checkFile :: Map FilePath [C.Node (C.Lexeme Text)] -> (FilePath, [C.Node (C.Lexeme Text)]) -> IO ()
 checkFile loweredMap (path, nodes) = do
-    let original = map (C.removeSloc . C.elideGroups) nodes
-    let roundtripped = map (C.removeSloc . C.elideGroups) (loweredMap Map.! path)
+    let original = comparable nodes
+    let roundtripped = comparable (loweredMap Map.! path)
 
     if original == roundtripped
         then return ()

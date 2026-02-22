@@ -21,6 +21,8 @@ import           Language.Hic.TypeSystem.Core.Base             (Phase (..),
                                                                 pattern Conflict,
                                                                 pattern Const,
                                                                 pattern Function,
+                                                                pattern Nonnull,
+                                                                pattern Nullable,
                                                                 pattern Pointer,
                                                                 pattern Singleton,
                                                                 pattern Sized,
@@ -242,6 +244,19 @@ spec = do
         Lattice.subtypeOf b c `shouldBe` True
         Lattice.subtypeOf a c `shouldBe` True
 
+    describe "substitute" $ do
+        let v = TS.FullTemplate (TS.TIdSolver 0 Nothing) Nothing
+            t = Template (TS.ftId v) (TS.ftIndex v)
+            subst val ty = toTypeInfo (substitute v (fromTypeInfo val) (fromTypeInfo ty))
+
+        it "keeps a Nonnull value in an unqualified template" $
+            subst (Nonnull (Pointer (BuiltinType S32Ty))) (Pointer t)
+                `shouldBe` Pointer (Nonnull (Pointer (BuiltinType S32Ty)))
+
+        it "lets a Nullable template override a Nonnull value" $
+            subst (Nonnull (Pointer (BuiltinType S32Ty))) (Nullable t)
+                `shouldBe` Nullable (Pointer (BuiltinType S32Ty))
+
     describe "lfp (Least Fixed Point)" $ do
         it "introduces a cycle for a simple self-reference X = Pointer X" $ do
             let v = TS.FullTemplate (TS.TIdSolver 0 Nothing) Nothing
@@ -265,7 +280,6 @@ spec = do
 
     describe "join is associative (regression tests)" $ do
         it "is associative for a known counterexample" $ do
-            pendingWith "Join associativity is violated for some complex Pointer/Qualified types"
             let t1 = Array (Just (Pointer VarArg)) []
                 t2 = Pointer (Pointer VarArg)
                 t3 = Pointer (Pointer (Array Nothing []))
@@ -293,7 +307,6 @@ spec = do
             Canonicalization.bisimilar r1 r2 `shouldBe` True
 
         it "is associative for Join failure repro 1" $ do
-            pendingWith "Hypothesis: join is not associative for complex Pointer/Qualified types, likely due to how getTargetState handles forceConst and QualState transitions."
             let t1 = Pointer (BuiltinType NullPtrTy)
                 t2 = Unconstrained
                 t3 = Pointer (Pointer VarArg)
@@ -308,7 +321,6 @@ spec = do
                 expectationFailure $ "r1: " ++ show r1 ++ "\nr2: " ++ show r2
 
         it "is associative for Join failure repro 2" $ do
-            pendingWith "Hypothesis: join is not associative for complex Pointer/Qualified types, likely due to how getTargetState handles forceConst and QualState transitions."
             let t1 = TS.Nullable (TS.Pointer (TS.Const (TS.Pointer (TS.Singleton TS.SizeTy 1))))
                 t2 = Array (Just (Pointer Unconstrained)) []
                 t3 = BuiltinType NullPtrTy

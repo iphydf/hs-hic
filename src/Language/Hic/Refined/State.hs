@@ -34,6 +34,24 @@ data ProductState = ProductState
     , psOrigin    :: Maybe (Lexeme Text)               -- ^ Source location of the constraint that triggered this state
     , psFile      :: Maybe FilePath                    -- ^ Source file of the constraint
     }
-    deriving (Show, Eq, Ord, Generic)
+    deriving (Show, Generic)
+
+-- | Ignores 'psOrigin' and 'psFile' (diagnostic metadata only), so identical
+-- sub-problems reached from different constraints share memoization entries.
+-- 'Ord' compares field by field without tuple allocation, as this is the
+-- solver's hottest comparison.
+instance Eq ProductState where
+    a == b = compare a b == EQ
+
+instance Ord ProductState where
+    compare a b =
+        compare (psNodeL a) (psNodeL b)
+        <> compare (psNodeR a) (psNodeR b)
+        <> compare (psPolarity a) (psPolarity b)
+        <> compare (psOneWay a) (psOneWay b)
+        <> compare (psGamma a) (psGamma b)
+        <> compare (psDepthL a) (psDepthL b)
+        <> compare (psDepthR a) (psDepthR b)
+        <> compare (psParentVar a) (psParentVar b)
 
 instance ToJSON ProductState
