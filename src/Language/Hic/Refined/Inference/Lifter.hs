@@ -27,7 +27,7 @@ import           Language.Hic.Refined.Types
 
 liftImplicitPolymorphism :: Registry Word32 -> State TranslatorState (Registry Word32)
 liftImplicitPolymorphism (Registry defs) = do
-    -- Pass 1: Identify implicit parameters for each definition
+    -- Add implicit parameters to each struct and union definition.
     defsWithImplicit <- Map.traverseWithKey (\name def -> do
         dtraceM ("liftImplicitPolymorphism: processing " ++ show name)
         case def of
@@ -37,7 +37,7 @@ liftImplicitPolymorphism (Registry defs) = do
         ) defs
     let reg = Registry defsWithImplicit
 
-    -- Pass 2: Update all VNominal nodes in tsNodes to include missing parameters
+    -- Pad partially applied 'VNominal' nodes with the new implicit parameters.
     st2 <- get
     let nids = Map.keys (tsNodes st2)
     dtraceM ("liftImplicitPolymorphism: Pass 2, tsNodes size=" ++ show (length nids))
@@ -54,9 +54,10 @@ liftImplicitPolymorphism (Registry defs) = do
                                 StructDef _ ps _ -> ps
                                 UnionDef _ ps _  -> ps
                                 _                -> []
-                        if length params < length formalParams
+                        -- A bare nominal with no arguments refers to any
+                        -- instance; only pad partially applied nominals.
+                        if not (null params) && length params < length formalParams
                         then do
-                            -- Missing parameters: fill with original variables from def
                             let missing = drop (length params) formalParams
                             missingIds <- mapM (\(tid', _) -> register $ AnyRigidNodeF (RObject (VVar tid' Nothing) (Quals False False))) missing
                             let res = AnyRigidNodeF (RObject (VNominal l (params ++ missingIds)) q)

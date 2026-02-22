@@ -5,19 +5,12 @@ module Language.Hic.TypeSystem.Standard.BaseSpec (spec) where
 
 import           Data.Text                             (Text)
 import qualified Data.Text                             as T
-import           GHC.Stack                             (HasCallStack)
-import qualified Language.Cimple                       as C
 import           Language.Hic.Core.Errors              (ErrorInfo (..))
 import           Language.Hic.Core.Pretty              (ppErrorInfo,
                                                         renderPlain)
 import           Language.Hic.TestUtils                (mustParse)
 import           Language.Hic.TypeSystem.Core.Base     (Phase (..))
 import qualified Language.Hic.TypeSystem.Standard.Base as TC
-import           Prettyprinter                         (Doc,
-                                                        defaultLayoutOptions,
-                                                        layoutPretty,
-                                                        unAnnotate)
-import           Prettyprinter.Render.Terminal         (AnsiStyle)
 import           Test.Hspec
 import           Test.QuickCheck                       (within)
 
@@ -38,8 +31,27 @@ shouldHaveNoErrors errors =
 spec :: Spec
 spec = do
     describe "Basic type checking" $ do
+        it "reports a nullable array parameter passed where a non-null pointer is required" $ do
+            prog <- mustParse
+                [ "void use(const uint8_t *_Nonnull p);"
+                , "void f(const uint8_t key[_Nullable 32]) { use(key); }"
+                ]
+            TC.typeCheckProgram prog `shouldSatisfy` (not . null)
+
+        it "passes a non-null array parameter where a non-null pointer is required" $ do
+            pendingWith "Standard checks the argument as the array's element type"
+            prog <- mustParse
+                [ "void use(const uint8_t *_Nonnull p);"
+                , "void f(const uint8_t key[_Nonnull 32]) { use(key); }"
+                ]
+            shouldHaveNoErrors $ TC.typeCheckProgram prog
+
         it "infers types of simple literals" $ do
             prog <- mustParse ["void f() { int x = 1; }"]
+            shouldHaveNoErrors $ TC.typeCheckProgram prog
+
+        it "infers types of literals with a suffix or in base 16" $ do
+            prog <- mustParse ["uint32_t f(uint32_t a) { return a + 1U + 0x10U + 10UL; }"]
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
         it "infers type of a variable" $ do
@@ -89,8 +101,19 @@ spec = do
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
         it "infers types of sizeof expressions" $ do
-            prog <- mustParse ["void f() { int s = sizeof(int); }"]
+            prog <- mustParse ["void f() { size_t s = sizeof(int); }"]
             shouldHaveNoErrors $ TC.typeCheckProgram prog
+
+        it "types sizeof specifically as size_t" $ do
+            prog <- mustParse ["void f(int x) { int *a = sizeof(int); int *b = sizeof(x); }"]
+            TC.typeCheckProgram prog `shouldHaveError`
+                [ "test.c: initializer type mismatch: expected int32_t*, got size_t"
+                , "  expected int32_t*, but got size_t"
+                , "  in function 'f'"
+                , "test.c:1: initializer type mismatch: expected int32_t*, got size_t"
+                , "  expected int32_t*, but got size_t"
+                , "  in function 'f'"
+                ]
 
         it "handles function parameters in scope" $ do
             prog <- mustParse ["void f(int x) { int y = x; }"]
@@ -218,7 +241,7 @@ spec = do
                 ]
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
-        it "handles array compatibility with different integer types" $ do
+        it "decays a char array to a char pointer" $ do
             prog <- mustParse
                 [ "void f() {"
                 , "    char a[8];"
@@ -517,10 +540,8 @@ spec = do
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
         it "demonstrates unsoundness: optimistic narrowing of variable to constant" $ do
-            -- See OrderedSolverSpec.hs for a detailed explanation of this
-            -- documented unsoundness. In short: we allow 'Builtin <: Singleton'
-            -- to support standard C comparisons (e.g. 'res == 0'), which allows
-            -- variables in comparisons to be unsoundly fixed to constants.
+            -- See Ordered/BaseSpec.hs: Builtin <: Singleton (for checks like
+            -- `res == 0`) lets `i == 0` narrow `i` to 0 globally.
             prog <- mustParse
                 [ "void set(void *a[2], int *pi, float *pf) {"
                 , "    a[0] = pi;"
@@ -528,7 +549,7 @@ spec = do
                 , "}"
                 , "void f(void **a, int i, int *p) {"
                 , "    if (i == 0) { return; }"
-                , "    *(a + i) = p;"
+                , "    a[i] = p;"
                 , "}"
                 ]
             shouldHaveNoErrors $ TC.typeCheckProgram prog
@@ -1106,6 +1127,29 @@ spec = do
                 ]
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
+        it "checks the return type of a non-null function pointer call" $ do
+            prog <- mustParse
+                [ "typedef int callback_cb(int x);"
+                , "void f(callback_cb *_Nonnull callback) {"
+                , "    int *v = callback(1);"
+                , "}"
+                ]
+            TC.typeCheckProgram prog `shouldHaveError`
+                [ "test.c:3: initializer type mismatch: expected int32_t*, got int32_t"
+                , "  expected int32_t*, but got int32_t"
+                , "  in function 'f'"
+                ]
+
+        it "checks the return type of a struct-member callback call" $ do
+            prog <- mustParse
+                [ "typedef int callback_cb(int x);"
+                , "struct Holder { callback_cb *cb; };"
+                , "void f(struct Holder *h) {"
+                , "    int *v = h->cb(1);"
+                , "}"
+                ]
+            TC.typeCheckProgram prog `shouldSatisfy` (not . null)
+
         it "handles function pointers with wrappers unified with typedefs" $ do
             prog <- mustParse
                 [ "typedef int callback_cb(void *_Nullable obj);"
@@ -1194,7 +1238,7 @@ spec = do
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
     describe "Networking types" $ do
-        it "handles sockaddr_in to sockaddr* implicit conversion" $ do
+        it "allows casting sockaddr_in* to const sockaddr*" $ do
             prog <- mustParse
                 [ "void f() {"
                 , "    struct sockaddr_in saddr = {0};"
@@ -1204,7 +1248,7 @@ spec = do
                 ]
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
-        it "handles sockaddr_in6 to sockaddr* implicit conversion" $ do
+        it "allows casting sockaddr_in6* to const sockaddr*" $ do
             prog <- mustParse
                 [ "void f() {"
                 , "    struct sockaddr_in6 saddr = {0};"
@@ -1251,7 +1295,7 @@ spec = do
                 ]
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
-        it "handles implicit conversion from int to bool in networking error checks" $ do
+        it "allows comparing bind's return value against -1" $ do
             prog <- mustParse
                 [ "void f(int s) {"
                 , "    struct sockaddr_in saddr = {0};"
@@ -1302,7 +1346,7 @@ spec = do
                 ]
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
-        it "handles ipv6_mreq initialization" $ do
+        it "checks ipv6_mreq initialisation" $ do
             prog <- mustParse ["void f() { struct ipv6_mreq mreq = {{{{0}}}}; }"]
             shouldHaveNoErrors $ TC.typeCheckProgram prog
 
@@ -1331,5 +1375,3 @@ spec = do
                 , "  where template T2 was bound to int32_t due to initializer type mismatch: expected T2, got int32_t"
                 , "        template T3 was bound to float due to initializer type mismatch: expected T3, got float"
                 ]
-
--- end of tests

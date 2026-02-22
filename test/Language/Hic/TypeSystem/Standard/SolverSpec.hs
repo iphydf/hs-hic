@@ -3,12 +3,8 @@
 module Language.Hic.TypeSystem.Standard.SolverSpec (spec) where
 
 import           Data.Fix                                     (Fix (..))
-import           Data.Map.Strict                              (Map)
-import qualified Data.Map.Strict                              as Map
-import           Data.Text                                    (Text)
 import qualified Data.Text                                    as T
 import qualified Language.Cimple                              as C
-import           Language.Hic.Core.Errors                     (ErrorInfo (..))
 import qualified Language.Hic.Core.Pretty                     as P
 import           Language.Hic.TestUtils                       (mustParseNodes)
 import qualified Language.Hic.TypeSystem.Core.Base            as TS
@@ -164,7 +160,7 @@ spec = do
         let errors = solveConstraints ts constraints
         errors `shouldSatisfy` (not . null)
 
-    it "handles nested struct initialization with braces" $ do
+    it "initialises nested structs with braces" $ do
         nodes <- mustParseNodes
             [ "struct Inner { int x; };"
             , "struct Outer { struct Inner i; };"
@@ -177,7 +173,7 @@ spec = do
             [] -> return ()
             _  -> expectationFailure $ T.unpack $ T.unlines $ map (P.renderPlain . (\ei -> P.ppErrorInfo "test.c" ei Nothing)) errors
 
-    it "handles ipv6_mreq initialization with deeply nested braces" $ do
+    it "initialises ipv6_mreq with deeply nested braces" $ do
         nodes <- mustParseNodes ["void f() { struct ipv6_mreq mreq = {{{{0}}}}; }"]
         let ts = TS.collect [("test.c", nodes)]
         let (constraints, _, _, _) = extractConstraints ts "test.c" (Fix (C.Group nodes)) 0 0
@@ -195,8 +191,7 @@ spec = do
         let ts = TS.collect [("test.c", nodes)]
         let (constraints, _, _, _) = extractConstraints ts "test.c" (Fix (C.Group nodes)) 0 0
         let errors = solveConstraints ts constraints
-        -- We don't necessarily expect an error here (it's valid C),
-        -- but we MUST NOT timeout.
+        -- Valid C, so no error is expected, and solving must not diverge.
         case errors of
             [] -> return ()
             _  -> expectationFailure $ T.unpack $ T.unlines $ map (P.renderPlain . (\ei -> P.ppErrorInfo "test.c" ei Nothing)) errors

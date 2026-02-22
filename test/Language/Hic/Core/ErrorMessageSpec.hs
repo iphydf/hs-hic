@@ -1,15 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.Core.ErrorMessageSpec (spec) where
 
-import qualified Data.Map.Strict                                      as Map
-import           Data.Text                                            (Text)
-import qualified Data.Text                                            as T
-import           GHC.Stack                                            (HasCallStack)
-import           Language.Hic.Core.Errors                             (ErrorInfo (..))
-import           Language.Hic.Core.Pretty                             (ppErrorInfo,
-                                                                       renderPlain)
 import           Language.Hic.Inference.EngineSpec                    (mustParse)
-import qualified Language.Hic.TypeSystem.Core.Base                    as TS
 import           Language.Hic.TypeSystem.Ordered.ArrayUsage           (runArrayUsageAnalysis)
 import           Language.Hic.TypeSystem.Ordered.Base                 (OrderedSolverResult (..),
                                                                        runOrderedSolver)

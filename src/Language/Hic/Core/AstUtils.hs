@@ -1,27 +1,27 @@
-{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE LambdaCase        #-}
+{-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.Core.AstUtils
     ( getLexeme
     , getAlexPosn
     , isLvalue
     , parseInteger
-    , readHex
     , isNonnullType
     , isNonnullParam
     , isExpression
     , getVar
+    , unwrapParam
     , getParamName
     ) where
 
 import           Control.Applicative ((<|>))
 import           Control.Monad       (join)
-import           Data.Char           (digitToInt)
 import           Data.Fix            (Fix (..), foldFix)
-import           Data.Foldable       (toList)
 import           Data.List           (find)
 import           Data.Maybe          (isJust)
 import           Data.Text           (Text)
 import qualified Data.Text           as T
-import           Language.Cimple     (AlexPosn (..), Lexeme (..))
+import qualified Data.Text.Read      as TR
+import           Language.Cimple     (AlexPosn (..))
 import qualified Language.Cimple     as C
 
 getAlexPosn :: C.Node (C.Lexeme l) -> Maybe AlexPosn
@@ -74,23 +74,46 @@ isLvalue = foldFix $ \case
     _                        -> False
 
 parseInteger :: Text -> Maybe Integer
-parseInteger val =
-    case T.unpack val of
-        ('0':'x':xs) -> Just (fromIntegral $ readHex xs)
-        xs -> case reads xs of
-            [(n, "")] -> Just n
-            _         -> Nothing
-
-readHex :: String -> Integer
-readHex xs = foldl (\acc x -> acc * 16 + fromIntegral (digitToInt x)) (0 :: Integer) xs
+parseInteger val = case T.stripPrefix "-" val of
+    Just neg -> negate <$> parseUnsigned neg
+    Nothing  -> parseUnsigned val
+  where
+    parseUnsigned raw =
+        let stripped = T.dropWhileEnd (`elem` ("uUlL" :: String)) raw
+        in case T.stripPrefix "0x" stripped <|> T.stripPrefix "0X" stripped of
+            Just hex -> case TR.hexadecimal hex of
+                Right (n, rest) | T.null rest -> Just n
+                _                             -> Nothing
+            Nothing -> case T.stripPrefix "0b" stripped <|> T.stripPrefix "0B" stripped of
+                Just bin | not (T.null bin) && T.all (\c -> c == '0' || c == '1') bin ->
+                    Just (T.foldl' (\acc c -> acc * 2 + if c == '1' then 1 else 0) 0 bin)
+                Just _ -> Nothing
+                Nothing -> case T.stripPrefix "0o" stripped <|> T.stripPrefix "0O" stripped of
+                    Just oct | not (T.null oct) && T.all (\c -> c >= '0' && c <= '7') oct ->
+                        Just (T.foldl' (\acc c -> acc * 8 + fromIntegral (fromEnum c - fromEnum '0')) 0 oct)
+                    Just _ -> Nothing
+                    Nothing -> case T.stripPrefix "0" stripped of
+                        Just "" -> Just 0
+                        Just oct | T.all (\c -> c >= '0' && c <= '7') oct ->
+                            Just (T.foldl' (\acc c -> acc * 8 + fromIntegral (fromEnum c - fromEnum '0')) 0 oct)
+                        Just _ -> Nothing
+                        Nothing -> case TR.decimal stripped of
+                            Right (n, rest) | T.null rest -> Just n
+                            _                             -> Nothing
 
 isNonnullType :: C.Node (C.Lexeme Text) -> Bool
-isNonnullType = foldFix $ \case
-    C.TyNonnull _ -> True
-    f              -> any id f
+isNonnullType (Fix node) = case node of
+    C.TyNonnull _  -> True
+    C.TyNullable _ -> False
+    C.TyConst t    -> isNonnullType t
+    C.TyOwner t    -> isNonnullType t
+    _              -> False
 
 isNonnullParam :: C.Node (C.Lexeme Text) -> Bool
-isNonnullParam (Fix (C.VarDecl ty _ _)) = isNonnullType ty
+isNonnullParam (Fix (C.VarDecl ty _ arrs)) = isNonnullType ty || any isNonnullArr arrs
+  where
+    isNonnullArr (Fix (C.DeclSpecArray C.Nonnull _)) = True
+    isNonnullArr _                                   = False
 isNonnullParam (Fix (C.NonNullParam _)) = True
 isNonnullParam (Fix (C.Commented _ p))  = isNonnullParam p
 isNonnullParam _                        = False
@@ -121,9 +144,16 @@ getVar (Fix (C.VarExpr (C.L _ _ name))) = Just name
 getVar (Fix (C.ParenExpr e))            = getVar e
 getVar _                                = Nothing
 
+-- | Strip parameter-level wrapper nodes ('C.NonNullParam', 'C.NullableParam',
+-- 'C.Commented') to reach the underlying declaration.
+unwrapParam :: C.Node (C.Lexeme Text) -> C.Node (C.Lexeme Text)
+unwrapParam (Fix (C.NonNullParam n))  = unwrapParam n
+unwrapParam (Fix (C.NullableParam n)) = unwrapParam n
+unwrapParam (Fix (C.Commented _ n))   = unwrapParam n
+unwrapParam n                         = n
+
 getParamName :: C.Node (C.Lexeme Text) -> Maybe Text
-getParamName (Fix (C.VarDecl _ (C.L _ _ name) _)) = Just name
-getParamName (Fix (C.NonNullParam n))             = getParamName n
-getParamName (Fix (C.Commented _ n))              = getParamName n
-getParamName _                                    = Nothing
+getParamName p = case unwrapParam p of
+    Fix (C.VarDecl _ (C.L _ _ name) _) -> Just name
+    _                                  -> Nothing
 

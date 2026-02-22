@@ -11,8 +11,7 @@ import           Data.Map.Strict                   (Map)
 import qualified Data.Map.Strict                   as Map
 import           Data.Text                         (Text)
 import qualified Language.Cimple                   as C
-import           Language.Hic.Core.TypeSystem      (TypeDescr (..), TypeInfo,
-                                                    pattern TypeRef)
+import           Language.Hic.Core.TypeSystem      (TypeDescr (..))
 import qualified Language.Hic.TypeSystem.Core.Base as TS
 
 import           Language.Hic.Ast                  (Node, NodeF (CimpleNode))

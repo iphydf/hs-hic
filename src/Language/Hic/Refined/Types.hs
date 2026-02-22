@@ -36,10 +36,8 @@ module Language.Hic.Refined.Types
     ) where
 
 import           Data.Aeson         (ToJSON (..))
-import           Data.Hashable      (Hashable)
+import           Data.Hashable      (Hashable (..))
 import           Data.IntMap.Strict (IntMap)
-import           Data.Map.Strict    (Map)
-import qualified Data.Map.Strict    as Map
 import           Data.Text          (Text)
 import           Data.Word          (Word32)
 import           GHC.Generics       (Generic)
@@ -55,29 +53,27 @@ data StdType
     | U64Ty | S64Ty
     | SizeTy
     | F32Ty | F64Ty
-    | NullPtrTy  -- ^ Semantic type for null pointer constants
+    | NullPtrTy  -- ^ Type of null pointer constants
     deriving (Show, Read, Eq, Ord, Generic, Bounded, Enum)
 
 instance Hashable StdType
 instance ToJSON StdType
 
--- | Classification of type structures for compile-time safety.
+-- | Kind index for 'RigidNodeF'.
 data StructureKind = KObject | KReference | KFunction
     deriving (Show, Eq, Ord, Generic, Bounded, Enum)
 
 instance Hashable StructureKind
 
--- | The core layered attribute model for the Refined Type System.
--- Kind-Indexed GADT to enforce 'Correct-by-Construction' invariants.
--- Notation: τ ::= RObject(σ, q) | RReference(ρ, n, o, q) | RFunction(args, ret) | ⊥ | ⊤
+-- | Core type node, indexed by 'StructureKind' so qualifiers, nullability, and
+-- ownership only appear where valid.
 data RigidNodeF (k :: StructureKind) tid a where
     RObject    :: ObjectStructure tid a -> Quals -> RigidNodeF 'KObject tid a
     RReference :: RefStructure tid a -> Nullability -> Ownership -> Quals -> RigidNodeF 'KReference tid a
     RFunction  :: [a] -> ReturnType a -> RigidNodeF 'KFunction tid a
     RTerminal  :: TerminalNode a -> RigidNodeF k tid a
 
--- | Existential wrapper for 'RigidNodeF' to allow homogeneous storage (e.g. Maps).
--- Notation: ∃k. RigidNodeF(k, tid, a)
+-- | Existential wrapper for 'RigidNodeF' for homogeneous storage (e.g. maps).
 data AnyRigidNodeF tid a where
     AnyRigidNodeF :: RigidNodeF k tid a -> AnyRigidNodeF tid a
 
@@ -119,54 +115,47 @@ instance Foldable (AnyRigidNodeF tid) where
 instance Traversable (AnyRigidNodeF tid) where
     traverse f (AnyRigidNodeF n) = AnyRigidNodeF <$> traverse f n
 
--- | Object Structure represents values (Structs, Enums, Builtins).
--- Correct-by-construction: Functions and Void are not objects.
--- Notation:
---   σ ::= Builtin(T) | Singleton(T, i) | Nominal(L, params) | Var(tid, index)
---       | ∃tid. σ | Σ (tag -> type) | PSize(τ) | Σ ci*Pi + k
+-- | Value types (structs, enums, builtins, etc.). Functions and void are not
+-- objects.
 data ObjectStructure tid a
     = VBuiltin   StdType
-    | VSingleton StdType Integer         -- ^ Refined literal (e.g., '0')
-    | VNominal   (Lexeme tid) [a]        -- ^ Nominal types with parameters
+    | VSingleton StdType Integer         -- ^ Singleton literal (e.g. @0@)
+    | VNominal   (Lexeme tid) [a]        -- ^ Nominal type with parameters
     | VEnum      (Lexeme tid)
     | VVar       tid (Maybe (Index tid)) -- ^ Type variable with optional index
-    | VExistential [tid] a               -- ^ ∃T. a (Hides parameters in 'a')
-    | VVariant     (IntMap a)            -- ^ Tag-to-Type mapping (Refined Union)
-    | VProperty   a PropertyKind         -- ^ Algebraic metadata (sizeof, alignof)
-    | VSizeExpr   [(a, Integer)]         -- ^ Pure linear expression: Σ (Ci * Propertyi)
+    | VExistential [tid] a               -- ^ ∃T. a (hides parameters in a)
+    | VVariant     (IntMap a)            -- ^ Tag-to-type mapping (refined union)
+    | VProperty   a PropertyKind         -- ^ Type property (sizeof, alignof, offsetof)
+    | VSizeExpr   [(a, Integer)]         -- ^ Linear combination: Σ (Ci * Propertyi)
     deriving (Show, Eq, Ord, Generic, Functor, Foldable, Traversable)
 
 instance (ToJSON tid, ToJSON a) => ToJSON (ObjectStructure tid a)
 
--- | Kinds of algebraic properties derived from types.
--- Notation: PSize | PAlign | POffset(f)
+-- | Compile-time properties of a type.
 data PropertyKind = PSize | PAlign | POffset Text
     deriving (Show, Eq, Ord, Generic)
 
 instance Hashable PropertyKind
 instance ToJSON PropertyKind
 
--- | Reference Structure represents indirection (Pointers and Arrays).
--- Notation: ρ ::= Arr(a, dims) | Ptr(target)
+-- | Indirection types (pointers and arrays).
 data RefStructure tid a
-    = Arr a [a] -- ^ Element type (must resolve to RObject), Dimensions
+    = Arr a [a] -- ^ Element type (must resolve to 'RObject') and dimensions
     | Ptr (PtrTarget tid a)
     deriving (Show, Eq, Ord, Generic, Functor, Foldable, Traversable)
 
 instance (ToJSON tid, ToJSON a) => ToJSON (RefStructure tid a)
 
--- | Valid targets for a pointer.
--- Notation: TargetObject(a) | TargetFunction(sig) | TargetOpaque(tid)
+-- | Target of a pointer.
 data PtrTarget tid a
-    = TargetObject   a                   -- ^ Pointer to a value (must be RObject)
-    | TargetFunction [a] (ReturnType a)  -- ^ Pointer to a function: args, return
-    | TargetOpaque   tid                 -- ^ Semantic replacement for void*
+    = TargetObject   a                   -- ^ Pointer to a value (must be 'RObject')
+    | TargetFunction [a] (ReturnType a)  -- ^ Pointer to a function (args and return type)
+    | TargetOpaque   tid                 -- ^ Opaque pointee (replaces @void*@)
     deriving (Show, Eq, Ord, Generic, Functor, Foldable, Traversable)
 
 instance (ToJSON tid, ToJSON a) => ToJSON (PtrTarget tid a)
 
 -- | Possible return types for a function.
--- Notation: RetVal(τ) | RetVoid
 data ReturnType a where
     RetVal  :: a -> ReturnType a
     RetVoid :: ReturnType a
@@ -182,23 +171,23 @@ instance ToJSON a => ToJSON (ReturnType a) where
     toJSON (RetVal a) = toJSON a
     toJSON RetVoid    = "void"
 
--- | Absolute lattice terminals.
+-- | Lattice terminals.
 data TerminalNode a
     = SBottom
-    | SAny         -- ^ Lattice Top (Universal supertype, Identity for Meet)
-    | SConflict    -- ^ Absorbing Error State (Inescapable conflict)
-    | STerminal a  -- ^ Deferred product state (e.g., recursive meet)
+    | SAny         -- ^ Lattice top (universal supertype, identity for meet)
+    | SConflict    -- ^ Absorbing error state
+    | STerminal a  -- ^ Deferred product state (e.g. recursive meet)
     deriving (Show, Eq, Ord, Generic, Functor, Foldable, Traversable)
 
 instance ToJSON a => ToJSON (TerminalNode a)
 
--- | Immutability bitfield.
+-- | Type qualifiers (constness and physical immutability).
 data Quals = Quals { qConst :: Bool, qPhysical :: Bool }
     deriving (Show, Eq, Ord, Generic)
 
 instance ToJSON Quals
 
--- | Nullability Lattice: Nonnull < Unspecified < Nullable
+-- | Nullability lattice: Nonnull < Unspecified < Nullable.
 data Nullability = QNonnull' | QUnspecified | QNullable'
     deriving (Show, Eq, Ord, Generic, Bounded, Enum)
 
@@ -210,7 +199,7 @@ data Ownership = QNonOwned' | QOwned'
 
 instance ToJSON Ownership
 
--- | Indexing for polymorphic variables (e.g., cbs[i]).
+-- | Index on a polymorphic variable (e.g. @cbs[i]@).
 data Index tid
     = ILit Integer
     | IVar tid
@@ -225,19 +214,49 @@ data LatticePhase = PGlobal | PLocal
 instance Hashable LatticePhase
 instance ToJSON LatticePhase
 
--- | Unique identity for templates and refined variables.
--- Supports locally stable Skolem variables for bisimulation.
+-- | Identifier for templates and refined variables, including locally stable
+-- Skolem variables for bisimulation.
 data TemplateId
     = TIdName Text
     | TIdParam LatticePhase Word32 (Maybe Text)
     | TIdSkolem {
-        skParentL :: Word32, -- ^ ID of the left parent node in product
-        skParentR :: Word32, -- ^ ID of the right parent node in product
-        skIndex   :: Word32  -- ^ Index of the binder
+        skParentL :: Word32, -- ^ Left parent node ID in the product
+        skParentR :: Word32, -- ^ Right parent node ID in the product
+        skIndex   :: Word32  -- ^ Binder index
       }
-    | TIdInstance Integer    -- ^ Bind to a unique pointer instance ID
-    | TIdDeBruijn Word32     -- ^ Canonicalized variable for memoization
-    deriving (Show, Eq, Ord, Generic)
+    | TIdInstance Integer    -- ^ Unique pointer instance ID
+    | TIdDeBruijn Word32     -- ^ Canonicalised variable for memoisation
+    deriving (Show, Generic)
 
-instance Hashable TemplateId
+-- | Ignores the display-name hint on 'TIdParam' across 'Eq', 'Ord', and
+-- 'Hashable'. The same parameter may carry different name hints at different
+-- use sites while remaining the same variable, matching the solver's
+-- 'variableKey'.
+instance Eq TemplateId where
+    a == b = compare a b == EQ
+
+instance Ord TemplateId where
+    compare (TIdName a) (TIdName b)                 = compare a b
+    compare (TIdParam p i _) (TIdParam q j _)       = compare (p, i) (q, j)
+    compare (TIdSkolem a b c) (TIdSkolem d e f)     = compare (a, b, c) (d, e, f)
+    compare (TIdInstance a) (TIdInstance b)         = compare a b
+    compare (TIdDeBruijn a) (TIdDeBruijn b)         = compare a b
+    compare a b                                     = compare (rank a) (rank b)
+      where
+        rank :: TemplateId -> Int
+        rank = \case
+            TIdName{}     -> 0
+            TIdParam{}    -> 1
+            TIdSkolem{}   -> 2
+            TIdInstance{} -> 3
+            TIdDeBruijn{} -> 4
+
+instance Hashable TemplateId where
+    hashWithSalt s = \case
+        TIdName t        -> s `hashWithSalt` (0 :: Int) `hashWithSalt` t
+        TIdParam p i _   -> s `hashWithSalt` (1 :: Int) `hashWithSalt` p `hashWithSalt` i
+        TIdSkolem a b c  -> s `hashWithSalt` (2 :: Int) `hashWithSalt` a `hashWithSalt` b `hashWithSalt` c
+        TIdInstance i    -> s `hashWithSalt` (3 :: Int) `hashWithSalt` i
+        TIdDeBruijn i    -> s `hashWithSalt` (4 :: Int) `hashWithSalt` i
+
 instance ToJSON TemplateId

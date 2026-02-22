@@ -10,10 +10,9 @@ module Language.Hic.Refined.Context
     , pushMapping
     , getMapping
     , setRefinement
-    , deleteRefinement
     , getRefinement
-    , unsafeGetTag
-    , unsafeGetId
+    , changedKeys
+    , clearChanged
     ) where
 
 import           Data.Aeson         (ToJSON)
@@ -21,11 +20,13 @@ import           Data.Bits          (shiftL, shiftR, xor, (.&.), (.|.))
 import           Data.Hashable      (Hashable (..))
 import           Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
-import           Data.Word          (Word16, Word32, Word64)
+import           Data.IntSet        (IntSet)
+import qualified Data.IntSet        as IntSet
+import           Data.Word          (Word32, Word64)
 import           GHC.Generics       (Generic)
 
--- | The Variable Mapping Context (Γ) used for existential bisimulation.
--- Represented as a 128-bit bitfield.
+-- | Variable mapping context (Γ) for existential bisimulation, stored as a
+-- 128-bit bitfield.
 --
 -- Word 1: [ 0-7: Count | 8-63: Items 0-13 (4 bits each) ]
 -- Word 2: [ 0-63: Items 14-29 (4 bits each) ]
@@ -41,24 +42,27 @@ instance ToJSON MappingContext
 data MappingRefinements = MappingRefinements
     { mrRefinements :: IntMap Word32
     , mrHash        :: {-# UNPACK #-} Word64
+    , mrChanged     :: IntSet
+      -- ^ Keys modified since the last 'clearChanged', allowing the solver to
+      -- inspect per-step updates without diffing whole maps.
     }
     deriving (Show, Generic)
 
 instance ToJSON MappingRefinements
 
 instance Eq MappingRefinements where
-    (MappingRefinements _ h1) == (MappingRefinements _ h2) = h1 == h2
+    a == b = mrHash a == mrHash b
 
 instance Ord MappingRefinements where
-    compare (MappingRefinements _ h1) (MappingRefinements _ h2) = compare h1 h2
+    compare a b = compare (mrHash a) (mrHash b)
 
 emptyContext :: MappingContext
 emptyContext = MappingContext 0 0
 
 emptyRefinements :: MappingRefinements
-emptyRefinements = MappingRefinements IntMap.empty 0
+emptyRefinements = MappingRefinements IntMap.empty 0 IntSet.empty
 
--- | Pushes a new mapping onto the context (stack-like).
+-- | Push a new mapping onto the context stack.
 pushMapping :: Int -> MappingContext -> MappingContext
 pushMapping mapping (MappingContext w1 w2) =
     let count :: Int
@@ -78,7 +82,7 @@ pushMapping mapping (MappingContext w1 w2) =
         newW1 = (shiftedW1 `shiftL` 8) .|. ((fromIntegral mapping .&. 0xF) `shiftL` 8) .|. newCount
     in MappingContext newW1 newW2
 
--- | Retrieves a mapping by its De Bruijn index.
+-- | Look up a mapping by De Bruijn index.
 getMapping :: Int -> MappingContext -> Maybe Int
 getMapping idx (MappingContext w1 w2) =
     let count = fromIntegral (w1 .&. 0xFF)
@@ -87,7 +91,7 @@ getMapping idx (MappingContext w1 w2) =
             then Just $ fromIntegral ((w1 `shiftR` (8 + idx * 4)) .&. 0xF)
             else Just $ fromIntegral ((w2 `shiftR` ((idx - 14) * 4)) .&. 0xF)
 
--- | Records a refinement for a variable.
+-- | Record a refinement for a variable.
 setRefinement :: Int -> Word32 -> MappingRefinements -> MappingRefinements
 setRefinement key nodeID r =
     case IntMap.lookup key (mrRefinements r) of
@@ -95,31 +99,19 @@ setRefinement key nodeID r =
         Just oldID ->
             let newMap = IntMap.insert key nodeID (mrRefinements r)
                 newHash = mrHash r `xor` fromIntegral (hash (key, oldID)) `xor` fromIntegral (hash (key, nodeID))
-            in r { mrRefinements = newMap, mrHash = newHash }
+            in r { mrRefinements = newMap, mrHash = newHash, mrChanged = IntSet.insert key (mrChanged r) }
         Nothing ->
             let newMap = IntMap.insert key nodeID (mrRefinements r)
                 newHash = mrHash r `xor` fromIntegral (hash (key, nodeID))
-            in r { mrRefinements = newMap, mrHash = newHash }
+            in r { mrRefinements = newMap, mrHash = newHash, mrChanged = IntSet.insert key (mrChanged r) }
 
--- | Removes a refinement.
-deleteRefinement :: Int -> MappingRefinements -> MappingRefinements
-deleteRefinement key r =
-    case IntMap.lookup key (mrRefinements r) of
-        Nothing -> r
-        Just oldID ->
-            let newMap = IntMap.delete key (mrRefinements r)
-                newHash = mrHash r `xor` fromIntegral (hash (key, oldID))
-            in r { mrRefinements = newMap, mrHash = newHash }
-
--- | Retrieves a persistent refinement.
+-- | Look up a persistent refinement.
 getRefinement :: Int -> MappingRefinements -> Maybe Word32
 getRefinement key r = IntMap.lookup key (mrRefinements r)
 
--- | Dummy helper to satisfy existing API (to be removed after refactoring callers).
-unsafeGetTag :: Int -> MappingRefinements -> Word16
-unsafeGetTag _ _ = 0
+-- | Keys modified since the last 'clearChanged'.
+changedKeys :: MappingRefinements -> IntSet
+changedKeys = mrChanged
 
--- | Internal helper to retrieve an ID without verification.
--- ONLY for use in tests.
-unsafeGetId :: Int -> MappingRefinements -> Word32
-unsafeGetId idx r = IntMap.findWithDefault 0 idx (mrRefinements r)
+clearChanged :: MappingRefinements -> MappingRefinements
+clearChanged r = r { mrChanged = IntSet.empty }

@@ -65,7 +65,7 @@ spec = do
         let res = runCallGraphAnalysis prog
         Map.lookup "my_f" (cgrDirectCalls res) `shouldBe` Just Set.empty
 
-    it "identifies calls in initializers" $ do
+    it "identifies calls in initialisers" $ do
         prog <- mustParse ["int g(); void f() { int x = g(); }"]
         let res = runCallGraphAnalysis prog
         Map.lookup "f" (cgrDirectCalls res) `shouldBe` Just (Set.singleton "g")

@@ -6,15 +6,10 @@ module Language.Hic.Core.Types
     , lookupOrError
     ) where
 
-import           Data.Fix        (Fix (..))
 import           Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import           Data.Maybe      (fromMaybe)
-import           Data.Set        (Set)
 import           Data.Text       (Text)
-import qualified Data.Text       as Text
-import           GHC.Stack       (HasCallStack)
-import qualified Language.Cimple as C
 
 -- | A unique identifier for a C AST node.
 type NodeId = Int

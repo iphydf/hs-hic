@@ -18,11 +18,11 @@ import qualified Data.Map.Strict as Map
 import           Data.Text       (Text)
 import           GHC.Generics    (Generic)
 
--- | The PathContext tracks the symbolic state of the program within a scope.
--- It maps memory paths to their known refinements and tracks pointer aliases.
+-- | Symbolic state of the program within a scope, mapping memory paths to
+-- known refinements and tracking pointer aliases.
 data PathContext = PathContext
     { pcRefinements :: Map SymbolicPath ValueConstraint
-    , pcAliases     :: Map Text SymbolicPath -- ^ Lexical Alias Tracking (m2 = m1)
+    , pcAliases     :: Map Text SymbolicPath -- ^ Variable aliases (e.g. m2 = m1)
     }
     deriving (Show, Eq, Ord, Generic)
 
@@ -37,37 +37,36 @@ data SymbolicPath = SymbolicPath
 emptyPath :: SymbolicPath
 emptyPath = SymbolicPath (VarRoot "") []
 
--- | Extends a symbolic path with a new step.
+-- | Append a step to a symbolic path.
 extendPath :: PathStep -> SymbolicPath -> SymbolicPath
 extendPath step p = p { spSteps = spSteps p ++ [step] }
 
--- | Simplifies nested paths (e.g., following an alias).
+-- | Resolve the root of a path through the alias map, if present.
 simplifyPath :: Map Text SymbolicPath -> SymbolicPath -> SymbolicPath
 simplifyPath aliases p =
     case spRoot p of
         VarRoot v ->
             case Map.lookup v aliases of
                 Just base ->
-                    -- Substitute root and prepend its steps
                     SymbolicPath (spRoot base) (spSteps base ++ spSteps p)
                 Nothing -> p
         _ -> p
 
--- | The starting point of a symbolic path.
+-- | Starting point of a symbolic path.
 data PathRoot
     = VarRoot Text      -- ^ Local variable
     | ParamRoot Int     -- ^ Function parameter (for inter-procedural mapping)
-    | InstanceRoot Integer -- ^ Absolute unique Instance ID
+    | InstanceRoot Integer -- ^ Unique instance ID
     deriving (Show, Eq, Ord, Generic)
 
 -- | Steps in a symbolic path.
 data PathStep
     = FieldStep Text    -- ^ p->field
-    | IndexStep Integer -- ^ arr[0] (Literal)
-    | VarStep Text      -- ^ arr[i] (Symbolic index variable)
+    | IndexStep Integer -- ^ arr[0] (literal index)
+    | VarStep Text      -- ^ arr[i] (symbolic index)
     deriving (Show, Eq, Ord, Generic)
 
--- | Known symbolic values discovered via control flow (if/switch).
+-- | Value constraints learned from control flow (if/switch).
 data ValueConstraint
     = EqConst Integer
     | NotConst Integer

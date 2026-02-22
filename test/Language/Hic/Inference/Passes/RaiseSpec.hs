@@ -2,7 +2,7 @@
 module Language.Hic.Inference.Passes.RaiseSpec (spec) where
 
 import           Language.Hic.Inference.EngineSpec (checkInference)
-import           Test.Hspec                        (Spec, describe)
+import           Test.Hspec                        (Spec)
 
 spec :: Spec
 spec = do

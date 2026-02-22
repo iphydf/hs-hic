@@ -4,12 +4,11 @@
 {-# LANGUAGE LambdaCase        #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms   #-}
-module Language.Hic.TypeSystem.Standard.Base (typeCheckProgram, TypeCheckState(..), checkStmt, checkFunctionDefn, collectDefinitions, inferExpr, reportError, lookupMember, checkExprWithExpected) where
+module Language.Hic.TypeSystem.Standard.Base (typeCheckProgram, TypeCheckState(..), checkStmt, checkFunctionDefn, inferExpr, reportError, lookupMember, checkExprWithExpected) where
 
 import           Control.Applicative                          ((<|>))
 import           Control.Arrow                                (second)
-import           Control.Monad                                (foldM, forM_,
-                                                               join)
+import           Control.Monad                                (foldM)
 import           Control.Monad.State.Strict                   (State, StateT,
                                                                lift)
 import qualified Control.Monad.State.Strict                   as State
@@ -20,12 +19,10 @@ import           Data.List                                    (find)
 import           Data.Map.Strict                              (Map)
 import qualified Data.Map.Strict                              as Map
 import           Data.Maybe                                   (catMaybes,
-                                                               fromMaybe,
-                                                               isJust, mapMaybe)
+                                                               fromMaybe)
 import           Data.Set                                     (Set)
 import qualified Data.Set                                     as Set
 import           Data.Text                                    (Text)
-import qualified Data.Text                                    as T
 import qualified Data.Text                                    as Text
 import qualified Debug.Trace                                  as Debug
 import           Language.Cimple                              (Lexeme (..),
@@ -35,11 +32,8 @@ import qualified Language.Cimple.Program                      as Program
 import           Language.Hic.Core.AstUtils                   (getLexeme,
                                                                isLvalue)
 import           Language.Hic.Core.Errors
-import           Language.Hic.Core.Pretty                     (explainType,
-                                                               ppErrorInfo,
-                                                               showType)
+import           Language.Hic.Core.Pretty                     (explainType)
 import           Language.Hic.Core.TypeSystem                 (FullTemplate,
-                                                               FullTemplateF (..),
                                                                Invariant (..),
                                                                Phase (..),
                                                                StdType (..),
@@ -49,7 +43,6 @@ import           Language.Hic.Core.TypeSystem                 (FullTemplate,
                                                                TypeInfoF (..),
                                                                TypeRef (..),
                                                                TypeSystem,
-                                                               isVoid,
                                                                pattern Array,
                                                                pattern BuiltinType,
                                                                pattern Conflict,
@@ -73,10 +66,8 @@ import           Language.Hic.Core.TypeSystem                 (FullTemplate,
                                                                pattern Unconstrained,
                                                                pattern Var,
                                                                pattern VarArg,
-                                                               templateIdBaseName,
-                                                               templateIdToText)
-import           Language.Hic.TypeSystem.Core.Base            (builtin,
-                                                               containsTemplate,
+                                                               templateIdBaseName)
+import           Language.Hic.TypeSystem.Core.Base            (containsTemplate,
                                                                getInnerType,
                                                                getTypeLexeme,
                                                                isAnyStruct,
@@ -90,15 +81,8 @@ import           Language.Hic.TypeSystem.Core.Base            (builtin,
                                                                promote, unwrap)
 import qualified Language.Hic.TypeSystem.Core.Base            as TS
 import qualified Language.Hic.TypeSystem.Core.Base            as TypeSystem
-import           Language.Hic.TypeSystem.Core.BuiltinMap      (builtinMap)
 import           Language.Hic.TypeSystem.Standard.Constraints (extractConstraints)
 import           Language.Hic.TypeSystem.Standard.Solver      (solveConstraints)
-import           Prettyprinter                                (Doc,
-                                                               defaultLayoutOptions,
-                                                               layoutPretty,
-                                                               unAnnotate)
-import           Prettyprinter.Render.Terminal                (AnsiStyle,
-                                                               renderStrict)
 
 debugging :: Bool
 debugging = False
@@ -256,48 +240,10 @@ resolveType ty = case unFix ty of
         foldl (\m k@(_, mTy) -> Map.insert k (fromMaybe (TS.Unsupported "cycle") mTy) m) acc ks
 
 
-
-insertType :: Lexeme Text -> TypeDescr 'Global -> TypeCheck ()
-insertType name ty = do
-    let nameText = C.lexemeText name
-    existing <- State.gets (Map.lookup nameText . tcsTypeSystem)
-    case (ty, existing) of
-        -- If we have a typedef that points to a struct/union/enum of the same name,
-        -- and we already have the definition, ignore the typedef.
-        (AliasDescr _ _ (TypeRef _ (L _ _ tid) _), Just StructDescr{}) | templateIdBaseName tid == nameText ->
-            return ()
-        (AliasDescr _ _ (TypeRef _ (L _ _ tid) _), Just UnionDescr{})  | templateIdBaseName tid == nameText ->
-            return ()
-        (AliasDescr _ _ (TypeRef _ (L _ _ tid) _), Just EnumDescr{})   | templateIdBaseName tid == nameText ->
-            return ()
-
-        -- If we are adding a definition and we have a typedef of the same name
-        -- that points to this name, overwrite it.
-        (StructDescr{}, Just (AliasDescr _ _ (TypeRef _ (L _ _ tid) _))) | templateIdBaseName tid == nameText ->
-            State.modify $ \s -> s { tcsTypeSystem = Map.insert nameText ty (tcsTypeSystem s) }
-        (UnionDescr{}, Just (AliasDescr _ _ (TypeRef _ (L _ _ tid) _)))  | templateIdBaseName tid == nameText ->
-            State.modify $ \s -> s { tcsTypeSystem = Map.insert nameText ty (tcsTypeSystem s) }
-
-        -- Merge struct/union definitions, keeping the one with members.
-        (StructDescr _ _ mems _, Just (StructDescr _ _ existingMems _)) ->
-            if not (null mems) || null existingMems
-                then State.modify $ \s -> s { tcsTypeSystem = Map.insert nameText ty (tcsTypeSystem s) }
-                else return ()
-        (UnionDescr _ _ mems _, Just (UnionDescr _ _ existingMems _)) ->
-            if not (null mems) || null existingMems
-                then State.modify $ \s -> s { tcsTypeSystem = Map.insert nameText ty (tcsTypeSystem s) }
-                else return ()
-
-        -- Otherwise, just overwrite. Pass 1 information is generally better.
-        _ ->
-            State.modify $ \s -> s { tcsTypeSystem = Map.insert nameText ty (tcsTypeSystem s) }
-
-
 -- | Infer the type of an expression
 inferExpr :: Node (Lexeme Text) -> TypeCheck (TypeInfo 'Local)
 inferExpr (Fix node) = atExpr (Fix node) $ do
     case node of
-        -- Literals
         LiteralExpr C.Int _    -> return $ BuiltinType S32Ty
         LiteralExpr C.Char _   -> return $ BuiltinType CharTy
         LiteralExpr C.Bool _   -> return $ BuiltinType BoolTy
@@ -319,7 +265,6 @@ inferExpr (Fix node) = atExpr (Fix node) $ do
                                 Just ([], body) -> inferExpr body
                                 _               -> return $ BuiltinType S32Ty
 
-        -- Variables
         VarExpr (L _ _ name) -> do
             vars <- State.gets tcsVars
             case Map.lookup name vars of
@@ -332,7 +277,6 @@ inferExpr (Fix node) = atExpr (Fix node) $ do
                             reportTypeError $ UndefinedVariable name
                             return $ BuiltinType VoidTy
 
-        -- Unary Operators
         UnaryExpr op expr -> do
             case op of
                 C.UopIncr -> checkLvalue expr
@@ -355,7 +299,6 @@ inferExpr (Fix node) = atExpr (Fix node) $ do
                 then reportTypeError NotALValue
                 else return ()
 
-        -- Binary Operators
         BinaryExpr lhs op rhs -> do
             lt <- inferExpr lhs
             rt <- inferExpr rhs
@@ -400,7 +343,6 @@ inferExpr (Fix node) = atExpr (Fix node) $ do
                     unify lt rt GeneralMismatch (getLexeme lhs)
                     return $ promote lt rt
 
-        -- Function Calls & Macro Instantiation
         FunctionCall fun args -> do
             case fun of
                 Fix (VarExpr (L _ _ name)) -> macroOrFunc name fun args
@@ -416,7 +358,6 @@ inferExpr (Fix node) = atExpr (Fix node) $ do
                             return ret
                         Nothing -> return $ BuiltinType VoidTy
 
-        -- Member Access
         MemberAccess base l@(L _ _ _) -> do
             bt <- inferExpr base
             lookupMember bt l
@@ -430,7 +371,6 @@ inferExpr (Fix node) = atExpr (Fix node) $ do
                     reportTypeError $ DereferencingNonPointer rt
                     return $ BuiltinType VoidTy
 
-        -- Array Access
         ArrayAccess base _ -> do
             bt <- inferExpr base
             rt <- resolveType bt
@@ -442,35 +382,29 @@ inferExpr (Fix node) = atExpr (Fix node) $ do
                     reportTypeError $ ArrayAccessNonArray rt
                     return $ BuiltinType VoidTy
 
-        -- Parentheses
         ParenExpr expr -> inferExpr expr
 
-        -- Casts
         CastExpr ty expr -> do
             t <- convertToTypeInfo ty
             at <- inferExpr expr
             unify t at GeneralMismatch (getLexeme expr)
             return t
 
-        -- Compound Literal
         CompoundLiteral ty expr -> do
             t <- convertToTypeInfo ty
             at <- inferExpr expr
             unify t at GeneralMismatch (getLexeme expr)
             return t
 
-        -- Sizeof
         SizeofExpr _ -> return $ BuiltinType SizeTy
         SizeofType _ -> return $ BuiltinType SizeTy
 
-        -- Initialiser List
         InitialiserList exprs -> do
             tys <- mapM inferExpr exprs
             case tys of
                 []    -> return $ Array Nothing []
                 (t:_) -> return $ Array (Just t) tys
 
-        -- Assignment
         AssignExpr lhs _ rhs -> do
             if not (isLvalue lhs)
                 then reportTypeError NotALValue
@@ -480,7 +414,6 @@ inferExpr (Fix node) = atExpr (Fix node) $ do
             unify lt rt AssignmentMismatch (getLexeme lhs)
             return lt
 
-        -- Ternary operator
         TernaryExpr cond thenExpr elseExpr -> do
             checkExprWithExpected (BuiltinType BoolTy) cond
             tt <- inferExpr thenExpr
@@ -667,11 +600,8 @@ instantiateMacro name params args body = withContext (InMacro name) $ do
             reportTypeError $ MacroArgumentMismatch name (length params) (length args)
             return $ BuiltinType VoidTy
         else do
-            -- Infer types of arguments
             argTypes <- mapM inferExpr args
-            -- Save current variable environment
             oldVars <- State.gets tcsVars
-            -- Bind parameters to argument types
             let bindings = Map.fromList [ (p, (t, FromInference body)) | (p, t) <- zip params argTypes ]
             -- Handle variadic macros by binding __VA_ARGS__ to the remaining arguments
             let vaArgs = drop (length params) args
@@ -680,7 +610,6 @@ instantiateMacro name params args body = withContext (InMacro name) $ do
                                 _  -> Map.insert "__VA_ARGS__" (Array Nothing [], FromInference body) bindings -- Special handling for __VA_ARGS__ expansion
             dtraceM $ "instantiateMacro: " ++ Text.unpack name ++ " bindings=" ++ show bindings'
             State.modify $ \s -> s { tcsVars = Map.union bindings' (tcsVars s) }
-            -- Type-check the body with these bindings
             dtraceM ("instantiateMacro: " ++ Text.unpack name ++ " body node type=" ++ show (fmap (const ()) (unFix body)))
             res <- case body of
                 Fix (MacroBodyStmt stmt) -> do
@@ -693,7 +622,6 @@ instantiateMacro name params args body = withContext (InMacro name) $ do
                 _ -> do
                     dtraceM ("instantiateMacro: Branch other")
                     inferExpr body
-            -- Restore environment
             State.modify $ \s -> s { tcsVars = oldVars }
             return res
 
@@ -783,7 +711,7 @@ replaceVoidWithTemplate t                    = return t
 
 -- | Add array dimensions to a type
 addArrays :: TypeInfo 'Local -> [Node (Lexeme Text)] -> TypeCheck (TypeInfo 'Local)
-addArrays = foldM add
+addArrays ty0 dims = TS.declaredArray dims <$> foldM add ty0 dims
   where
     add ty (Fix (DeclSpecArray _ (Just n))) = case unFix n of
         LiteralExpr C.Int l -> return $ Array (Just ty) [IntLit (fmap TS.mkId l)]
@@ -866,11 +794,10 @@ checkStmt (Fix node) = atStmt (Fix node) $ do
 checkFunctionDefn :: Node (Lexeme Text) -> TypeCheck ()
 checkFunctionDefn (Fix (FunctionDefn _ (Fix (FunctionPrototype _ l@(L _ _ name) params)) body)) = withContext (InFunction name) $ do
     dtraceM $ "checkFunctionDefn: " ++ Text.unpack name
-    -- Collect parameter types from this definition
     paramBindings <- mapM getParamBinding params
     let paramVars = Map.fromList [ (n, (t, FromDefinition n (Just l))) | (n, t) <- catMaybes paramBindings ]
 
-    -- Unify with global signature from Pass 1 to connect templates
+    -- Unify with the global signature to connect templates.
     vars <- State.gets tcsVars
     retSig <- case Map.lookup name vars of
         Just (Function ret psSig, _) -> do
@@ -878,13 +805,10 @@ checkFunctionDefn (Fix (FunctionDefn _ (Fix (FunctionPrototype _ l@(L _ _ name) 
             return $ Just ret
         _ -> return Nothing
 
-    -- Save current variable environment
     oldVars <- State.gets tcsVars
     oldRet <- State.gets tcsReturnType
-    -- Add parameters to environment and set return type
     let funcVar = Map.singleton "__func__" (Pointer (Const (BuiltinType CharTy)), FromDefinition "__func__" (Just l))
     State.modify $ \s -> s { tcsVars = Map.union funcVar (Map.union paramVars (tcsVars s)), tcsReturnType = retSig }
-    -- Check body
     checkStmt body
 
     -- Apply inferred bindings to the function's own signature
@@ -896,11 +820,9 @@ checkFunctionDefn (Fix (FunctionDefn _ (Fix (FunctionPrototype _ l@(L _ _ name) 
             ps' <- mapM applyBindings ps
             let newSig = Function ret' ps'
             dtraceM $ "Updated signature for " ++ Text.unpack name ++ ": " ++ show newSig
-            -- Update oldVars with the new signature
             let oldVars' = Map.insert name (newSig, prov) oldVars
             State.modify $ \s -> s { tcsVars = oldVars', tcsReturnType = oldRet }
         _ ->
-            -- Restore environment
             State.modify $ \s -> s { tcsVars = oldVars, tcsReturnType = oldRet }
 
     applyBindingsToTypeSystem
@@ -1113,6 +1035,7 @@ unify expected actual reason ml = withContext (InUnification expected actual rea
 
 
 bind :: TemplateId 'Local -> Maybe (TypeInfo 'Local) -> TypeInfo 'Local -> MismatchReason -> Maybe (Lexeme Text) -> TypeCheck ()
+bind (TIdRec _) _ _ _ _ = return ()
 bind name index ty reason ml = do
     dtraceM $ "bind: " ++ show name ++ " to " ++ show ty
     bounds <- State.gets tcsBounds
@@ -1247,144 +1170,3 @@ isTemplate = \case
     Template _ _ -> True
     _ -> False
 
-
--- | Collect all top-level definitions, including macros
-collectDefinitions :: [Node (Lexeme Text)] -> TypeCheck ()
-collectDefinitions = mapM_ collectDef
-  where
-    collectDef (Fix node) = case node of
-        PreprocDefineMacro (L _ _ name) params body -> do
-            let paramNames = mapMaybe getParamName params
-            State.modify $ \s -> s { tcsMacros = Map.insert name (paramNames, body) (tcsMacros s) }
-        PreprocDefineConst (L _ _ name) body -> do
-            State.modify $ \s -> s { tcsMacros = Map.insert name ([], body) (tcsMacros s) }
-        PreprocDefine (L _ _ _) -> return ()
-        FunctionDefn _ (Fix (FunctionPrototype ty l@(L _ _ name) params)) _ -> do
-            vars <- State.gets tcsVars
-            if Map.member name vars && Map.member name builtinMap
-                then return ()
-                else do
-                    retTy <- convertToTypeInfo ty
-                    paramTypes <- mapM (convertToTypeInfo . getParamType) params
-                    State.modify $ \s -> s { tcsVars = Map.insert name (Function retTy paramTypes, FromDefinition name (Just l)) (tcsVars s) }
-        FunctionDecl _ (Fix (FunctionPrototype ty l@(L _ _ name) params)) -> do
-            vars <- State.gets tcsVars
-            if Map.member name vars && Map.member name builtinMap
-                then return ()
-                else do
-                    retTy <- convertToTypeInfo ty
-                    paramTypes <- mapM (convertToTypeInfo . getParamType) params
-                    State.modify $ \s -> s { tcsVars = Map.insert name (Function retTy paramTypes, FromDefinition name (Just l)) (tcsVars s) }
-        VarDeclStmt (Fix (VarDecl ty l@(L _ _ name) arrs)) _ -> do
-            t <- convertToTypeInfo ty >>= flip addArrays arrs
-            State.modify $ \s -> s { tcsVars = Map.insert name (t, FromDefinition name (Just l)) (tcsVars s) }
-        ConstDecl ty l@(L _ _ name) -> do
-            t <- convertToTypeInfo ty
-            State.modify $ \s -> s { tcsVars = Map.insert name (t, FromDefinition name (Just l)) (tcsVars s) }
-        ConstDefn _ ty l@(L _ _ name) _ -> do
-            t <- convertToTypeInfo ty
-            State.modify $ \s -> s { tcsVars = Map.insert name (t, FromDefinition name (Just l)) (tcsVars s) }
-        AggregateDecl node' -> collectDef node'
-        Typedef ty l@(L _ _ _) _ -> do
-            collectDef ty
-            t <- convertToTypeInfo ty
-            let tg = TS.toGlobal t
-            insertType l (AliasDescr l (TypeSystem.getTemplates tg) tg)
-        TypedefFunction (Fix (FunctionPrototype ty (L _ _ name) params)) -> do
-            retTy <- convertToTypeInfo ty
-            paramTypes <- mapM (convertToTypeInfo . getParamType) params
-            -- Refresh templates so that the typedef itself doesn't share global templates
-            ft <- refreshTemplates (Function retTy paramTypes)
-            case ft of
-                Function retTy' paramTypes' -> do
-                    let retTyG = TS.toGlobal retTy'
-                        paramTypesG = map TS.toGlobal paramTypes'
-                        templates = TypeSystem.collectTemplates (retTyG : paramTypesG)
-                    dtraceM $ "TypedefFunction: " ++ Text.unpack name ++ " templates=" ++ show templates
-                    State.modify $ \s -> s { tcsTypeSystem = Map.insert name (FuncDescr (L (C.AlexPn 0 0 0) C.IdVar name) templates retTyG paramTypesG) (tcsTypeSystem s) }
-                _ -> error "impossible"
-        Struct l@(L _ _ _) members -> do
-            dtraceM $ "collectDef: Struct " ++ Text.unpack (C.lexemeText l)
-            mTypes <- concat <$> mapM collectMember members
-            let mTypesG = map (second TS.toGlobal) mTypes
-                mTypes' = [ Var (fmap TIdName l') ty | (l', ty) <- mTypesG ]
-            insertType l (StructDescr l (TypeSystem.collectTemplates mTypes') mTypesG [])
-        Union l@(L _ _ _) members -> do
-            mTypes <- concat <$> mapM collectMember members
-            let mTypesG = map (second TS.toGlobal) mTypes
-                mTypes' = [ Var (fmap TIdName l') ty | (l', ty) <- mTypesG ]
-            insertType l (UnionDescr l (TypeSystem.collectTemplates mTypes') mTypesG [])
-        EnumDecl l@(L _ _ _) members _ -> do
-            let mNames = concatMap collectEnumNames members
-            let enumTy = TypeRef EnumRef (fmap TS.mkId l) []
-            forM_ mNames $ \lx@(L _ _ n) ->
-                State.modify $ \s -> s { tcsVars = Map.insert n (enumTy, FromDefinition n (Just lx)) (tcsVars s) }
-            insertType l (EnumDescr l (map EnumMem (map (fmap TIdName) mNames)))
-        EnumConsts (Just l@(L _ _ _)) members -> do
-            let mNames = concatMap collectEnumNames members
-            let enumTy = TypeRef EnumRef (fmap TS.mkId l) []
-            forM_ mNames $ \lx@(L _ _ n) ->
-                State.modify $ \s -> s { tcsVars = Map.insert n (enumTy, FromDefinition n (Just lx)) (tcsVars s) }
-            insertType l (EnumDescr l (map EnumMem (map (fmap TIdName) mNames)))
-        EnumConsts Nothing members -> do
-            let mNames = concatMap collectEnumNames members
-            forM_ mNames $ \lx@(L _ _ n) ->
-                State.modify $ \s -> s { tcsVars = Map.insert n (BuiltinType S32Ty, FromDefinition n (Just lx)) (tcsVars s) }
-        Group nodes -> mapM_ collectDef nodes
-        ExternC nodes -> mapM_ collectDef nodes
-        PreprocIf _ thenNodes elseNode -> do
-            mapM_ collectDef thenNodes
-            collectDef elseNode
-        PreprocIfdef _ thenNodes elseNode -> do
-            mapM_ collectDef thenNodes
-            collectDef elseNode
-        PreprocIfndef _ thenNodes elseNode -> do
-            mapM_ collectDef thenNodes
-            collectDef elseNode
-        PreprocElse nodes' -> mapM_ collectDef nodes'
-        Commented _ node' -> collectDef node'
-        CommentInfo _ -> return ()
-        node' -> dtraceM $ "collectDef: skipping " ++ show (fmap (const ()) node')
-
-    getParamName (Fix (MacroParam (L _ _ n))) = Just n
-    getParamName _                            = Nothing
-
-    collectEnumNames (Fix (Enumerator name _)) = [name]
-    collectEnumNames (Fix (Commented _ node')) = collectEnumNames node'
-    collectEnumNames (Fix (Group nodes'))      = concatMap collectEnumNames nodes'
-    collectEnumNames _                         = []
-
-    getParamType :: Node (Lexeme Text) -> Node (Lexeme Text)
-    getParamType (Fix (VarDecl ty _ arrs)) = foldr (\_ t -> Fix (TyPointer t)) ty arrs
-    getParamType (Fix (CallbackDecl (L _ _ ty) _)) = Fix (TyFunc (L (C.AlexPn 0 0 0) C.IdVar ty))
-    getParamType (Fix (NonNullParam p)) = getParamType p
-    getParamType (Fix (NullableParam p)) = getParamType p
-    getParamType t                      = t -- Should handle more cases
-
-    collectMember (Fix (MemberDecl (Fix (VarDecl ty (L _ _ name) arrs)) _)) = do
-        t <- convertToTypeInfo ty >>= flip addArrays arrs
-        dtraceM $ "collectMember: name=" ++ Text.unpack name ++ " ty=" ++ show t
-        return [(L (C.AlexPn 0 0 0) C.IdVar name, t)]
-    collectMember (Fix (Commented _ node')) = do
-        dtraceM "collectMember: Commented"
-        collectMember node'
-    collectMember (Fix (Group nodes')) = do
-        dtraceM "collectMember: Group"
-        concat <$> mapM collectMember nodes'
-    collectMember (Fix (PreprocIf _ thenNodes elseNode)) = do
-        m1 <- concat <$> mapM collectMember thenNodes
-        m2 <- collectMember elseNode
-        return $ m1 ++ m2
-    collectMember (Fix (PreprocIfdef _ thenNodes elseNode)) = do
-        m1 <- concat <$> mapM collectMember thenNodes
-        m2 <- collectMember elseNode
-        return $ m1 ++ m2
-    collectMember (Fix (PreprocIfndef _ thenNodes elseNode)) = do
-        m1 <- concat <$> mapM collectMember thenNodes
-        m2 <- collectMember elseNode
-        return $ m1 ++ m2
-    collectMember (Fix (PreprocElse nodes')) =
-        concat <$> mapM collectMember nodes'
-    collectMember _node'@(Fix inner) = do
-        dtraceM $ "collectMember: skipping " ++ show (fmap (const ()) inner)
-        return []

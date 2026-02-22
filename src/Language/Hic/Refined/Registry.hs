@@ -14,19 +14,19 @@ import           Language.Cimple                (Lexeme (..))
 import           Language.Hic.Refined.LatticeOp (Variance (..))
 import           Language.Hic.Refined.Types     (TemplateId)
 
--- | The Registry stores the formal definitions of all nominal types.
--- It is the source of truth for struct arity and structural links.
+-- | Definitions of all nominal types, including their template parameters and
+-- fields.
 data Registry a = Registry
     { regDefinitions :: Map Text (TypeDefinition a)
     }
     deriving (Show, Eq, Ord, Generic)
 
--- | Formal definition of a Nominal type.
+-- | Definition of a nominal type.
 data TypeDefinition a
     = StructDef
         { sdName       :: Lexeme Text
-        , sdParameters :: [(TemplateId, Variance)] -- ^ Structural parameters with variance
-        , sdMembers    :: [Member a]              -- ^ Internal fields
+        , sdParameters :: [(TemplateId, Variance)] -- ^ Type parameters and their variance
+        , sdMembers    :: [Member a]              -- ^ Fields
         }
     | UnionDef
         { udName       :: Lexeme Text
@@ -39,9 +39,9 @@ data TypeDefinition a
         }
     deriving (Show, Eq, Ord, Generic)
 
--- | A member field within a struct or union.
+-- | Field in a struct or union.
 data Member a = Member
     { mName :: Lexeme Text
-    , mType :: a -- ^ Type reference (ID or Symbolic)
+    , mType :: a -- ^ Field type (node ID or symbolic)
     }
     deriving (Show, Eq, Ord, Generic)

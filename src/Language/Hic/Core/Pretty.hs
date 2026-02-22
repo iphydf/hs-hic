@@ -12,24 +12,18 @@ module Language.Hic.Core.Pretty
     , explainType
     , ppType
     , ppStdType
-    , ppTypeDescr
     , showType
     , renderPlain
     , dedupDocs
     ) where
 
-import           Control.Monad.State.Strict    (State, evalState)
-import qualified Control.Monad.State.Strict    as State
 import           Data.Fix                      (Fix (..), foldFix)
 import qualified Data.Graph                    as Graph
 import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
 import           Data.Maybe                    (mapMaybe)
-import           Data.Set                      (Set)
 import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
-import qualified Data.Text                     as T
-import qualified Data.Text.IO                  as T
 import qualified Data.Tree                     as Tree
 import           Language.Cimple               (AlexPosn (..), Lexeme (..),
                                                 sloc)
@@ -37,25 +31,10 @@ import qualified Language.Cimple               as C
 import           Language.Hic.Core.Errors
 import           Language.Hic.Core.TypeSystem  (FullTemplate,
                                                 FullTemplateF (..),
-                                                StdType (..), TemplateId (..),
-                                                TypeDescr (..), TypeInfo,
+                                                StdType (..), TypeInfo,
                                                 TypeInfoF (..), TypeRef (..),
-                                                pattern Array,
-                                                pattern BuiltinType,
-                                                pattern Const, pattern EnumMem,
-                                                pattern ExternalType,
                                                 pattern FullTemplate,
-                                                pattern Function,
-                                                pattern IntLit, pattern NameLit,
-                                                pattern Nonnull,
-                                                pattern Nullable, pattern Owner,
-                                                pattern Pointer,
-                                                pattern Singleton,
-                                                pattern Sized, pattern Template,
-                                                pattern TypeRef,
-                                                pattern Unsupported,
-                                                pattern Var, pattern VarArg,
-                                                templateIdToText)
+                                                pattern Template)
 import qualified Language.Hic.Core.TypeSystem  as TypeSystem
 import           Prettyprinter
 import           Prettyprinter.Render.Terminal (AnsiStyle, Color (..), bold,
@@ -149,6 +128,7 @@ ppReason = \case
     ArgumentMismatch i -> "argument" <+> pretty i
     AssignmentMismatch -> "assignment"
     InitializerMismatch -> "initializer"
+    CastMismatch -> "cast"
 
 ppNodeSnippet :: C.NodeF (Lexeme Text) a -> Doc AnsiStyle
 ppNodeSnippet = \case
@@ -175,6 +155,7 @@ ppTypeError = \case
                             ArgumentMismatch i -> "argument" <+> literalStyle (pretty i) <+> "type mismatch"
                             AssignmentMismatch -> "assignment type mismatch"
                             InitializerMismatch -> "initializer type mismatch"
+                            CastMismatch -> "cast type mismatch"
             baseErr = reasonDoc <> ":" <+> "expected" <+> ppType exp' <> "," <+> "got" <+> ppType act
         in case mDetail of
             Just detail -> baseErr <> line <> indent 2 (ppMismatchDetail detail)
@@ -197,6 +178,145 @@ ppTypeError = \case
     CustomError msg -> pretty msg
     RefinedVariantMismatch -> "refined variant mismatch"
     RefinedNullabilityMismatch -> "refined nullability mismatch"
+    RefinedCastMismatch -> "cast between incompatible types"
+    ArgumentTooShort f i needed known ->
+        "argument" <+> literalStyle (pretty i) <+> "of" <+> varStyle (pretty f) <+> "needs" <+> literalStyle (pretty needed)
+            <+> "elements, but" <+> maybe "its size isn't known" (\k -> "it's only known to have" <+> literalStyle (pretty k)) known
+    ArgumentTooSmall f i needed known ->
+        "argument" <+> literalStyle (pretty i) <+> "of" <+> varStyle (pretty f) <+> "must be at least" <+> literalStyle (pretty needed)
+            <> ", but" <+> maybe "no lower bound is known" (\k -> "it is only known to be at least" <+> literalStyle (pretty k)) known
+    ArgumentTooBig f i most known ->
+        "argument" <+> literalStyle (pretty i) <+> "of" <+> varStyle (pretty f) <+> "must be at most" <+> literalStyle (pretty most)
+            <> ", but" <+> maybe "no upper bound is known" (\k -> "it can be up to" <+> literalStyle (pretty k)) known
+    PointeeTooBig f i most known ->
+        "target of argument" <+> literalStyle (pretty i) <+> "of" <+> varStyle (pretty f) <+> "must be at most" <+> literalStyle (pretty most)
+            <> ", but" <+> maybe "no upper bound is known" (\k -> "it can be up to" <+> literalStyle (pretty k)) known
+    ArgumentsUnbalanced f terms c known ->
+        let argument i = "argument" <+> literalStyle (pretty i)
+            times n i = if n == 1 then argument i else literalStyle (pretty n) <+> "times" <+> argument i
+            -- Terms for one side of the sum, tagged True if added and False if
+            -- subtracted.
+            parts ts k = [ (n > 0, times (abs n) i) | (n, i) <- ts ] ++ [ (k > 0, literalStyle (pretty (abs k))) | k /= 0 ]
+            side ps = case ps of
+                (True, x) : rest -> hsep (x : concatMap op rest)
+                _                -> hsep (literalStyle "0" : concatMap op ps)
+            op (plus, x) = [if plus then "+" else "-", x]
+            relation = case break ((== 1) . fst) terms of
+                (before, (_, i) : after) ->
+                    argument i <+> "of" <+> varStyle (pretty f) <+> "must be at least"
+                        <+> side (parts [ (negate n, j) | (n, j) <- before ++ after ] (negate c))
+                _ -> "the arguments of" <+> varStyle (pretty f) <+> "must make" <+> side (parts terms c) <+> "at least 0"
+        in relation <> ", but" <+> maybe "nothing is known about how they relate" (\k -> "it's only known to be" <+> literalStyle (pretty (negate k)) <+> "short") known
+    SignedOverflow lo hi least most ->
+        "signed arithmetic may overflow: value ranges from" <+> maybe "any number" (literalStyle . pretty) lo
+            <+> "to" <+> maybe "any number" (literalStyle . pretty) hi
+            <> ", outside type range" <+> literalStyle (pretty least) <+> "to" <+> literalStyle (pretty most)
+    DivisionByZero what ->
+        "divisor" <+> varStyle (pretty what) <+> "may be zero"
+    DivisionOverflow what ->
+        "signed division" <+> varStyle (pretty what) <+> "may overflow (minimum value divided by -1)"
+    InvalidShift what lo hi bits ->
+        "shift" <+> varStyle (pretty what) <+> "may be invalid for width" <+> literalStyle (pretty bits)
+            <> ": count can be from" <+> maybe "any number" (literalStyle . pretty) lo
+            <+> "to" <+> maybe "any number" (literalStyle . pretty) hi
+    AssertMayFail cond ->
+        "assert may fail:" <+> literalStyle (pretty cond) <+> "isn't known to hold here"
+    PreconditionMayFail f cond ->
+        "assert in" <+> varStyle (pretty f) <+> "may fail:" <+> literalStyle (pretty cond) <+> "is not proven at this call site"
+    PlatformOutsideItsLayer what ->
+        varStyle (pretty what) <+> "is OS-specific; only platform files (os_*.c) may use it"
+    NegativeToUnsigned what ty least ->
+        varStyle (pretty what) <+> "may be negative where it's converted to" <+> varStyle (pretty ty)
+            <> ", which changes it: it can be as low as" <+> maybe "any number" (literalStyle . pretty) least
+    TooBigForSigned what ty most ->
+        varStyle (pretty what) <+> "may exceed the range of" <+> varStyle (pretty ty) <+> "on conversion; value can be up to"
+            <+> maybe "any number" (literalStyle . pretty) most
+    IndexOutOfBounds arr ix known least most ->
+        varStyle (pretty ix) <+> "may be out of bounds of" <+> varStyle (pretty arr) <> ": it can be from"
+            <+> maybe "any number" (literalStyle . pretty) least <+> "to" <+> maybe "any number" (literalStyle . pretty) most
+            <> "," <+> maybe "and buffer size is unknown" (\k -> "and buffer size is" <+> literalStyle (pretty k)) known
+    PointerPastEnd ptr by known least most ->
+        varStyle (pretty ptr <+> "+" <+> pretty by) <+> "may be past the end of" <+> varStyle (pretty ptr) <> ":" <+> varStyle (pretty by)
+            <+> "can be from" <+> maybe "any number" (literalStyle . pretty) least <+> "to" <+> maybe "any number" (literalStyle . pretty) most
+            <> "," <+> maybe "and buffer size is unknown" (\k -> "and buffer size is" <+> literalStyle (pretty k)) known
+    MayBeNull what use surely ->
+        let state = if surely then "is null" else "may be null"
+        in case use of
+            Dereferenced     -> varStyle (pretty what) <+> state <+> "where it's dereferenced"
+            Offset           -> varStyle (pretty what) <+> state <+> "where it's offset"
+            Called           -> varStyle (pretty what) <+> state <+> "where it's called"
+            ArgumentOf f i   -> varStyle (pretty what) <+> state <> ", but argument" <+> literalStyle (pretty i) <+> "of" <+> varStyle (pretty f) <+> "must not be"
+            StoredIn place   -> varStyle (pretty what) <+> state <> ", but" <+> varStyle (pretty place) <+> "must not be"
+            ReturnedFrom f   -> varStyle (pretty what) <+> state <> ", but what" <+> varStyle (pretty f) <+> "returns must not be"
+            UsedBy f         -> varStyle (pretty what) <+> state <> ", but" <+> varStyle (pretty f) <+> "follows it"
+    MayBeUnset what ->
+        varStyle (pretty what) <+> "may be used before it's set"
+    MayBeFreed what use ->
+        let state = "may point to freed memory"
+        in case use of
+            Dereferenced     -> varStyle (pretty what) <+> state <+> "where it's dereferenced"
+            Offset           -> varStyle (pretty what) <+> state <+> "where it's offset"
+            Called           -> varStyle (pretty what) <+> state <+> "where it's called"
+            ArgumentOf f i   -> varStyle (pretty what) <+> state <+> "where it's argument" <+> literalStyle (pretty i) <+> "of" <+> varStyle (pretty f)
+            StoredIn place   -> varStyle (pretty what) <+> state <+> "where it's stored in" <+> varStyle (pretty place)
+            ReturnedFrom f   -> varStyle (pretty what) <+> state <+> "where" <+> varStyle (pretty f) <+> "returns it"
+            UsedBy f         -> varStyle (pretty what) <+> state <+> "where" <+> varStyle (pretty f) <+> "uses it"
+    LeftFreed what f ->
+        varStyle (pretty what) <+> "may point to freed memory when" <+> varStyle (pretty f) <+> "returns"
+    FreedInside what ->
+        varStyle (pretty what) <+> "may not point to the start of allocated memory where it's freed"
+    WrongObject what given f taken ->
+        varStyle (pretty what) <+> "is a" <+> typeStyle (pretty given) <> ", but" <+> varStyle (pretty f) <+> "takes it for a" <+> typeStyle (pretty taken)
+    FreesAsValue f ->
+        "using" <+> varStyle (pretty f) <+> "as a value isn't supported: hic wouldn't see what is freed through it"
+    MacroUnread m ->
+        "macro" <+> varStyle (pretty m) <+> "isn't supported: hic can't tell what it does here, e.g. because it differs between builds"
+    FreedOnList what flag ->
+        varStyle (pretty what) <+> "may still be on a list where it's freed:" <+> literalStyle (pretty flag) <+> "isn't known to be false here"
+    BreaksCount what count maker releaser how ->
+        let counted = varStyle (pretty count) <+> "counts the objects" <+> varStyle (pretty maker) <+> "makes"
+        in case how of
+            NotCounted  -> varStyle (pretty what) <+> "is not proven to belong to the same holder from" <+> varStyle (pretty maker) <+> "expected by" <+> varStyle (pretty releaser) <> ":" <+> counted
+            OtherHolder -> varStyle (pretty what) <+> "gets an object made for another holder than" <+> varStyle (pretty releaser) <+> "is given for it:" <+> counted
+            MayMove     -> varStyle (pretty what) <+> "is copied whole and may come from another holder with tracked objects:" <+> counted
+            NotLetGo    -> varStyle (pretty what) <+> "isn't known to be freed where" <+> varStyle (pretty releaser) <+> "ends:" <+> counted
+            Lost        -> varStyle (pretty what) <+> "may be lost here without a call to" <+> varStyle (pretty releaser) <> ":" <+> counted
+    BreaksList what listName how ->
+        let onList = "the list of" <+> varStyle (pretty listName)
+        in case how of
+            ClearsFlag   -> varStyle (pretty what) <+> "is cleared while the node may still be on" <+> onList
+            StoresLink   -> varStyle (pretty what) <+> "receives a node not inserted at the head of" <+> onList <+> "with flag set"
+            TakesAddress -> varStyle (pretty what) <+> "has address taken and may be mutated as a field of" <+> onList
+            Overwrites   -> varStyle (pretty what) <+> "is stored to whole where it may be on" <+> onList
+            LinksFreed   -> varStyle (pretty what) <+> "may point to a freed node of" <+> onList
+            LinksTwice   -> varStyle (pretty what) <+> "may point to a node that another link points to in" <+> onList
+            NotTheLast   -> varStyle (pretty what) <+> "may not point to the last node of" <+> onList
+    ArgumentShorterThanLength f i j known most ->
+        "argument" <+> literalStyle (pretty i) <+> "of" <+> varStyle (pretty f) <+> "may have fewer elements than argument" <+> literalStyle (pretty j) <+> "says:"
+            <+> maybe "its size isn't known" (\k -> "it's known to have" <+> literalStyle (pretty k)) known
+            <> "," <+> maybe "and length is unknown" (\m -> "and length can reach" <+> literalStyle (pretty m)) most
+    PointersShorterThanNeeded f i known most ->
+        "the pointers in argument" <+> literalStyle (pretty i) <+> "of" <+> varStyle (pretty f) <+> "may point to fewer elements than it needs:"
+            <+> maybe "their sizes aren't known" (\k -> "each is known to have" <+> literalStyle (pretty k)) known
+            <> "," <+> maybe "and nothing is known about how many it needs" (\m -> "and it may need" <+> literalStyle (pretty m)) most
+    ArgumentShorterThanNeeded f i known most ->
+        "argument" <+> literalStyle (pretty i) <+> "of" <+> varStyle (pretty f) <+> "may have fewer elements than it needs:"
+            <+> maybe "its size isn't known" (\k -> "it's known to have" <+> literalStyle (pretty k)) known
+            <> "," <+> maybe "and nothing is known about how many it needs" (\m -> "and it may need" <+> literalStyle (pretty m)) most
+    BufferShorterThanLength buf len known most ->
+        varStyle (pretty buf) <+> "may have fewer elements than" <+> varStyle (pretty len) <+> "says:"
+            <+> maybe "its size isn't known" (\k -> "it's known to have" <+> literalStyle (pretty k)) known
+            <> "," <+> maybe "and length is unknown" (\m -> "and length can reach" <+> literalStyle (pretty m)) most
+    CountAboveCapacity count capacity ->
+        varStyle (pretty count) <+> "may be more than" <+> varStyle (pretty capacity)
+    HeldIndexOutOfBounds v table buf least most ->
+        varStyle (pretty v) <+> "may be out of bounds of" <+> varStyle (pretty buf) <> ", which" <+> varStyle (pretty table) <+> "holds indices into:"
+            <+> "it can be from" <+> maybe "anything" (literalStyle . pretty) least <+> "to" <+> maybe "anything" (literalStyle . pretty) most
+    HeldNotFollowed f table buf ->
+        varStyle (pretty table) <+> "holds indices into" <+> varStyle (pretty buf) <> ","
+            <+> (if f == "" then "but stored entries are not tracked here" else "but" <+> varStyle (pretty f) <+> "may store arbitrary values")
+    HeldBufferShrinks len table buf ->
+        varStyle (pretty len) <+> "may get smaller, but" <+> varStyle (pretty table) <+> "holds indices into" <+> varStyle (pretty buf)
 
 ppMismatchDetail :: MismatchDetail p -> Doc AnsiStyle
 ppMismatchDetail = \case
@@ -225,6 +345,7 @@ ppQualifier = keywordStyle . \case
     QOwner -> "owner"
     QNonnull -> "nonnull"
     QNullable -> "nullable"
+    QNullUnspecified -> "null_unspecified"
     QConst -> "const"
 
 ppProvenance :: Provenance p -> Doc AnsiStyle
@@ -235,7 +356,7 @@ ppProvenance = \case
     FromInference _ -> parens "inferred from context"
     Builtin -> parens "builtin"
 
--- | Trace the origin of a type to provide a "Chain of Logic"
+-- | Trace the template bindings behind a type to explain its origin.
 explainType :: Map (FullTemplate p) (TypeInfo p, Provenance p) -> TypeInfo p -> [Doc AnsiStyle]
 explainType bindings ty =
     let initialKeys = TypeSystem.collectUniqueTemplateVars [ty]
@@ -311,17 +432,6 @@ ppType = foldFix $ \case
     ConflictF -> errorStyle "conflict"
     ProxyF t -> t
     UnsupportedF msg -> errorStyle "unsupported" <> parens (pretty msg)
-
-ppTypeDescr :: TypeDescr p -> Doc AnsiStyle
-ppTypeDescr = \case
-    StructDescr l _ mems _ -> keywordStyle "struct" <+> typeStyle (ppLexeme l) <+> lbrace <> line <> indent 2 (vsep (map ppMember mems)) <> line <> rbrace
-    UnionDescr l _ mems _  -> keywordStyle "union" <+> typeStyle (ppLexeme l) <+> lbrace <> line <> indent 2 (vsep (map ppMember mems)) <> line <> rbrace
-    EnumDescr l _        -> keywordStyle "enum" <+> typeStyle (ppLexeme l)
-    IntDescr l std       -> keywordStyle "typedef" <+> ppStdType std <+> typeStyle (ppLexeme l)
-    FuncDescr l _ ret ps -> keywordStyle "typedef" <+> ppType ret <+> typeStyle (ppLexeme l) <> parens (hsep $ punctuate comma $ map ppType ps)
-    AliasDescr l _ t     -> keywordStyle "typedef" <+> ppType t <+> typeStyle (ppLexeme l)
-  where
-    ppMember (l, t) = ppType t <+> varStyle (ppLexeme l) <> semi
 
 showType :: TypeInfo p -> Text
 showType = renderPlain . ppType

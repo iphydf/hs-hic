@@ -16,19 +16,18 @@ module Language.Hic.TypeSystem.Ordered.Nullability
 
 import           Control.Monad.Identity     (Identity (..))
 import           Data.Aeson                 (ToJSON)
-import           Data.Fix                   (Fix (..), foldFix, unFix)
-import           Data.Foldable              (foldMap, toList)
-import           Data.List                  (foldl')
+import           Data.Fix                   (Fix (..), unFix)
+import           Data.Foldable              (toList)
+import qualified Data.List                  as List
 import           Data.Map.Strict            (Map)
 import qualified Data.Map.Strict            as Map
-import           Data.Maybe                 (fromMaybe, mapMaybe)
+import           Data.Maybe                 (mapMaybe)
 import           Data.Set                   (Set)
 import qualified Data.Set                   as Set
 import           Data.Text                  (Text)
 import qualified Data.Text                  as T
 import qualified Debug.Trace                as Debug
 import           GHC.Generics               (Generic)
-import           Language.Cimple            (NodeF (..))
 import qualified Language.Cimple            as C
 import qualified Language.Cimple.Program    as Program
 import           Language.Hic.Core.AstUtils (getAlexPosn, getParamName, getVar,
@@ -113,7 +112,7 @@ runNullabilityAnalysis program =
     getProtoName _                                              = Nothing
 
     computeNodeStatementFacts nnMap funcName node =
-        snd $ foldl' (\(facts, acc) stmt ->
+        snd $ List.foldl' (\(facts, acc) stmt ->
             let newFacts = transferStmt nnMap facts stmt
                 acc' = case getAlexPosn stmt of
                          Just pos ->

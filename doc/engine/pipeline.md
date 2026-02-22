@@ -1,157 +1,68 @@
-# Soundness and Multi-Pass Type Checking
+# `hic-check` Pipeline and Phases
 
-This document describes the sound multi-pass architecture of the `cimple-hic`
-type checker. The system is designed for **formal soundness**, specifically
-addressing the challenges of `void*` templates and heterogeneous arrays in C.
+`hic-check` (`tools/hic-check.hs`) parses all input Cimple files into one `Language.Cimple.Program`. It then runs one of three solver pipelines selected by `--solver` (`refined`, `ordered`, or `simple`), optionally stopped early with `--stop-after`.
 
-## The Soundness Problem: Index Ambiguity
+## Execution paths in `hic-check`
 
-The type checker supports limited dependent types by indexing templates with
-symbolic values (e.g., `Template T (Just 0)` vs `Template T (Just i)`).
-Soundness is compromised when an array is accessed via both literal and variable
-indices if they are treated as independent.
+| Mode | `executePhase` phases run | Type / safety checks | AST lifting & round-trip |
+| :--- | :--- | :--- | :--- |
+| `--solver refined` (default) | `PhaseGlobalStructural` only | `collectRefined` + `solveCollectedWith` (Refined solver and companion analyses) | Runs after Phase 1 (before Refined); round-trips unless `--exemplars` |
+| `--solver ordered` | All 7 phases (`PhaseGlobalStructural` .. `PhaseSolving`) | Reports `osrErrors` from `PhaseSolving` | Runs after `PhaseSolving`; round-trips unless `--exemplars` |
+| `--solver simple` | None | `typeCheckProgram` (`Standard` 4-pass solver) | Runs after `Standard` (rebuilding `TS.collect`); round-trips unless `--exemplars` |
+| `--stop-after <phase>` | `PhaseGlobalStructural` .. `<phase>` | Skipped if `<phase> < PhaseSolving` | `fromCimpleWith` still runs; round-trip and Refined are skipped if `<phase> < PhaseSolving` |
 
-### Example of Unsoundness
+If you pass `--dump-json BASE`, `hic-check` writes all 7 `BASE-<phase>.json` files after `executePhase`, putting `null` in the files for phases that did not run.
 
-```c
-void set(Registry *r, int i, void *o) { r->h[i].o = o; } // Index 'i' (Variable)
-void f(Registry *r) {
-    set(r, 0, some_float_ptr);         // Binds T_idx_i to float
-    r->h[0].handler = some_int_handler; // Binds T_idx_0 to int
-}
-```
+## The 7 phases of `Language.Hic.Phase`
 
-If `T_idx_i` and `T_idx_0` are independent, the solver misses the conflict.
+We define these 7 phases in `src/Language/Hic.hs` for `--solver ordered` and `--stop-after`.
 
-## The Soundness Problem: Flow-Insensitivity
+### Phase 1: `PhaseGlobalStructural` (`Ordered/HotspotAnalysis.hs`)
 
-The type checker must account for control-flow guards like null-checks to avoid
-false positives. Without this, a `_Nullable` pointer checked for null and then
-used safely is flagged as an error.
+We run `TS.collect` across the whole program to build the global `TypeSystem` (struct, union, enum, typedef, and function descriptors with normalised `P0`, `P1`, ... template parameters) and record generic hotspots (declarations containing templates).
 
-### Example
+### Phase 2: `PhaseArrayUsage` (`Ordered/ArrayUsage.hs`)
 
-```c
-void f(int *_Nullable p) {
-    if (p == nullptr) return;
-    *p = 1; // Safe, but requires flow sensitivity to know p is Nonnull here
-}
-```
+We classify every array into one of three flavours based on its index expressions across the program:
 
-## Sound Multi-Pass Architecture
+- `FlavorHomogeneous` means only variable indices are used.
+- `FlavorHeterogeneous` means only literal indices are used.
+- `FlavorMixed` means both literal and variable indices are used.
 
-To ensure soundness and avoid infinite fixpoint loops, the type checker uses a
-sequential multi-pass pipeline.
+`ConstraintGeneration` does not promote `FlavorMixed` arrays to `FlavorHomogeneous`. Literal indices still produce indexed templates (`Template T (Just idx)`), while variable indices produce unindexed templates (`Template T Nothing`). On `c-toxcore`, packet and callback registries are classified as `FlavorHomogeneous`.
 
-### Phase 1: Global Structural Analysis
+### Phase 3: `PhaseCallGraph` (`Ordered/CallGraph.hs`)
 
--   **Goal:** Build the global `TypeSystem` and identify generic "Hotspots".
--   **Hotspot Detection:** Flag any struct containing `void*` or any function
-    signature using generic templates.
--   **Normalization:** Templates are normalized to consistent names (e.g., `P0`,
-    `P1`) to allow comparison across different parts of the AST.
+The call-graph phase builds the direct-call graph and computes bottom-up Strongly Connected Components (`Acyclic` and `Cyclic`). Indirect calls through function pointers do not appear as edges in this graph.
 
-### Phase 2: Array Usage Analysis
+### Phase 4: `PhaseInvariants` (`Ordered/Invariants.hs`)
 
--   **Goal:** Categorize every array into a "Flavor" based on its usage patterns
-    across the entire codebase.
--   **Flavors:**
-    1.  **Flavor A (Homogeneous):** Only variable indices are used.
-    2.  **Flavor B (Heterogeneous):** Only literal indices are used. Elements
-        can safely have different types.
-    3.  **Flavor C (Mixed):** Both literal and variable indices are used.
--   **Soundness Rule (Promotion):** Any array identified as **Flavor C** is
-    immediately promoted to **Flavor A**. All its elements are unified into a
-    single "Universal" template.
+Invariant discovery looks for structural invariants (such as coordinated callback and userdata pairs in structs) over the call-graph SCCs, iterating to a fixpoint on cyclic SCCs and updating the `TypeSystem`.
 
-### Phase 3: Call Graph Analysis
+### Phase 5: `PhaseNullability` (`Ordered/Nullability.hs`)
 
--   **Goal:** Determine the solving order and identify recursion.
--   **SCC Detection:** Groups functions into Strongly Connected Components
-    (SCCs).
--   **Benefit:** Eliminates the need for a global fixpoint loop in the
-    type-checking phases (1-6). Global fixpoints are deferred to the high-level
-    inference phase (Phase 7).
--   **Direct Calls only:** Indirect calls (function pointers) are treated as
-    interfaces based on their `typedef` signature.
+Nullability analysis runs forward dataflow over each function CFG (`Core/CFG.hs`). Branch conditions inject synthetic `__tokstyle_assume_*` CFG nodes so `_Nullable` pointers checked for non-null are refined to `_Nonnull` along the guarded path.
 
-### Phase 4: Nullability Analysis
+Right now `Ordered/Nullability.hs` treats `malloc` and `realloc` returns as non-null.
 
--   **Goal:** Track flow-sensitive non-null facts to safely handle `_Nullable`
-    pointers guarded by checks.
--   **Mechanism:** Forward data-flow analysis on the Control Flow Graph (CFG)
-    using `__tokstyle_assume_*` markers.
--   **Result:** Produces a map of guaranteed non-null variables at each program
-    point.
+### Phase 6: `PhaseConstraintGen` (`Ordered/ConstraintGeneration.hs`)
 
-### Phase 5: Constraint Generation
+Constraint generation walks each function body with lexical scoping to emit constraints (`Equality`, `Subtype`, `Callable`, `HasMember`, `CoordinatedPair`, etc.), upgrading guarded variables with the Phase 5 nullability facts.
 
--   **Goal:** Extract specialized constraints per function body.
--   **Lexical Scoping:** Proper support for block-scoped variables and
-    shadowing.
--   **Promotion Implementation:** Implements the Phase 2 flavors. Mixed-access
-    arrays generate `Template T Nothing` (Universal), while heterogeneous ones
-    keep `Template T (Just idx)`.
--   **Nullability Integration:** Uses Phase 4 results to upgrade variable types
-    to `_Nonnull` when guarded by checks.
--   **Diagnostic Visibility:** Unhandled AST nodes return an `Unsupported` type,
-    ensuring gaps in the analyzer are visible as warnings rather than silent
-    successes.
+Unhandled AST nodes record `cgrDiagnostics` and fall back to `VoidTy` in `convertToTypeInfo`. Neither `Ordered/Base.hs` nor `hic-check.hs` prints `cgrDiagnostics` yet.
 
-### Phase 6: Ordered Solver
+### Phase 7: `PhaseSolving` (`Ordered/Base.hs`)
 
--   **Goal:** Solve constraints bottom-up according to the Call Graph.
--   **Topological Order:** Leaf functions are solved first. Their refined
-    signatures are then used by their callers.
--   **Minimal Fixpoints:** A fixpoint loop is only used within a single
-    recursive SCC, eliminating the risk of a global infinite loop.
--   **Co-inductive Unification:** Employs graph-based unification with a "seen"
-    set to safely handle recursive type definitions without falling into
-    infinite loops or incorrectly rejecting valid C patterns (e.g.,
-    self-referential allocators).
--   **Subsumption Rule:** Enforces `Template T (Just i) <: Template T Nothing`.
-    This ensures that specific type information from literal indices propagates
-    to general variable indices, closing the final soundness hole.
+The ordered solver processes constraints bottom-up in SCC order using eager unification (`Ordered/Unification.hs`), `Core.GraphSolver` for cyclic bindings, and `captureSignature` to generalise each SCC.
 
-### Phase 7: High-Level Construct Inference
+- For an `Acyclic` SCC, we run 2 passes (Pass 1 binds and resolves; Pass 2 checks and reports errors).
+- For a `Cyclic` SCC, we run 3 passes (Pass 1 runs all constraints, Pass 2 re-runs dependent constraints `Callable`, `HasMember`, and `CoordinatedPair`, and Pass 3 runs all constraints with error reporting).
 
--   **Goal:** Lift low-level C constructs into high-level intent nodes.
--   **Mechanism:** Runs a global fixpoint loop over all inference features to
-    support multi-stage lifting.
--   **Validation:** Uses verified types from Phase 6 to ensure safety.
+There are two known issues in `Ordered`:
 
-## Recursive Types and Co-induction
+- In `Ordered/Unification.hs`, `bind` ignores both `(Nothing, Just _)` and `(Just _, Nothing)` index mismatches (only pairing matching indexed or unindexed bindings), so mixing literal and variable indices on a local array (`void *h[2]; h[0] = pi; h[i] = pf;`) can miss a mismatch.
+- Bindings recorded in `ssCyclicKeys` are solved co-inductively via `Core.GraphSolver`, but `Ordered/Base.hs` still rejects some cyclic bindings through an occurs check.
 
-Idiomatic C frequently employs recursive patterns that involve `void*`
-templates, such as allocators that deallocate themselves (e.g., `Tox_Memory`).
-Standard Hindley-Milner inference uses an **occurs check** to prevent infinite
-type expansion, which would normally reject such patterns as "infinite types".
+## Global Inference (AST lifting)
 
-### Sound Co-inductive Unification
-
-To support these patterns soundly and with guaranteed termination, the solver
-employs **co-inductive unification** (also known as graph-based bisimulation).
-
-1.  **Stateful Unification:** The solver maintains a "seen" set of type pairs
-    `(Actual, Expected)` currently being unified.
-2.  **Cycle Detection:** If the solver encounters a pair already in the "seen"
-    set, it treats the unification as a success (assuming the recursive
-    constraint is satisfied).
-3.  **Guaranteed Termination:** Since the number of types and templates within
-    any SCC is finite, the number of possible pairs is also finite. This ensures
-    the solver **always terminates**, even when discovering complex
-    equi-recursive types.
-
-## Key Soundness Properties
-
-1.  **Homogeneity Promotion:** Variable indices are never allowed to "bypass"
-    type constraints established by literal indices in the same array.
-2.  **Explicit Failure:** Missing type information (due to unhandled C
-    constructs) is injected into the constraint graph as "Unsupported" tokens,
-    preventing silent unsoundness.
-3.  **Order-Aware Solving:** Information flows from callees to callers, ensuring
-    that polymorphic usage is correctly constrained by the actual
-    implementation's requirements.
-4.  **Co-inductive Termination:** Self-referential type constraints are resolved
-    through bisimulation rather than infinite expansion, providing a sound basis
-    for recursive data flow.
+High-level AST lifting (`Language.Hic.Inference.Engine`) is not part of `Language.Hic.Phase`. In `hic-check`, it runs with the Phase 1 `TypeSystem` (`garTypeSystem`), never with Phase 6 solved types. We run a fixed 3-pass loop over `TaggedUnion`, `Scoped`, `Raise`, and `Iteration`, print non-fatal validation diagnostics, and verify round-trip lowering modulo `C.removeSloc . C.elideGroups`. See [inference.md](inference.md).

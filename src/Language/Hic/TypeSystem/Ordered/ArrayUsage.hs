@@ -21,7 +21,6 @@ import qualified Data.Map.Strict                   as Map
 import           Data.Set                          (Set)
 import qualified Data.Set                          as Set
 import           Data.Text                         (Text)
-import qualified Data.Text                         as T
 import           GHC.Generics                      (Generic)
 import           Language.Cimple                   (Lexeme (..), Node,
                                                     NodeF (..))
@@ -29,8 +28,7 @@ import qualified Language.Cimple                   as C
 import qualified Language.Cimple.Program           as Program
 import           Language.Hic.Core.AstUtils        (parseInteger)
 import           Language.Hic.Core.TypeSystem      (Phase (..), StdType (..),
-                                                    TypeDescr (..), TypeInfo,
-                                                    TypeRef (..), TypeSystem,
+                                                    TypeInfo, TypeSystem,
                                                     pattern BuiltinType,
                                                     pattern Pointer,
                                                     pattern TypeRef)

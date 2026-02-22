@@ -9,14 +9,12 @@ module Language.Hic.TypeSystem.Standard.Solver
     ) where
 
 import           Control.Applicative                          ((<|>))
-import           Control.Monad                                (foldM, forM_,
-                                                               mapM_, void)
+import           Control.Monad                                (foldM, forM_)
 import           Control.Monad.State.Strict                   (State, StateT,
                                                                execState)
 import qualified Control.Monad.State.Strict                   as State
 import           Data.Fix                                     (Fix (..),
                                                                foldFix)
-import           Data.List                                    (nub)
 import           Data.Map.Strict                              (Map)
 import qualified Data.Map.Strict                              as Map
 import           Data.Maybe                                   (fromMaybe)
@@ -24,10 +22,10 @@ import           Data.Set                                     (Set)
 import qualified Data.Set                                     as Set
 import           Data.Text                                    (Text)
 import qualified Data.Text                                    as T
-import qualified Data.Tree                                    as Tree
 import qualified Debug.Trace                                  as Debug
 import           Language.Cimple                              (Lexeme (..))
 import qualified Language.Cimple                              as C
+import           Language.Hic.Core.AstUtils                   (parseInteger)
 import           Language.Hic.Core.Errors                     (Context (..),
                                                                ErrorInfo (..),
                                                                MismatchContext (..),
@@ -38,7 +36,6 @@ import           Language.Hic.Core.Errors                     (Context (..),
                                                                TypeError (..))
 import qualified Language.Hic.Core.Pretty                     as P
 import           Language.Hic.Core.TypeSystem                 (FullTemplate,
-                                                               FullTemplateF (..),
                                                                Origin (..),
                                                                Phase (..),
                                                                StdType (..),
@@ -48,7 +45,6 @@ import           Language.Hic.Core.TypeSystem                 (FullTemplate,
                                                                TypeInfoF (..),
                                                                TypeRef (..),
                                                                TypeSystem,
-                                                               isVoid,
                                                                pattern Array,
                                                                pattern BuiltinType,
                                                                pattern Const,
@@ -65,25 +61,17 @@ import           Language.Hic.Core.TypeSystem                 (FullTemplate,
                                                                pattern Template,
                                                                pattern TypeRef,
                                                                pattern Var,
-                                                               pattern VarArg,
-                                                               templateIdBaseName,
-                                                               templateIdToText)
+                                                               templateIdBaseName)
 import           Language.Hic.TypeSystem.Core.Base            (getDescrTemplates,
                                                                indexTemplates,
-                                                               instantiateDescr,
                                                                isInt, isLPSTR,
                                                                isNetworkingStruct,
                                                                isPointerLike,
                                                                isPointerToChar,
-                                                               isSockaddr,
-                                                               isSockaddrIn,
-                                                               isSockaddrIn6,
-                                                               isSockaddrStorage,
                                                                isSpecial,
                                                                isVarArg,
                                                                lookupType,
-                                                               resolveType',
-                                                               unwrap)
+                                                               resolveType')
 import qualified Language.Hic.TypeSystem.Core.Base            as TS
 import qualified Language.Hic.TypeSystem.Core.GraphSolver     as GS
 import qualified Language.Hic.TypeSystem.Core.TypeGraph       as TG
@@ -96,11 +84,13 @@ dtraceM :: Monad m => String -> m ()
 dtraceM msg = if debugging then Debug.traceM msg else return ()
 
 data SolverState = SolverState
-    { ssBindings   :: Map (FullTemplate 'Local) (TypeInfo 'Local, Provenance 'Local)
-    , ssErrors     :: [ErrorInfo 'Local]
-    , ssTypeSystem :: TypeSystem
-    , ssNextId     :: Int
-    , ssFinalPass  :: Bool
+    { ssBindings      :: Map (FullTemplate 'Local) (TypeInfo 'Local, Provenance 'Local)
+    , ssBindingsIndex :: Map (TemplateId 'Local) [FullTemplate 'Local]
+    , ssErrors        :: [ErrorInfo 'Local]
+    , ssTypeSystem    :: TypeSystem
+    , ssNextId        :: Int
+    , ssFinalPass     :: Bool
+    , ssResolvedKeys  :: Set (FullTemplate 'Local)
     }
 
 type Solver = State SolverState
@@ -108,26 +98,48 @@ type Solver = State SolverState
 -- | Solves a set of type constraints and returns any errors found.
 solveConstraints :: TypeSystem -> [Constraint 'Local] -> [ErrorInfo 'Local]
 solveConstraints ts constraints =
-    let -- Pass 1-3: Structural refinement
+    let -- Structural refinement passes.
         s1 = execState (mapM_ solve constraints >> resolveBindings) initialState
         s2 = execState (mapM_ solve constraints >> resolveBindings) s1
         s3 = execState (mapM_ solve constraints >> resolveBindings) s2
-        -- Pass 4: Final error reporting
+        -- Final pass for error reporting.
         finalState = execState (do
             State.modify (\s -> s { ssErrors = [], ssFinalPass = True })
             mapM_ solve constraints
             resolveBindings) s3
     in ssErrors finalState
   where
-    initialState = SolverState Map.empty [] ts 0 False
+    initialState = SolverState Map.empty Map.empty [] ts 0 False Set.empty
 
--- | Resolves all current bindings co-inductively to their fixed points.
+-- | Resolve newly added bindings incrementally using the graph solver.
 resolveBindings :: Solver ()
 resolveBindings = do
     bindings <- State.gets ssBindings
-    let graph = Map.map (\(ty, _) -> Set.singleton (TG.fromTypeInfo ty)) bindings
-        resolvedMap = GS.solveAll graph (Map.keys bindings)
-    State.modify $ \s -> s { ssBindings = Map.mapWithKey (\k (ty, prov) -> (maybe ty TG.toTypeInfo (Map.lookup k resolvedMap), prov)) (ssBindings s) }
+    resolvedKeys <- State.gets ssResolvedKeys
+    let newKeys = Map.keysSet bindings `Set.difference` resolvedKeys
+    if Set.null newKeys then return ()
+    else do
+        let resolvedBindings = Map.restrictKeys bindings resolvedKeys
+            newBindings = Map.restrictKeys bindings newKeys
+            preSubst = Map.map (\(ty, prov) -> (substBindings resolvedBindings ty, prov)) newBindings
+            graph = Map.map (\(ty, _) -> Set.singleton (TG.fromTypeInfo ty)) preSubst
+            resolvedMap = GS.solveAll graph (Map.keys preSubst)
+        State.modify $ \s -> s
+            { ssBindings = Map.mapWithKey (\k (ty, prov) ->
+                if Set.member k newKeys
+                then (maybe ty TG.toTypeInfo (Map.lookup k resolvedMap), prov)
+                else (ty, prov)) (ssBindings s)
+            , ssResolvedKeys = Map.keysSet bindings
+            }
+
+-- | Substitute bound template variables across a type (single-step, non-transitive).
+substBindings :: Map (FullTemplate 'Local) (TypeInfo 'Local, Provenance 'Local) -> TypeInfo 'Local -> TypeInfo 'Local
+substBindings bindings = foldFix $ \case
+    TemplateF ft@(FullTemplate tid i) ->
+        case Map.lookup ft bindings of
+            Just (resolved, _) -> resolved
+            Nothing            -> Template tid i
+    f -> Fix f
 
 nextTemplate :: Maybe Text -> Solver (TypeInfo 'Local)
 nextTemplate mHint = do
@@ -135,7 +147,7 @@ nextTemplate mHint = do
     State.modify $ \s -> s { ssNextId = i + 1 }
     return $ Template (TIdSolver i mHint) Nothing
 
-refreshTemplates :: Maybe Integer -> TypeInfo 'Local -> Solver (TypeInfo 'Local)
+refreshTemplates :: Maybe Int -> TypeInfo 'Local -> Solver (TypeInfo 'Local)
 refreshTemplates mCsId ty = State.evalStateT (snd (foldFix alg ty)) Map.empty
   where
     alg :: TypeInfoF (TemplateId 'Local) (TypeInfo 'Local, StateT (Map (FullTemplate 'Local) (TypeInfo 'Local)) Solver (TypeInfo 'Local)) -> (TypeInfo 'Local, StateT (Map (FullTemplate 'Local) (TypeInfo 'Local)) Solver (TypeInfo 'Local))
@@ -174,7 +186,7 @@ solve = \case
         case mDetail of
             Just detail -> reportError loc ctx (TypeMismatch expected actual reason (Just detail))
             Nothing -> return ()
-    Callable t args loc ctx csId shouldRefresh -> checkCallable t args loc ctx csId shouldRefresh
+    Callable t args mRetTy loc ctx csId shouldRefresh -> checkCallable t args mRetTy loc ctx csId shouldRefresh
     HasMember t field mt loc ctx reason -> checkMemberAccess t field mt reason loc ctx
     CoordinatedPair trigger actual expected loc ctx -> do
         tr <- resolveType =<< applyBindings trigger
@@ -317,6 +329,7 @@ subtypePtr actual expected reason ml ctx = do
         _                  -> subtype ab1 eb1 reason ml ctx'
 
 bind :: TemplateId 'Local -> Maybe (TypeInfo 'Local) -> TypeInfo 'Local -> MismatchReason -> Maybe (Lexeme Text) -> [Context 'Local] -> Solver ()
+bind (TIdRec _) _ _ _ _ _ = return ()
 bind name index ty reason ml ctx = do
     bindings <- State.gets ssBindings
     ty' <- applyBindings ty
@@ -328,28 +341,32 @@ bind name index ty reason ml ctx = do
                 Just detail -> reportError ml ctx (TypeMismatch ty' existing reason (Just detail))
                 Nothing -> return ()
 
-    -- Check conflicts with ALL compatible indices, including exact match.
-    -- We do this even if an exact match exists to ensure that conflicts
-    -- detected during inference are also reported during the final pass.
-    forM_ (Map.toList bindings) $ \case
-        (FullTemplate n i, (existing, _)) | n == name ->
-            case (index, i) of
-                (Just idx, Just idx')
-                    | compatible idx idx' || compatible idx' idx -> unifyAndReport existing
-                (Nothing, Nothing) -> unifyAndReport existing
-                _ -> return ()
-        _ -> return ()
+    -- Check conflicts with compatible indices using the bindings index.
+    bindingsIndex <- State.gets ssBindingsIndex
+    let related = Map.findWithDefault [] name bindingsIndex
+    forM_ related $ \ft@(FullTemplate _ i) ->
+        case Map.lookup ft bindings of
+            Just (existing, _) ->
+                case (index, i) of
+                    (Just idx, Just idx')
+                        | compatible idx idx' || compatible idx' idx -> unifyAndReport existing
+                    (Nothing, Nothing) -> unifyAndReport existing
+                    _ -> return ()
+            Nothing -> return ()
 
-    -- Now add or update the binding if not already present.
+    -- Add the binding if it isn't already present.
     let k = FullTemplate name index
     case Map.lookup k bindings of
         Just _ -> return ()
         Nothing ->
             if occurs name index ty'
-                then return () -- Occur check failed
+                then return () -- Occurs check failed.
                 else do
                     let prov = FromContext (ErrorInfo ml ctx (TypeMismatch (Template name index) ty' reason Nothing) [])
-                    State.modify $ \s -> s { ssBindings = Map.insert k (ty', prov) (ssBindings s) }
+                    State.modify $ \s -> s
+                        { ssBindings = Map.insert k (ty', prov) (ssBindings s)
+                        , ssBindingsIndex = Map.insertWith (++) name [k] (ssBindingsIndex s)
+                        }
 
 occurs :: TemplateId 'Local -> Maybe (TypeInfo 'Local) -> TypeInfo 'Local -> Bool
 occurs name index ty = snd $ foldFix alg ty
@@ -416,8 +433,8 @@ compatible (Singleton b1 _) (BuiltinType b2) | isInt b1 && isInt b2 = True
 compatible (BuiltinType b1) (Singleton b2 _) | isInt b1 && b2 == b1 = True
 compatible (Singleton b1 v1) (Singleton b2 v2) = b1 == b2 && v1 == v2
 compatible (IntLit (L _ _ v1)) (IntLit (L _ _ v2)) = v1 == v2
-compatible (IntLit (L _ _ v1)) (Singleton _ v2) = (case T.unpack (TS.templateIdBaseName v1) of "" -> False; s -> read s == v2)
-compatible (Singleton _ v1) (IntLit (L _ _ v2)) = (case T.unpack (TS.templateIdBaseName v2) of "" -> False; s -> v1 == read s)
+compatible (IntLit (L _ _ v1)) (Singleton _ v2) = parseInteger (TS.templateIdBaseName v1) == Just v2
+compatible (Singleton _ v1) (IntLit (L _ _ v2)) = parseInteger (TS.templateIdBaseName v2) == Just v1
 compatible (IntLit _) (BuiltinType b) = isInt b
 compatible (BuiltinType b) (IntLit _) = isInt b
 compatible (BuiltinType b1) (BuiltinType b2) | isInt b1 && isInt b2 = True
@@ -472,10 +489,10 @@ reportError ml ctx err = do
         InUnification e a _ -> [e, a]
         _ -> []
 
-checkCallable :: TypeInfo 'Local -> [TypeInfo 'Local] -> Maybe (Lexeme Text) -> [Context 'Local] -> Maybe Integer -> Bool -> Solver ()
-checkCallable t args ml ctx mCsId shouldRefresh = do
+checkCallable :: TypeInfo 'Local -> [TypeInfo 'Local] -> Maybe (TypeInfo 'Local) -> Maybe (Lexeme Text) -> [Context 'Local] -> Maybe Int -> Bool -> Solver ()
+checkCallable t args mRetTy ml ctx mCsId shouldRefresh = do
     rt <- resolveType =<< applyBindings t
-    -- Refresh templates for all callables to allow polymorphism
+    -- Refresh templates when requested (global callables) for polymorphism.
     rt' <- if shouldRefresh
                then refreshTemplates mCsId rt
                else return rt
@@ -487,16 +504,17 @@ checkCallable t args ml ctx mCsId shouldRefresh = do
         TypeRef FuncRef (L _ _ tid) tps -> handleFuncRef tid tps rt''
         Pointer (TypeRef FuncRef (L _ _ tid) tps) -> handleFuncRef tid tps rt''
         Template tid i -> do
-            -- Proactively bind the template to a function type based on how it's being called.
-            -- Deterministic template names based on csId ensure monotonicity.
+            -- Bind the template to a function type based on how it is called.
+            -- Deterministic template names from csId keep solving monotonic.
             bindings <- State.gets ssBindings
             case mCsId of
                 Just csId -> do
                     let retTid = TIdInst csId (TIdName "ret")
+                    let retType = fromMaybe (Template retTid Nothing) mRetTy
                     case Map.lookup (FullTemplate tid i) bindings of
                         Just (Fix (FunctionF _ _), _) -> return ()
-                        _ -> bind tid i (Function (Template retTid Nothing) args) GeneralMismatch ml ctx
-                Nothing -> return () -- Cannot proactively bind without stable ID
+                        _ -> bind tid i (Function retType args) GeneralMismatch ml ctx
+                Nothing -> return () -- Cannot bind without a stable call-site ID
         BuiltinType VoidTy -> return () -- Safe fallback for incomplete inference
         BuiltinType NullPtrTy -> return ()
         _ -> reportError ml ctx (CallingNonFunction "expression" rt)
@@ -518,7 +536,12 @@ checkCallable t args ml ctx mCsId shouldRefresh = do
                 return $ Pointer (applyWrappers orig tp)
             _ -> Fix <$> traverse snd f)
 
-    handleFunction _ret params _rt' = do
+    handleFunction ret params _rt' = do
+        forM_ mRetTy $ \expectedRet -> do
+            mDetail <- subtype ret expectedRet GeneralMismatch ml ctx
+            case mDetail of
+                Just detail -> reportError ml ctx (TypeMismatch expectedRet ret GeneralMismatch (Just detail))
+                Nothing     -> return ()
         let expCount = length (filter (not . isSpecial) params)
         let actualParams = filter (not . isSpecial) params
         let actCount = length args

@@ -6,9 +6,7 @@ module Language.Hic.Core.AlgebraicSolverSpec (spec) where
 
 import           Data.Map.Strict                   (Map)
 import qualified Data.Map.Strict                   as Map
-import           Data.Set                          (Set)
 import qualified Data.Set                          as Set
-import qualified Debug.Trace                       as Debug
 import           Language.Hic.Core.AlgebraicSolver
 import           Test.Hspec
 import           Test.QuickCheck

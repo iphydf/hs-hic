@@ -16,8 +16,6 @@ module Language.Hic.Ast
     , ReturnIntent (..)
     ) where
 
-import           Data.Aeson                   (FromJSON, FromJSON1, ToJSON,
-                                               ToJSON1)
 import           Data.Aeson.TH                (defaultOptions, deriveJSON1)
 import           Data.Bifunctor               (Bifunctor (..))
 import           Data.Fix                     (Fix (..), foldFix)
@@ -26,7 +24,6 @@ import           Data.Functor.Classes         (Eq1, Ord1, Read1, Show1)
 import           Data.Functor.Classes.Generic (FunctorClassesDefault (..))
 import           Data.Hashable                (Hashable (..))
 import           Data.Hashable.Lifted         (Hashable1)
-import           Data.Text                    (Text)
 import qualified Data.Text                    as Text
 import           GHC.Generics                 (Generic, Generic1)
 import qualified Language.Cimple              as C
@@ -57,7 +54,7 @@ instance C.Concats (HicNode lexeme [lexeme]) lexeme where
         [n] ++ tt ++ [tf] ++ ut ++ [uf] ++ concatMap C.concats m
     concats (TaggedUnionGet _ p o _isPtr tf tv uf m e) = p ++ o ++ [tf] ++ tv ++ [uf] ++ [m] ++ e
     concats (Match o _ tf c d) = o ++ [tf] ++ concatMap C.concats c ++ fold d
-    concats (TaggedUnionMemberAccess o uf m) = o ++ [uf] ++ [m]
+    concats (TaggedUnionMemberAccess o _isPtr uf m) = o ++ [uf] ++ [m]
     concats (TaggedUnionGetTag _ p o _isPtr tf) = p ++ o ++ [tf]
     concats (TaggedUnionConstruct o _isPtr ty tf tv uf m d) = o ++ [ty] ++ [tf] ++ tv ++ [uf] ++ [m] ++ d
     concats (ForEach is in_ c s cons b _hi) = is ++ in_ ++ c ++ s ++ concat cons ++ b
@@ -144,9 +141,10 @@ data HicNode lexeme a
         }
 
     -- | A high-level access to a member of a tagged union.
-    -- Inferred from: u->data.member
+    -- Inferred from: u->data.member or u.data.member
     | TaggedUnionMemberAccess
         { tumaObject     :: a
+        , tumaIsPointer  :: Bool
         , tumaUnionField :: lexeme
         , tumaMember     :: lexeme
         }
@@ -222,7 +220,7 @@ instance Bifunctor HicNode where
     bimap f g (TaggedUnionGet sc p o isPtr tf tv uf m e) =
         TaggedUnionGet sc (g p) (g o) isPtr (f tf) (g tv) (f uf) (f m) (g e)
     bimap f g (Match o isPtr tf c d) = Match (g o) isPtr (f tf) (map (bimap f g) c) (fmap g d)
-    bimap f g (TaggedUnionMemberAccess o uf m) = TaggedUnionMemberAccess (g o) (f uf) (f m)
+    bimap f g (TaggedUnionMemberAccess o isPtr uf m) = TaggedUnionMemberAccess (g o) isPtr (f uf) (f m)
     bimap f g (TaggedUnionGetTag sc p o isPtr tf) = TaggedUnionGetTag sc (g p) (g o) isPtr (f tf)
     bimap f g (TaggedUnionConstruct o isPtr ty tf tv uf m d) =
         TaggedUnionConstruct (g o) isPtr (f ty) (f tf) (g tv) (f uf) (f m) (g d)

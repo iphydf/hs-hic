@@ -9,7 +9,6 @@ import           Test.QuickCheck                               (property,
                                                                 within)
 
 import           Control.Monad                                 (unless)
-import           Data.Maybe                                    (fromMaybe)
 
 
 import qualified Language.Cimple                               as C
@@ -21,6 +20,8 @@ import           Language.Hic.TypeSystem.Core.Base             (Phase (..),
                                                                 pattern Conflict,
                                                                 pattern Const,
                                                                 pattern Function,
+                                                                pattern Nonnull,
+                                                                pattern Nullable,
                                                                 pattern Pointer,
                                                                 pattern Singleton,
                                                                 pattern Sized,
@@ -48,7 +49,29 @@ spec = do
         let recursive = Pointer t
         toTypeInfo (fromTypeInfo recursive) `shouldBe` recursive
 
-    it "minimizes semantically equivalent graphs" $ do
+    it "does not mutate recursive root back-edges when substituting with qualifiers" $ do
+        -- Substituting T := (μX. *X) into (const T) should give const (μX. *X),
+        -- not μX. const (*X).
+        let tId = TIdName "T"
+        let rec = fromTypeInfo (Pointer (Template (TIdRec 0) Nothing))
+        let host = fromTypeInfo (Const (Template tId Nothing))
+        let res = toTypeInfo (substitute (TS.FullTemplate tId Nothing) rec host)
+        res `shouldBe` Const (Pointer (Pointer (Template (TIdRec 0) Nothing)))
+
+    it "does not alias open TIdRec subtrees across different binder depths" $ do
+        -- In `Function p [Pointer p]` with `p = Pointer (TIdRec 1)`, the return
+        -- type points back to `Function`, while inside the parameter `p` points
+        -- back to the outer `Pointer` rather than `Function`.
+        let p = Pointer (Template (TIdRec 1) Nothing)
+            ty = Function p [Pointer p]
+        toTypeInfo (fromTypeInfo ty) `shouldBe` ty
+
+    it "does not alias an out-of-bounds TIdRec with an in-bounds TIdRec of the same syntax" $ do
+        let p = Pointer (Template (TIdRec 2) Nothing)
+            ty = Function p [Pointer (Pointer p)]
+        toTypeInfo (fromTypeInfo ty) `shouldBe` ty
+
+    it "minimises semantically equivalent graphs" $ do
         -- G1: 0 -> Pointer 0
         -- G2: 0 -> Pointer 1, 1 -> Pointer 0
         let g1 = fromTypeInfo (Pointer (Template (TIdRec 0) Nothing))
@@ -242,6 +265,19 @@ spec = do
         Lattice.subtypeOf b c `shouldBe` True
         Lattice.subtypeOf a c `shouldBe` True
 
+    describe "substitute" $ do
+        let v = TS.FullTemplate (TS.TIdSolver 0 Nothing) Nothing
+            t = Template (TS.ftId v) (TS.ftIndex v)
+            subst val ty = toTypeInfo (substitute v (fromTypeInfo val) (fromTypeInfo ty))
+
+        it "keeps a Nonnull value in an unqualified template" $
+            subst (Nonnull (Pointer (BuiltinType S32Ty))) (Pointer t)
+                `shouldBe` Pointer (Nonnull (Pointer (BuiltinType S32Ty)))
+
+        it "lets a Nullable template override a Nonnull value" $
+            subst (Nonnull (Pointer (BuiltinType S32Ty))) (Nullable t)
+                `shouldBe` Nullable (Pointer (BuiltinType S32Ty))
+
     describe "lfp (Least Fixed Point)" $ do
         it "introduces a cycle for a simple self-reference X = Pointer X" $ do
             let v = TS.FullTemplate (TS.TIdSolver 0 Nothing) Nothing
@@ -265,7 +301,6 @@ spec = do
 
     describe "join is associative (regression tests)" $ do
         it "is associative for a known counterexample" $ do
-            pendingWith "Join associativity is violated for some complex Pointer/Qualified types"
             let t1 = Array (Just (Pointer VarArg)) []
                 t2 = Pointer (Pointer VarArg)
                 t3 = Pointer (Pointer (Array Nothing []))
@@ -293,7 +328,6 @@ spec = do
             Canonicalization.bisimilar r1 r2 `shouldBe` True
 
         it "is associative for Join failure repro 1" $ do
-            pendingWith "Hypothesis: join is not associative for complex Pointer/Qualified types, likely due to how getTargetState handles forceConst and QualState transitions."
             let t1 = Pointer (BuiltinType NullPtrTy)
                 t2 = Unconstrained
                 t3 = Pointer (Pointer VarArg)
@@ -308,7 +342,6 @@ spec = do
                 expectationFailure $ "r1: " ++ show r1 ++ "\nr2: " ++ show r2
 
         it "is associative for Join failure repro 2" $ do
-            pendingWith "Hypothesis: join is not associative for complex Pointer/Qualified types, likely due to how getTargetState handles forceConst and QualState transitions."
             let t1 = TS.Nullable (TS.Pointer (TS.Const (TS.Pointer (TS.Singleton TS.SizeTy 1))))
                 t2 = Array (Just (Pointer Unconstrained)) []
                 t3 = BuiltinType NullPtrTy
@@ -361,7 +394,7 @@ spec = do
             in Canonicalization.bisimilar (toTypeInfo m1) (toTypeInfo m2)
 
         it "substitute is consistent with tree substitution for concrete types" $ property $ \(t_val :: TS.TypeInfo 'Local) ->
-            -- Use a fixed target to avoid issues with t_in generating unrelated templates.
+            -- Use a fixed target so random types don't introduce unrelated templates.
             let v = TS.FullTemplate (TS.TIdSolver 0 Nothing) Nothing
                 t_var = Template (TS.ftId v) (TS.ftIndex v)
                 target = Pointer t_var

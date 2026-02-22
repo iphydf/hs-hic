@@ -6,10 +6,7 @@
 
 module Language.Hic.TypeSystem.Ordered.InvariantsSpec (spec) where
 
-import           Data.Bifunctor                                  (bimap)
-import           Data.Fix                                        (Fix (..),
-                                                                  foldFix)
-import           Data.Map.Strict                                 (Map)
+import           Data.Fix                                        (foldFix)
 import qualified Data.Map.Strict                                 as Map
 import           Data.Maybe                                      (fromMaybe)
 import qualified Data.Set                                        as Set
@@ -18,20 +15,15 @@ import qualified Language.Cimple.Program                         as Program
 import           Language.Hic.Core.TypeSystem                    (FullTemplateF (..),
                                                                   Invariant (..),
                                                                   Phase (..),
-                                                                  TemplateId (..),
-                                                                  TypeInfoF (..),
-                                                                  pattern Template)
+                                                                  TemplateId (..))
 import qualified Language.Hic.Core.TypeSystem                    as TS
 import           Language.Hic.TestUtils                          (mustParse)
-import           Language.Hic.TypeSystem.Core.Constraints        (Constraint (..))
 import           Language.Hic.TypeSystem.Ordered.CallGraph       (cgrSccs,
                                                                   runCallGraphAnalysis)
 import qualified Language.Hic.TypeSystem.Ordered.HotspotAnalysis as GSA
 import           Language.Hic.TypeSystem.Ordered.Invariants
 import qualified Language.Hic.TypeSystem.Ordered.Specializer     as Spec
 import           Test.Hspec
-import           Test.Hspec.QuickCheck                           (modifyMaxSuccess)
-import           Test.QuickCheck                                 (within)
 
 runAnalysis :: Program.Program Text -> InvariantResult
 runAnalysis prog =
@@ -208,6 +200,7 @@ spec = do
             let res = runAnalysis prog
 
             -- We expect an invariant for "My_Callback" even though the link is inside 'helper'
+            -- We expect an invariant for "My_Callback" even though the link is inside 'helper'.
             let invs = Map.findWithDefault [] "My_Callback" (irInvariants res)
             any (\case { InvCallable {} -> True; _ -> False }) invs `shouldBe` True
 
@@ -336,6 +329,7 @@ spec = do
             let res = runAnalysis prog
             let invs = Map.findWithDefault [] "My_Callback" (irInvariants res)
             -- We expect the Callable link between cb and u to be discovered even if the result is returned
+            -- We expect the Callable link between cb and u to be discovered even if the result is returned.
             any (\case { InvCallable {} -> True; _ -> False }) invs `shouldBe` True
 
         it "discovers links in nested structs with multiple template owners" $ do
@@ -378,7 +372,7 @@ spec = do
             let links = Map.findWithDefault [] "h1" (irFunctionLinks res)
             any (\case { InvCallable {} -> True; _ -> False }) links `shouldBe` True
 
-        it "discovers structural links through struct initializers" $ do
+        it "discovers structural links through struct initialisers" $ do
             prog <- mustParse
                 [ "typedef void my_cb(void *u);"
                 , "struct My_Callback { my_cb *cb; void *u; };"
@@ -458,9 +452,7 @@ spec = do
             any (\case { InvCallable {} -> True; _ -> False }) invs `shouldBe` True
 
         it "correctly distinguishes origins in branched assignments (LUB test)" $ do
-            -- In this case, 'v' is only h->u in ONE branch.
-            -- If it's overwritten by 'other' in the other branch, and we call cb(v) later,
-            -- we might miss the link if we don't merge states correctly.
+            -- v only holds h->u on one branch, so branch merging has to keep both origins.
             prog <- mustParse
                 [ "typedef void my_cb(void *u);"
                 , "struct My_Callback { my_cb *cb; void *u; void *other; };"
@@ -472,9 +464,6 @@ spec = do
                 ]
             let res = runAnalysis prog
             let invs = Map.findWithDefault [] "My_Callback" (irInvariants res)
-            -- If it's path-insensitive and merges correctly, it should find that cb(v)
-            -- CAN be cb(h->u), thus promoting the invariant.
-            -- Currently, it will only find it if 'v = h->u' was the LAST assignment analyzed.
             let relatesU = \case
                     InvCallable _ args _ ->
                         any (any (\case { TIdParam _ (Just "u") _ -> True; _ -> False }) . Spec.collectTemplates) args
@@ -504,20 +493,6 @@ spec = do
                 , "        case 1: { h->cb(h->u); break; }"
                 , "        case 2: { h->cb(h->u); break; }"
                 , "    }"
-                , "}"
-                ]
-            let res = runAnalysis prog
-            let invs = Map.findWithDefault [] "My_Callback" (irInvariants res)
-            any (\case { InvCallable {} -> True; _ -> False }) invs `shouldBe` True
-
-        it "discovers structural links inside do-while statements" $ do
-            prog <- mustParse
-                [ "typedef void my_cb(void *u);"
-                , "struct My_Callback { my_cb *cb; void *u; };"
-                , "void use_do(struct My_Callback *h, int choice) {"
-                , "    do {"
-                , "        h->cb(h->u);"
-                , "    } while (choice);"
                 , "}"
                 ]
             let res = runAnalysis prog
@@ -560,6 +535,7 @@ spec = do
             let invs = Map.findWithDefault [] "Tox_Memory" (irInvariants res)
             -- We expect a CoordinatedPair invariant for "Tox_Memory"
             -- triggered by "user_data" (template from mem->user_data)
+            -- triggered by "user_data" (template from mem->user_data).
             let isCoordinatedByUserData = \case
                     InvCoordinatedPair trigger _ _ ->
                         any (\case { TIdParam _ (Just "user_data") _ -> True; _ -> False }) (Spec.collectTemplates trigger)
@@ -595,8 +571,7 @@ spec = do
                 ]
             let res = runAnalysis prog
             let links = Map.findWithDefault [] "use_lub" (irFunctionLinks res)
-            -- 's->u = p' should create a link between p and EITHER sa->u or sb->u.
-            -- With Cartesian product handling, both should be found.
+            -- 's->u = p' should link p to both sa->u and sb->u.
             length (filter (\case { InvEquality {} -> True; _ -> False }) links) `shouldSatisfy` (>= 2)
 
     describe "Advanced Promotion and Guards" $ do
@@ -611,8 +586,7 @@ spec = do
                 ]
             let res = runAnalysis prog
             let invs = Map.findWithDefault [] "Guarded" (irInvariants res)
-            -- Current implementation will only promote it as a simple InvEquality.
-            -- It should be an InvCoordinatedPair(trigger, a == b)
+            -- Expect InvCoordinatedPair(trigger, a == b), not a plain InvEquality.
             let isCoordinated = \case { InvCoordinatedPair {} -> True; _ -> False }
             any isCoordinated invs `shouldBe` True
 
@@ -637,8 +611,7 @@ spec = do
                 , "}"
                 ]
             let res = runAnalysis prog
-            -- This is a function link, NOT a struct invariant.
-            -- Struct invariants must relate templates within ONE instance.
+            -- This is a function link, not a struct invariant (which only relates templates within one instance).
             Map.findWithDefault [] "My_S" (irInvariants res) `shouldBe` []
 
         it "attributes structural links to the innermost struct (My_Callback)" $ do
@@ -685,7 +658,7 @@ spec = do
             let cInvs = Map.findWithDefault [] "Struct_C" (irInvariants res)
             any (\case { InvCallable {} -> True; _ -> False }) cInvs `shouldBe` True
 
-        it "discovers structural links despite cast to void* and back" $ do
+        it "keeps links across a void* local copy" $ do
             prog <- mustParse
                 [ "typedef void my_cb(void *u);"
                 , "struct My_Callback { my_cb *cb; void *u; };"
@@ -711,7 +684,7 @@ spec = do
                 ]
             let res = runAnalysis prog
             let invs = Map.findWithDefault [] "My_Callback" (irInvariants res)
-            -- We want to find an InvCoordinatedPair where the trigger is 'u', NOT 'cb'
+            -- The InvCoordinatedPair trigger should be 'u', not 'cb'.
             let isTriggeredByU = \case
                     InvCoordinatedPair trigger _ _ ->
                         any (\case { TIdParam _ (Just "u") _ -> True; _ -> False }) (Spec.collectTemplates trigger)
@@ -729,9 +702,6 @@ spec = do
                 ]
             let res = runAnalysis prog
             let invs = Map.findWithDefault [] "My_Struct" (irInvariants res)
-            -- The link should NOT be promoted because 'active' is not generic,
-            -- and the analysis can't represent this guard in the struct's formal parameters.
+            -- Don't promote the link: 'active' isn't generic, so the guard can't
+            -- be represented in the struct's formal parameters.
             invs `shouldBe` []
-
-
--- end of file

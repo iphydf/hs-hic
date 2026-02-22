@@ -7,15 +7,11 @@ module Language.Hic.Refined.Arbitrary where
 
 import           Data.Bits                        (shiftL, (.&.), (.|.))
 import           Data.Foldable                    (foldlM)
-import           Data.IntMap.Strict               (IntMap)
 import qualified Data.IntMap.Strict               as IntMap
-import           Data.List                        (foldl')
 import qualified Data.List                        as List
-import           Data.Map.Strict                  (Map)
 import qualified Data.Map.Strict                  as Map
-import           Data.Text                        (Text)
 import qualified Data.Text                        as T
-import           Data.Word                        (Word32, Word64)
+import           Data.Word                        (Word64)
 import           Language.Cimple                  (AlexPosn (..), Lexeme (..),
                                                    LexemeClass (..))
 import           Language.Hic.Refined.Context
@@ -73,11 +69,11 @@ instance Arbitrary MappingContext where
     arbitrary = do
         count <- choose (0, 30)
         let n1 = min 14 count
-        w1Data <- foldl' (\acc i -> (acc `shiftL` 4) .|. (i .&. 0xF)) 0 <$> vectorOf n1 (choose (0 :: Word64, 15))
+        w1Data <- List.foldl' (\acc i -> (acc `shiftL` 4) .|. (i .&. 0xF)) 0 <$> vectorOf n1 (choose (0 :: Word64, 15))
         let w1 = (w1Data `shiftL` 8) .|. fromIntegral count
 
         let n2 = if count > 14 then count - 14 else 0
-        w2 <- foldl' (\acc i -> (acc `shiftL` 4) .|. (i .&. 0xF)) 0 <$> vectorOf n2 (choose (0 :: Word64, 15))
+        w2 <- List.foldl' (\acc i -> (acc `shiftL` 4) .|. (i .&. 0xF)) 0 <$> vectorOf n2 (choose (0 :: Word64, 15))
         return $ MappingContext w1 w2
 
 instance Arbitrary MappingRefinements where

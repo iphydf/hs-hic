@@ -9,7 +9,7 @@ module Language.Hic.TypeSystem.Ordered.CallGraph
     , runCallGraphAnalysis
     ) where
 
-import           Control.Monad.State.Strict (State, execState)
+import           Control.Monad.State.Strict (execState)
 import qualified Control.Monad.State.Strict as State
 import           Data.Aeson                 (ToJSON)
 import           Data.Fix                   (Fix (..), foldFix)
@@ -20,7 +20,7 @@ import           Data.Set                   (Set)
 import qualified Data.Set                   as Set
 import           Data.Text                  (Text)
 import           GHC.Generics               (Generic)
-import           Language.Cimple            (Lexeme (..), Node, NodeF (..))
+import           Language.Cimple            (Lexeme (..))
 import qualified Language.Cimple            as C
 import qualified Language.Cimple.Program    as Program
 

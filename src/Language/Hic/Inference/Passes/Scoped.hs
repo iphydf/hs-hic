@@ -72,5 +72,5 @@ lower (Scoped resource body cleanup) =
     lowerCleanup (CleanupAction Nothing b)  = [b]
 
     extractLexeme (Fix (C.VarExpr l)) = l
-    extractLexeme _                   = error "lowerHic: expected label name"
+    extractLexeme _                   = error "Scoped.lower: expected label name"
 lower _ = Nothing

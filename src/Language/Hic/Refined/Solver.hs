@@ -2,18 +2,15 @@
 {-# LANGUAGE DeriveGeneric       #-}
 {-# LANGUAGE GADTs               #-}
 {-# LANGUAGE LambdaCase          #-}
+{-# LANGUAGE MagicHash           #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StrictData          #-}
 module Language.Hic.Refined.Solver
-    ( TypeSummary (..)
-    , SolverEnv (..)
-    , FilterResult (..)
-    , Constraint (..)
+    ( Constraint (..)
     , solve
-    , runWorklist
+    , solveAll
     ) where
 
-import qualified Data.IntMap.Merge.Strict         as IntMap
 import           Data.IntMap.Strict               (IntMap)
 import qualified Data.IntMap.Strict               as IntMap
 import           Data.IntSet                      (IntSet)
@@ -25,19 +22,25 @@ import qualified Data.Set                         as Set
 import           Data.Text                        (Text)
 import           Data.Word                        (Word32)
 import qualified Debug.Trace                      as Debug
+import           GHC.Exts                         (isTrue#,
+                                                   reallyUnsafePtrEquality#)
 import           GHC.Generics                     (Generic)
-import           Language.Cimple                  (Lexeme)
+import           Language.Cimple                  (Lexeme (..))
+import qualified Language.Cimple                  as C
 import           Language.Hic.Refined.Context     (MappingContext,
                                                    MappingRefinements (..),
+                                                   changedKeys, clearChanged,
                                                    emptyContext,
-                                                   emptyRefinements, mrHash,
-                                                   mrRefinements, setRefinement)
+                                                   emptyRefinements,
+                                                   getRefinement, mrHash,
+                                                   setRefinement)
 import           Language.Hic.Refined.LatticeOp   (Polarity (..))
 import           Language.Hic.Refined.PathContext (PathContext (..), emptyPath)
 import           Language.Hic.Refined.Registry    (Registry)
 import           Language.Hic.Refined.State       (ProductState (..))
 import           Language.Hic.Refined.Transition  (TransitionEnv (..),
-                                                   isRefinable, step,
+                                                   betterBinding, isRefinable,
+                                                   step, transitionEnv,
                                                    variableKey)
 import           Language.Hic.Refined.Types       (AnyRigidNodeF (..),
                                                    ObjectStructure (..),
@@ -50,53 +53,77 @@ debugging = False
 dtrace :: String -> a -> a
 dtrace msg x = if debugging then Debug.trace msg x else x
 
--- | A compact representation of a solved SCC's refined type information.
--- Used to isolate SCCs and enable incremental compilation.
-data TypeSummary = TypeSummary
-    { tsExportedTypes :: Map Text (AnyRigidNodeF TemplateId Int)
-    -- ^ Map of names to their canonical refined type structure IDs.
-    }
-    deriving (Show, Eq, Ord, Generic)
-
--- | Environment for the project-wide Refined Solver.
-data SolverEnv = SolverEnv
-    { seSummaries :: Map Text TypeSummary
-    -- ^ Cached summaries from already-solved SCCs.
-    }
-    deriving (Show, Eq, Ord, Generic)
-
--- | Result of the Refinement Filter (linear symbolic pass).
--- Identifies which fragments of the project require the rigorous graph solver.
-data FilterResult = FilterResult
-    { frRequiresRigorousSolver :: Bool
-    -- ^ True if the code contains Refinement Triggers (Existentials, Tagged Unions).
-    , frHotspots               :: [Text]
-    -- ^ Names of functions/structs identified as hotspots.
-    }
-    deriving (Show, Eq, Ord, Generic)
-
 -- | A subtyping constraint to be solved.
 data Constraint
     = CSubtype Word32 Word32 Polarity MappingContext PathContext Int Int (Maybe (Lexeme Text)) FilePath
     | CInherit Word32 Word32 (Maybe (Lexeme Text)) FilePath
     deriving (Show, Eq, Ord, Generic)
 
--- | Executes the project-wide fixpoint solver on a set of constraints.
+-- | Run the project-wide fixpoint solver, returning either the first
+-- conflict encountered or the final refinements. Because it halts on the first
+-- conflict, it may report a transient conflict against a binding that
+-- 'solveAll' would later supersede.
 solve :: Registry Word32
       -> Map Word32 (AnyRigidNodeF TemplateId Word32)
       -> [Constraint]
       -> (Word32, Word32, Word32, Word32) -- ^ (Bottom, Any, Conflict, STerminal) IDs
       -> Either ProductState MappingRefinements
 solve registry nodes constraints terminals =
-    let toProductState = \case
-            CSubtype l r pol gamma _ dL dR loc file -> ProductState l r pol False gamma dL dR Nothing loc (Just file)
-            CInherit l r loc file                   -> ProductState l r PMeet True  emptyContext 0 0 Nothing loc (Just file)
-        getPathCtx = \case
-            CSubtype _ _ _ _ c _ _ _ _ -> c
-            CInherit _ _ _ _           -> PathContext Map.empty Map.empty
-        constraintMap = Map.fromList [ (toProductState c, getPathCtx c) | c <- constraints ]
+    let constraintMap = Map.fromList [ (constraintState c, constraintPathContext c) | c <- constraints ]
         topLevel = Map.keysSet constraintMap
-    in runWorklist registry nodes constraintMap topLevel terminals emptyRefinements topLevel Set.empty IntMap.empty Map.empty
+    in case worklist (baseEnv registry nodes terminals) True 0 [] Map.empty constraintMap emptyRefinements topLevel Set.empty IntMap.empty Map.empty of
+        (_, Just ps, _, _, _)    -> Left ps
+        (_, Nothing, refs, _, _) -> Right refs
+
+-- | Like 'solve', but returns all conflicts still reachable under the final
+-- refinements as @(conflictState, rootConstraint)@ pairs, along with the final
+-- refinements, total processed states, and per-origin @(file, line)@ step
+-- counts. Conflicting states don't add refinements, so one conflict won't
+-- cascade into others.
+--
+-- A state that conflicted transiently against an earlier binding superseded via
+-- 'betterBinding' is either re-stepped or becomes unreachable, so only real
+-- conflicts under the final solution are returned.
+--
+-- Declared variables (the @(variable, declared type)@ list) are pre-bound and
+-- fixed in 'teFixed', so assignments are always checked against the declaration
+-- no matter what order constraints run in.
+solveAll :: Registry Word32
+         -> Map Word32 (AnyRigidNodeF TemplateId Word32)
+         -> [(Word32, Word32)] -- ^ (variable, declared type) of each declaration
+         -> [Constraint]
+         -> (Word32, Word32, Word32, Word32) -- ^ (Bottom, Any, Conflict, STerminal) IDs
+         -> ([(ProductState, ProductState)], MappingRefinements, Int, Map (Maybe FilePath, Int) Int)
+solveAll registry nodes definitions constraints terminals =
+    let constraintMap = Map.fromList [ (constraintState c, constraintPathContext c) | c <- constraints ]
+        topLevel = Map.keysSet constraintMap
+        declared = [ (variableKey nodes 0 tid, ty) | (var, ty) <- definitions, Just (AnyRigidNodeF (RObject (VVar tid _) _)) <- [Map.lookup var nodes] ]
+        initialRefs = clearChanged (foldr (uncurry setRefinement) emptyRefinements declared)
+        env = (baseEnv registry nodes terminals) { teFixed = IntSet.fromList (map fst declared) }
+        (results, _, refs, steps, originsByFile) =
+            worklist env False 0 [] Map.empty constraintMap initialRefs topLevel Set.empty IntMap.empty Map.empty
+        byFile = Map.fromListWith (IntMap.unionWith (+)) originsByFile
+        origins = Map.fromDistinctAscList
+            [ ((f, ln), n)
+            | (f, lm) <- Map.toAscList byFile
+            , (ln, n) <- IntMap.toAscList lm
+            ]
+    in (finalConflicts results topLevel, refs, steps, origins)
+
+-- | Build the shared 'TransitionEnv' with graph indices precomputed once.
+-- Individual steps override polarity, path context, and refinement flags.
+baseEnv :: Registry Word32 -> Map Word32 (AnyRigidNodeF TemplateId Word32) -> (Word32, Word32, Word32, Word32) -> TransitionEnv Word32
+baseEnv registry nodes terminals = transitionEnv nodes registry PMeet (PathContext Map.empty Map.empty) emptyPath terminals True True
+
+constraintState :: Constraint -> ProductState
+constraintState = \case
+    CSubtype l r pol gamma _ dL dR loc file -> ProductState l r pol False gamma dL dR Nothing loc (Just file)
+    CInherit l r loc file                   -> ProductState l r PMeet True  emptyContext 0 0 Nothing loc (Just file)
+
+constraintPathContext :: Constraint -> PathContext
+constraintPathContext = \case
+    CSubtype _ _ _ _ c _ _ _ _ -> c
+    CInherit _ _ _ _           -> PathContext Map.empty Map.empty
 
 terminalToId :: TerminalNode a -> (Word32, Word32, Word32, Word32) -> Maybe Word32
 terminalToId term (bot, any', conflict, _) = case term of
@@ -105,86 +132,123 @@ terminalToId term (bot, any', conflict, _) = case term of
     SConflict   -> Just conflict
     STerminal{} -> Nothing
 
--- | Core worklist loop for the Product Automaton.
--- Only moves UP the lattice. Restarts on refinement changes to ensure consistency.
-runWorklist :: Registry Word32
-            -> Map Word32 (AnyRigidNodeF TemplateId Word32)
+-- | Latest step outcome per state: whether it conflicted and its child states.
+type Results = Map ProductState (Bool, [ProductState])
+
+-- | Collect every conflicting state reachable from the root constraints via
+-- each state's latest step, deduplicated by first visit and paired with the
+-- originating root constraint.
+finalConflicts :: Results -> Set ProductState -> [(ProductState, ProductState)]
+finalConflicts results roots = concatMap (\r -> go Set.empty [] [r] r) (Set.toList roots)
+  where
+    go _ acc [] _ = reverse acc
+    go seen acc (ps:rest) root
+        | ps `Set.member` seen = go seen acc rest root
+        | otherwise = case Map.lookup ps results of
+            Just (True, _)         -> go seen' ((ps, root) : acc) rest root
+            Just (False, children) -> go seen' acc (children ++ rest) root
+            Nothing                -> go seen' acc rest root
+      where
+        seen' = Set.insert ps seen
+
+-- | Increment the step count for @(file, line)@ in a move-to-front per-file
+-- table. Searching by pointer equality first avoids scanning shared path
+-- prefixes when states from the same file are processed together.
+incOrigin :: Maybe FilePath -> Int -> [(Maybe FilePath, IntMap Int)] -> [(Maybe FilePath, IntMap Int)]
+incOrigin f !line = \case
+    (g, m) : xs | sameFilePtr f g -> (g, IntMap.insertWith (+) line 1 m) : xs
+    xs -> case pick sameFilePtr xs of
+        Just (g, m, rest) -> (g, IntMap.insertWith (+) line 1 m) : rest
+        Nothing -> case pick (==) xs of
+            Just (g, m, rest) -> (g, IntMap.insertWith (+) line 1 m) : rest
+            Nothing           -> (f, IntMap.singleton line 1) : xs
+  where
+    sameFilePtr Nothing Nothing   = True
+    sameFilePtr (Just a) (Just b) = isTrue# (reallyUnsafePtrEquality# a b)
+    sameFilePtr _ _               = False
+    pick _ [] = Nothing
+    pick eq (p@(g, m) : rest)
+        | eq f g    = Just (g, m, rest)
+        | otherwise = case pick eq rest of
+            Just (g', m', rest') -> Just (g', m', p : rest')
+            Nothing              -> Nothing
+
+-- | Core fixpoint worklist loop. Steps states until there are no unvisited
+-- states left and no refinement change invalidates an earlier step. If the
+-- 'Bool' flag is 'True', stops at the first conflict.
+worklist :: TransitionEnv Word32 -> Bool -> Int -> [(Maybe FilePath, IntMap Int)] -> Results
             -> Map ProductState PathContext
-            -> Set ProductState
-            -> (Word32, Word32, Word32, Word32)
             -> MappingRefinements
             -> Set ProductState
             -> Set ProductState
             -> IntMap (Set ProductState)
-            -> Map ProductState (Set Int)
-            -> Either ProductState MappingRefinements
-runWorklist registry nodes constraints topLevel terminals !refs worklist visited deps revDeps
-    | Set.null worklist = Right refs
+            -> Map ProductState IntSet
+            -> (Results, Maybe ProductState, MappingRefinements, Int, [(Maybe FilePath, IntMap Int)])
+worklist env0 stopAtFirst !steps !origins !results constraints !refs work visited deps revDeps
+    | Set.null work = (results, Nothing, refs, steps, origins)
     | otherwise =
-        let (ps, rest) = Set.deleteFindMin worklist
+        let nodes = teNodes env0
+            terminals = teTerminals env0
+            (ps, rest) = Set.deleteFindMin work
         in if ps `Set.member` visited
-           then runWorklist registry nodes constraints topLevel terminals refs rest visited deps revDeps
+           then worklist env0 stopAtFirst steps origins results constraints refs rest visited deps revDeps
            else dtrace ("solve step: " ++ show (psNodeL ps, psNodeR ps, psPolarity ps)) $
                let pathCtx = Map.findWithDefault (PathContext Map.empty Map.empty) ps { psParentVar = Nothing } constraints
                    (refineL, refineR) = (True, not (psOneWay ps))
-                   env = TransitionEnv nodes registry (psPolarity ps) pathCtx emptyPath terminals refineL refineR
+                   env = env0 { tePolarity = psPolarity ps, tePathCtx = pathCtx, teRefineL = refineL, teRefineR = refineR }
 
-                   -- Special handling for CInherit: Don't refine psNodeR
-                   (result, !newRefsStep, psDeps) = step env ps refs
+                   -- For CInherit, don't refine psNodeR.
+                   (result, !newRefsStep, psDeps) = step env ps (clearChanged refs)
+                   !line = maybe 0 (\(L (C.AlexPn _ l _) _ _) -> l) (psOrigin ps)
+                   !origins' = incOrigin (psFile ps) line origins
 
                    -- Update dependency tracking
-                   oldDeps = Map.findWithDefault Set.empty ps revDeps
+                   oldDeps = Map.findWithDefault IntSet.empty ps revDeps
                    !newDepsMap = if oldDeps == psDeps then deps
-                                 else foldr (\k m -> IntMap.insertWith Set.union k (Set.singleton ps) m)
-                                            (foldr (\k m -> IntMap.update (\s -> let s' = Set.delete ps s in if Set.null s' then Nothing else Just s') k m) deps oldDeps)
+                                 else IntSet.foldr (\k m -> IntMap.insertWith Set.union k (Set.singleton ps) m)
+                                            (IntSet.foldr (\k m -> IntMap.update (\s -> let s' = Set.delete ps s in if Set.null s' then Nothing else Just s') k m) deps oldDeps)
                                             psDeps
                    !newRevDeps = if oldDeps == psDeps then revDeps else Map.insert ps psDeps revDeps
 
-                   requeue changedRefs oldRefs currentWorklist currentVisited currentDeps =
-                       let !changedKeys = IntMap.merge IntMap.preserveMissing IntMap.dropMissing
-                                          (IntMap.zipWithMaybeMatched (\_ v1 v2 -> if v1 == v2 then Nothing else Just v1))
-                                          (mrRefinements changedRefs) (mrRefinements oldRefs)
-                           !affectedStates = IntMap.foldlWithKey' (\acc k _ -> Set.union acc (IntMap.findWithDefault Set.empty k currentDeps)) Set.empty changedKeys
-                       in if Set.null affectedStates
-                          then (currentWorklist, currentVisited)
-                          else (Set.union currentWorklist affectedStates, Set.difference currentVisited affectedStates)
+                   -- Record step children and enqueue them along with any
+                   -- visited states with changed refinement dependencies.
+                   continue refs' children =
+                       let !results' = Map.insert ps (False, children) results
+                           visited' = Set.insert ps visited
+                           work' = Set.union rest (Set.fromList children)
+                       in if mrHash refs' == mrHash refs
+                          then worklist env0 stopAtFirst (steps + 1) origins' results' constraints refs work' visited' newDepsMap newRevDeps
+                          else
+                              let !affected = IntSet.foldl' (\acc k -> Set.union acc (IntMap.findWithDefault Set.empty k newDepsMap)) Set.empty (changedKeys refs')
+                              in worklist env0 stopAtFirst (steps + 1) origins' results' constraints refs' (Set.union work' affected) (Set.difference visited' affected) newDepsMap newRevDeps
 
                in dtrace ("solve step: " ++ show ps ++ " -> res: " ++ show result) $ case result of
                    AnyRigidNodeF (RTerminal SConflict) ->
-                       let nodeL = Map.lookup (psNodeL ps) nodes
-                           nodeR = Map.lookup (psNodeR ps) nodes
-                       in dtrace ("CONFLICT at " ++ show ps ++ "\n  Origin: " ++ show (psOrigin ps) ++ "\n  NodeL: " ++ show nodeL ++ "\n  NodeR: " ++ show nodeR) (Left ps)
+                       dtrace ("CONFLICT at " ++ show ps ++ "\n  Origin: " ++ show (psOrigin ps)) $
+                       if stopAtFirst then (results, Just ps, refs, steps + 1, origins')
+                       else worklist env0 stopAtFirst (steps + 1) origins' (Map.insert ps (True, []) results) constraints refs rest (Set.insert ps visited) newDepsMap newRevDeps
                    AnyRigidNodeF (RTerminal term) | Just termId <- terminalToId term terminals ->
-                       let refsParent = case psParentVar ps of
+                       -- Bind the state's variables to the resulting terminal
+                       -- unless fixed or already bound to a better target.
+                       let bindTerminal key r
+                               | IntSet.member key (teFixed env0) = r
+                               | otherwise = case getRefinement key refs of
+                                   Just current | not (betterBinding nodes termId current) -> r
+                                   _ -> setRefinement key termId r
+                           refsParent = case psParentVar ps of
                                Just (d, tid) | psPolarity ps == PMeet ->
                                    dtrace ("Refining Parent " ++ show tid ++ " at depth " ++ show d ++ " to " ++ show termId) $
-                                   setRefinement (variableKey nodes d tid) termId newRefsStep
+                                   bindTerminal (variableKey nodes d tid) newRefsStep
                                _ -> newRefsStep
                            refsL = case Map.lookup (psNodeL ps) nodes of
                                Just (AnyRigidNodeF (RObject (VVar tid _) _)) | isRefinable tid && psPolarity ps == PMeet && refineL ->
                                    dtrace ("Refining L " ++ show tid ++ " to " ++ show termId) $
-                                   setRefinement (variableKey nodes (psDepthL ps) tid) termId refsParent
+                                   bindTerminal (variableKey nodes (psDepthL ps) tid) refsParent
                                _ -> refsParent
                            refsR = case Map.lookup (psNodeR ps) nodes of
                                Just (AnyRigidNodeF (RObject (VVar tid _) _)) | isRefinable tid && psPolarity ps == PMeet && refineR ->
                                    dtrace ("Refining R " ++ show tid ++ " to " ++ show termId) $
-                                   setRefinement (variableKey nodes (psDepthR ps) tid) termId refsL
+                                   bindTerminal (variableKey nodes (psDepthR ps) tid) refsL
                                _ -> refsL
-                       in if mrHash refsR /= mrHash refs
-                          then let (newWorklist, newVisited) = requeue refsR refs rest (Set.insert ps visited) newDepsMap
-                                   children = Set.fromList $ foldMap (:[]) (AnyRigidNodeF (RTerminal term))
-                                   finalWorklist = Set.union newWorklist children
-                               in runWorklist registry nodes constraints topLevel terminals refsR finalWorklist newVisited newDepsMap newRevDeps
-                          else let children = Set.fromList $ foldMap (:[]) (AnyRigidNodeF (RTerminal term))
-                                   newWorklist = Set.union rest children
-                               in runWorklist registry nodes constraints topLevel terminals refsR newWorklist (Set.insert ps visited) newDepsMap newRevDeps
-                   AnyRigidNodeF n ->
-                       if mrHash newRefsStep /= mrHash refs
-                       then let (newWorklist, newVisited) = requeue newRefsStep refs rest (Set.insert ps visited) newDepsMap
-                                children = Set.fromList $ foldMap (:[]) n
-                                finalWorklist = Set.union newWorklist children
-                            in runWorklist registry nodes constraints topLevel terminals newRefsStep finalWorklist newVisited newDepsMap newRevDeps
-                       else
-                           let children = Set.fromList $ foldMap (:[]) n
-                               newWorklist = Set.union rest children
-                           in runWorklist registry nodes constraints topLevel terminals refs newWorklist (Set.insert ps visited) newDepsMap newRevDeps
+                       in continue refsR []
+                   AnyRigidNodeF n -> continue newRefsStep (foldMap (:[]) n)

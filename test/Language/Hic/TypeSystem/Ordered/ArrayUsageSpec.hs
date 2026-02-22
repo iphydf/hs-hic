@@ -1,7 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.TypeSystem.Ordered.ArrayUsageSpec (spec) where
 
-import           Data.Map.Strict                                 (Map)
 import qualified Data.Map.Strict                                 as Map
 import qualified Data.Set                                        as Set
 import           Language.Hic.TestUtils                          (mustParse)

@@ -1,426 +1,164 @@
-# Type System Transition Logic (Lattice Model)
+# Type Lattice and Transition Rules
 
-This document defines the mathematical model and implementation rules for the
-`Transition` module. This module serves as the single source of truth for the
-Hic type system lattice operations (Join and Meet).
+Hic contains two independent lattice implementations. We use `Language.Hic.TypeSystem.Core` in `Standard` (`--solver simple`) and `Ordered` (`--solver ordered`), and `Language.Hic.Refined` in `--solver refined`.
 
-## 1. Goal: Separation of Logic and Traversal
+Both work on graphs of canonical rigid nodes, but they have different node ADTs, qualifier models, ownership directions, and terminal sets.
 
-The type system must support two distinct execution models while guaranteeing
-identical results:
+## Part 1: `TypeSystem.Core`
 
-1.  **Symbolic (Fold-based)**: High-performance recursion over type trees.
-2.  **Rigorous (Product-based)**: Guaranteed termination for equi-recursive
-    types (graphs).
+The core lattice lives in `RigidNode.hs`, `Qualification.hs`, `TypeGraph.hs`, `Subtype.hs`, `Bounds.hs`, and `Lattice.hs` in `TypeSystem/Core`.
 
-To achieve this, the **Lattice Rules** are decoupled from the **Walking
-Strategy**. The `Transition` module defines the rules as a pure state machine:
-`stepTransition :: (ProductState, RigidNodeL, RigidNodeR) ->
-RigidNodeF(NextProductStates)`
+### Execution model
 
-## 2. Lattice State Model (Rigid Nodes)
+`Core.Lattice` (`join`, `meet`, `subtypeOf`) converts `TypeInfo` trees to `TypeGraph`s with `fromTypeInfo`. `subtypeOf` compares the graphs with `subtypeOfGraph`. `join` and `meet` find the bound with `boundGraph` and convert it back with `toTypeInfo`.
 
-To ensure the solver is decidable and provably terminating, we represent types
-in an **Attributed Canonical Form**. The data structure itself enforces Hic's
-safety invariants, ensuring that illegal states are unrepresentable by design.
-
-### A. The Lattice State Sum Type
+### Rigid node representation (`Core/RigidNode.hs`)
 
 ```haskell
 data RigidNodeF tid a
-    = Bottom           -- Absolute lattice Bottom (Identity for Join, Zero for Meet)
-    | Top              -- Absolute lattice Top (Zero for Join, Identity for Meet)
-    | Node (RigidStructure tid a) Quals
+    = RFunction a [a] Constness (Maybe (Lexeme tid))
+    | RValue (ValueStructure tid a) Constness (Maybe (Lexeme tid))
+    | RSpecial SpecialNode
 
--- | Quals: Immutability property of the value.
-data Quals = Quals { qConst :: Bool }
+data ValueStructure tid a
+    = VBuiltin StdType
+    | VPointer a Nullability Ownership
+    | VTemplate (FullTemplateF tid a) Nullability Ownership
+    | VTypeRef TypeRef (Lexeme tid) [a] Nullability Ownership
+    | VArray (Maybe a) [a] Nullability Ownership
+    | VSingleton StdType Integer
+    | VExternal (Lexeme tid)
+    | VIntLit (Lexeme tid)
+    | VNameLit (Lexeme tid)
+    | VEnumMem (Lexeme tid)
+    | VVarArg
 
--- | Hic Nullability Lattice: Nonnull < Unspecified < Nullable
-data Nullability = Nonnull | Unspecified | Nullable
-
--- | Hic Ownership: Only applies to references (Pointers/Arrays).
-data Ownership = Owned | Unowned
-
-data RigidStructure tid a
-    -- Object Types (Values)
-    | Builtin   ObjectBuiltin
-    | Singleton ObjectBuiltin Integer          -- Literal refinement (e.g. '0')
-    | Struct    (Lexeme tid) [a]               -- Generic Struct
-    | Union     (Lexeme tid) [a]               -- Generic Union
-    | Enum      (Lexeme tid)                   -- Enums are strictly non-generic
-    | Pointer   Nullability Ownership (RigidRef tid a)
-    | Array     Nullability Ownership a        -- Elements must be Object types
-    | Var       tid (Maybe (Index tid))        -- Polymorphic variable with index
-
-data RigidRef tid a
-    | RefObject a                              -- Points to an Object Type
-    | RefVoid   Quals                          -- Points to 'void' (with Quals)
-    | RefFunc   { rfArgs :: [a], rfRet :: RigidRet tid a, rfVariadic :: Bool }
-
-data RigidRet tid a
-    = RetObject a                              -- Returns an Object
-    | RetVoid                                  -- Returns 'void'
-
--- | Index: Represents a symbolic pointer into an array.
-data Index tid
-    = Literal  Integer          -- e.g., cbs[0] (Flavor B)
-    | Variable tid              -- e.g., cbs[i] (Flavor A)
+data SpecialNode = SUnconstrained | SConflict
 ```
 
-### B. Structural Totality (Correct by Construction)
+Nullability and ownership live on `VPointer`, `VTemplate`, `VTypeRef`, and `VArray`. `Core` does not exclude `VArray` of functions or `VoidTy` at the Haskell type level, and it does not collapse `VPointer SConflict` to `SConflict`.
 
-This structure ensures that the type system enforces its own invariants at the
-data level:
+### Order (`Core/Subtype.hs`)
 
-1.  **No Naked Functions/Void**: Functions and `void` are represented as special
-    "Descriptors" (`RigidRef`, `RigidRet`). It is impossible to declare a
-    variable, array element, or struct field of type `void` or `function`.
-2.  **Ownership/Nullability Safety**: Ownership and Nullability are strictly
-    tied to `Pointer` and `Array`.
-3.  **Identity Stability**: Polymorphic variables (`Var`) are tied to simple
-    symbolic names. Any complex expression (e.g., `i+1`, `i*2`) is treated as
-    "Unknown" (`Nothing`), triggering the **Promotion Rule** to maintain
-    soundness.
+- Nullability is ordered `QNonnull' < QUnspecified < QNullable'`.
+- Constness is ordered `QMutable' < QConst'`.
+- Ownership is ordered `QNonOwned' < QOwned'`.
+- A type with a size is below the same type without one.
+- `SUnconstrained` is below every type and `SConflict` is above every type, except where a type has to stay the same.
 
-### C. The Recursive Collapse Rule (Identity Uniqueness)
+`subtypeOfGraph` keeps a `Variance` for each part of the type. It starts as `Covariant`, where a subtype is enough. If the upper type points to something that isn't `const`, code can write through that pointer, so everything behind it has to stay the same (`Invariant`). A `const` further down doesn't change that. So `int32_t **` is below `const int32_t *const *`, but not below `const int32_t **`.
 
-To maintain the uniqueness of absolute lattice terminals, the solver applies the
-following collapse rules during smart construction (`packNode`):
+Function parameters are contravariant.
 
-1.  **Conflict Propagation**: A structural node whose mandatory children have
-    reached `Top` (Conflict) collapses to the absolute `Top`.
-2.  **Structural Terminals**: `Pointer Nullable Unowned (RefObject Bottom)`
-    represents the `NullPtr` type. It does **not** collapse to absolute
-    `Bottom`.
-3.  **Identity Identity**: Only the absolute `Bottom` (Unconstrained) acts as
-    the identity for all `Join` operations across different constructor
-    families.
+In an `Invariant` part, these still hold:
 
-## 3. Transition Rules
+- `SUnconstrained` is below every type. In a function parameter (`InvariantParam`), every type is below `SConflict` instead.
+- A singleton is below its builtin type.
+- An array with dimensions is below the same array without them, so `int32_t (*)[3]` is below `int32_t (*)[]`.
 
-### A. Instance-Based Consistency (Path-Dependent Safety)
+An array is only below a pointer at a `Value` place in a `Covariant` part, because `int32_t (*)[3]` isn't an `int32_t **` or `int32_t * const *`.
 
-Hic enforces safety through **Conservative Rejection** of cross-instance usage.
+### Join and meet (`Core/Bounds.hs`)
 
--   **The Rule:** Fields of a generic struct (like `cb` and `userdata`) are only
-    compatible if accessed through the **exact same pointer instance** in the
-    code.
--   **The Result:** Even if two pointers `p1` and `p2` both resolve to the same
-    index (e.g., `i+1`), the call `p1->cb(p2->userdata)` is **rejected**.
--   **Soundness:** This eliminates the need for complex symbolic math (Offsets).
-    Safety is guaranteed because the solver doesn't have to "guess" if two
-    expressions are the same; it only trusts a single stable reference.
+A join of two pointers can keep what they point to writable if it's the same on both sides. Otherwise it has to be `const`: the join of `int16_t **` and `int32_t **` is `const int32_t *const *`. We can't decide that on one level, because it depends on everything further down.
 
-### B. Index Promotion (Var Merge)
+So `boundGraph` first collects all possible answers for each pair of nodes, best first. Then it removes answers with a part that has no answer, until nothing changes. The bound is made from the first answers that are left. `join` and `meet` use the same rules as `subtypeOf`.
 
-When joining two `Var tid (Maybe (Index tid))`:
+### Template indices
 
--   `(T[0], T[0]) -> T[0]` (Identity)
--   `(T[0], T[i]) -> T` (Promotion to Flavor A / Universal)
--   `(T, T[0]) -> T` (Subsumption)
+Two templates with the same name join and meet their indices like other types. If only one of them has an index (`T` and `T[0]`), they join to `SConflict`.
 
-### C. Synthesis (Join Only)
+### Checked properties
 
-If `psPolarity == PJoin` and we encounter mismatched pointers in an invariant
-context, we synthesize a `const` qualifier for the resulting pointer. This
-"shields" the target level, allowing the `Join` to remain a `Pointer`
-(covariant) instead of collapsing to `Top`.
+`test/Language/Hic/TypeSystem/Core/LatticeSpec.hs` checks these with QuickCheck:
 
-## 4. Formal Properties (Axioms)
+- `join` and `meet` are idempotent, symmetric, associative, monotonic, and absorb each other.
+- `join` is an upper bound and `meet` is a lower bound.
+- `subtypeOf a b` holds exactly if `join a b` is `b`, and exactly if `meet a b` is `a`.
 
-The `stepTransition` function must satisfy:
+## Part 2: `Refined`
 
-1.  **Symmetry**: `step(Pol, qL, qR, A, B) == swap(step(Pol, qR, qL, B, A))`
-2.  **Idempotence**: `step(Pol, q, q, A, A)` must return `A`.
-3.  **Associativity**: `Join(A, Join(B, C)) == Join(Join(A, B), C)`.
-4.  **Attribute Monotonicity**:
-    -   **Quals, Nullability, Ownership**:
-        -   `Join`: LUB of nullability ($Nonnull < Unspecified < Nullable$),
-            `Set.union` for boolean `Quals` (const), and `Set.intersection` for
-            `Ownership` (Unowned wins).
-        -   `Meet`: GLB of nullability, `Set.intersection` for `Quals`, and
-            `Set.union` for `Ownership` (Owned wins).
+The refined lattice lives in `Refined/Types.hs`, `Refined/State.hs`, `Refined/Context.hs`, and `Refined/Transition.hs`.
 
---------------------------------------------------------------------------------
-
-## 5. Numeric Coercion and Symbolic Decay
-
-In the **Strict Hic** model, we treat memory-related integer values
-(specifically results from `sizeof`, `alignof`, and `offsetof`) as **Symbolic
-Properties** (`VProperty`). These properties are nominally linked to a specific
-type `T`.
-
-Standard C, treats these values as generic integers. This creates a tension:
-
-1.  **Strictness**: We want to ensure that `malloc(size)` uses a `size` that
-    actually matches the type of the pointer being assigned.
-2.  **Flexibility**: We want to allow `return 1;` from a `size_t` function, or
-    assigning `sizeof(int)` to a `uint64_t` variable, without generating type
-    errors.
-
-### A. The "Bleeding" Conflict
-
-Because built-in types (like `uint64_t`) are modeled as global nodes in the type
-graph, any refinement applied to them at one call-site (e.g., "this `uint64_t`
-parameter must be `sizeof(int)`") propagates project-wide. If another call-site
-tries to use `sizeof(float)`, a conflict occurs on the shared global node.
-
-### B. Proposed Model: Information Erasure at Boundaries
-
-To resolve this, Hic implements **Directional Coercion** (or "Decay") at
-refinement boundaries (assignments, function returns, and parameter passing).
-
-#### 1. Symbolic vs. Physical Types
-
-*   **Symbolic Properties ($P_T$)**: Algebraic atoms like `VProperty T PSize`.
-    They carry a proof of nominal identity.
-*   **Physical Integers ($I$)**: Built-in bit-sized types like `U32Ty`, `U64Ty`,
-    `SizeTy`. They carry only magnitude.
-
-#### 2. The Decay Rule (Implicit Cast)
-
-When a Symbolic Property $P_T$ meets a Physical Integer requirement $I$ (or vice
-versa), the system performs **Information Erasure**:
-
-1.  **Meet ($P_T \sqcap I$)**: If the context allows decay, the symbolic
-    information is discarded. The result is the **Physical Integer** ($I$).
-    *   *Rationale*: Storing a "Size of T" into a generic `uint64_t` variable is
-        safe, but the variable "forgets" it was a size. It becomes just a
-        number.
-2.  **Join ($P_T \sqcup I$)**: The result is always the **Physical Integer**
-    ($I$).
-    *   *Rationale*: If a path can be either a specific size or a generic
-        number, we must assume it is a generic number to remain sound.
-
-### C. Implementation Strategy: Solver-Level Erasure
-
-Rather than inserting physical `Cast` nodes into the AST, the solver's
-transition function (`Transition.hs`) is updated to handle these matches:
+### Kind-indexed GADT (`Refined/Types.hs`)
 
 ```haskell
--- In stepObject:
-(VProperty a pk, VBuiltin bt) ->
-    case pol of
-        PJoin -> return $ VBuiltin bt      -- Decay to number
-        PMeet -> return $ VBuiltin bt      -- Erase symbolic info
+data StructureKind = KObject | KReference | KFunction
+
+data RigidNodeF (k :: StructureKind) tid a where
+    RObject    :: ObjectStructure tid a -> Quals -> RigidNodeF 'KObject tid a
+    RReference :: RefStructure tid a -> Nullability -> Ownership -> Quals -> RigidNodeF 'KReference tid a
+    RFunction  :: [a] -> ReturnType a -> RigidNodeF 'KFunction tid a
+    RTerminal  :: TerminalNode a -> RigidNodeF k tid a
+
+data ObjectStructure tid a
+    = VBuiltin StdType
+    | VSingleton StdType Integer
+    | VNominal (Lexeme tid) [a]
+    | VEnum (Lexeme tid)
+    | VVar tid (Maybe (Index tid))
+    | VExistential [tid] a
+    | VVariant (IntMap a)
+    | VProperty a PropertyKind
+    | VSizeExpr [(a, Integer)]
+
+data RefStructure tid a
+    = Arr a [a]
+    | Ptr (PtrTarget tid a)
+
+data PtrTarget tid a
+    = TargetObject a
+    | TargetFunction [a] (ReturnType a)
+    | TargetOpaque tid
+
+data ReturnType a = RetVal a | RetVoid
+
+data TerminalNode a = SBottom | SAny | SConflict | STerminal a
+
+data Quals = Quals { qConst :: Bool, qPhysical :: Bool }
 ```
 
-By returning `VBuiltin` during a `PMeet`, the solver effectively "swallows" the
-symbolic evidence when it crosses into a non-symbolic variable. This allows the
-code to pass while preventing the "symbolic identity" from polluting the global
-built-in node.
+The GADT ensures that `Nullability` and `Ownership` appear only on `RReference`, `Quals` appears only on `RObject` and `RReference`, and `TargetOpaque` appears only under `Ptr`. We store nodes homogeneously in `Map Word32 (AnyRigidNodeF TemplateId Word32)`, so child edges are untyped `Word32` IDs. That `Arr` elements and `TargetObject` pointees resolve to `RObject` is a runtime invariant rather than a Haskell type-level guarantee.
 
---------------------------------------------------------------------------------
+### Qualifiers, ownership, and array decay (`Refined/Transition.hs`)
 
-## 6. Symbolic Properties and Linear Size Expressions
+In `Quals`, `qConst` joins with `||` and meets with `&&`, while `qPhysical` joins with `&&` and meets with `||`. Meeting a physically `const` object (`qPhysical = True`, e.g. string literals and `const` globals) with a mutable requirement (`qConst = False`) yields `SConflict`. Dropping non-physical `const` under `PMeet` is allowed.
 
-To support standard C patterns like `malloc` and `qsort`, Hic incorporates a
-restricted form of symbolic reasoning for memory-related integer values.
+Nullability is ordered `QNonnull' < QUnspecified < QNullable'` (Join = `max`, Meet = `min`).
 
-### A. Algebraic Properties
+Ownership uses Join = `min` (`QNonOwned'` wins) and Meet = `max` (`QOwned'` wins). That is the opposite of `Core.Subtype`.
 
-Hic represents metadata properties of types (like `sizeof`, `alignof`, and
-`offsetof`) as algebraic atoms rather than physical numbers.
+`decayArray` converts `Arr e _` to `Ptr (TargetObject e)` whenever it is paired with `Ptr _`.
 
--   **`VProperty T PSize`**: Represents the value `sizeof(T)`.
--   **Identity**: `VProperty T PSize` is equal to `VProperty S PSize` if and
-    only if $T$ and $S$ are the same nominal type.
--   **Abstraction**: The solver never needs to know the physical value (e.g., 4
-    or 8); it only tracks symbolic identity.
+### Safety algebra (`SBottom`, `SAny`, `SConflict`)
 
-### B. Pure Linear Size Expressions
+`Refined.Transition` uses three lattice terminals, plus `STerminal ProductState` to defer a step after following an existing refinement.
 
-Since C code often involves allocating collections of objects (e.g., `malloc(n *
-sizeof(T))` or `calloc(n, size)`), Hic uses **Pure Linear Size Expressions** to
-represent refined integer types.
+- `SBottom` represents an uninhabited type or null pointer target (`NullPtrTy` under a reference collapses to `SBottom`). It is the identity for join and the zero for meet outside the witness set.
+- `SAny` is the universal supertype. It is the absorber for join and the identity for meet on live nodes.
+- `SConflict` is the absorbing error state for both join and meet.
 
--   **Form**: $\sum c_i P_i$, where $P_i$ are properties (e.g., `sizeof(T)`).
--   **Strict Matching**: This model is strictly for **Homogeneous or
-    Heterogeneous Collections**. The only permitted size arithmetic is the
-    multiplication of a type property by an instance count.
--   **No Extra Memory**: Allocating "extra" bytes for manual padding, metadata
-    headers, or trailing buffers (e.g., `sizeof(T) + 16`) is strictly forbidden.
-    Memory must exactly match the nominal identity of the types it contains.
-    *Note: This restriction prioritizes sound verification over supporting
-    intrusive metadata patterns, positioning Hic as a formal subset of C.*
--   **Unification**: The solver performs symbolic simplification to unify
-    expressions. For example, `sizeof(T) + sizeof(T)` is automatically
-    canonicalized to `2 * sizeof(T)`.
--   **Mismatch Detection**: If the code passes `sizeof(char)` where
-    `sizeof(int)` is expected, the solver sees $PSize(i8) \neq PSize(i32)$ and
-    triggers a `Conflict`.
+The witness set (`isNonnull`) consists of `RReference _ QNonnull' _ _` and `RFunction _ _`. Meeting a `QNonnull'` pointer with `SBottom` or `NullPtrTy` produces `SConflict` (`isNonnullContradiction`), whereas a nullable or unspecified pointer to `NullPtrTy` collapses to `SBottom`. Note that the `Arr` branch of `stepReference` currently checks `resIsBot` before `resIsTop` and omits `isNonnullContradiction`.
 
---------------------------------------------------------------------------------
+Mismatched node categories (`stepMismatch`) and the `VBuiltin`/`VVar` catch-alls in `stepObject` yield `SAny` under `PJoin` and `SConflict` under `PMeet`. The final catch-all in `stepObject` yields `SConflict` under both polarities.
 
-## 7. Formal Calculus and Transition Rules
+### Symbolic properties (`VProperty`) and size expressions (`VSizeExpr`)
 
-This section provides the mathematical grounding for the lattice operations.
+`PropertyKind` defines `PSize`, `PAlign`, and `POffset Text`, though C inference (`Refined/Inference.hs`) only constructs `PSize` (from `sizeof(T)` and `hardenCall` on `"malloc"` and `"my_qsort"`).
 
-### A. Lattice Algebra (Existentials)
+`BopMul` builds `VSizeExpr [(pId, n)]` only when multiplying a constant integer literal (`VSingleton`) by a `VProperty`. Adding or subtracting an offset (e.g. `sizeof(T) + 16`) falls through to `mLhs <|> mRhs`, dropping `+ 16`. We check concrete byte-size bounds separately in `Refined.BufferSize`.
 
-To ensure termination and stability, we define the following axioms for
-Existentials ($\exists$):
+`stepObject` applies directional decay between symbolic properties and plain integers:
 
-1.  **Packing Rule (Introduction)**: A concrete type $A[T]$ is a subtype of its
-    existential form:
+- `(VProperty _ _, VBuiltin bR)` (`bR /= NullPtrTy`) decays to `VBuiltin bR` under both `PJoin` and `PMeet`, so `sizeof(T)` can flow into an integer variable.
+- `(VBuiltin bL, VProperty _ _)` decays to `VBuiltin bL` under `PJoin`, but conflicts (`SConflict`) under `PMeet`. That rejects an arbitrary integer variable where `sizeof(T)` is required.
+- `(VSingleton bt v, VProperty _ _)` and `(VProperty _ _, VSingleton bt v)` accept integer literals under `PMeet` (returning `VSingleton bt v`) and widen to `VBuiltin bt` under `PJoin`.
+- The same four rules apply to `VSizeExpr`.
 
-    $$
-    A[T] \le \exists S. A[S]
-    $$
+### Existentials, nominals, and `ProductState`
 
-2.  **Existential Join**: Joining two existentials preserves the abstraction and
-    the internal links by synchronizing binders:
+Stepping two `VExistential` nodes or packing a concrete struct into an existential synchronises binders through `MappingContext` (a 128-bit bitfield holding up to 30 binder slots) and caps `psDepthL` and `psDepthR` at 30. `stepObject` has alpha-equivalence code for `TIdDeBruijn`, though C inference (`Lifter.hs` and `Translator.hs`) currently emits `TIdParam` binders instead.
 
-    $$
-    (\exists S. A[S]) \sqcup (\exists R. B[R]) = \exists Q. (A[S \to Q] \sqcup B[R \to Q])
-    $$
+For `VNominal`, structs with different names or differing non-empty parameter counts yield `SConflict`, while an unparameterised nominal (`VNominal name []`) matches any parameter list of the same nominal name. `stepObjectNominal` includes `PJoin` existential promotion (`findExistentialPromotion`), though C inference only emits `PMeet` constraints.
 
-    *Note: This ensures that if fields in A and B point to their respective
-    variables, they will both point to Q in the result, preserving internal
-    consistency.*
-
-3.  **Existential Meet**: Meeting two existentials requires **Nominal Identity**
-    of their templates:
-
-    $$
-    (\exists S. A[S]) \sqcap (\exists R. B[R]) = \exists Q. (A[S \to Q] \sqcap B[R \to Q])
-    $$
-
-    *Note: To maintain soundness, the solver first verifies that $A$ and $B$
-    share the same nominal declaration. If the templates are not nominally
-    identical, the meet collapses to **SConflict**, as Hic forbids casting
-    between different nominal types even if they are structurally bisimilar.*
-
-### B. Normalization and Contradiction Rules
-
-To maintain the "Correct-by-Construction" property and fulfill the **Axiom of
-Inescapability**, the transition function applies the following rules:
-
-1.  **Nullability Contradiction (Witness Rule)**: Meeting a Nonnull requirement
-    with a **Bottom state** (SBottom or NullPtrTy) is a safety violation. This
-    applies to dereferences, function calls, and pointer-based member access.
-
-    $$
-    RReference(Ptr(TargetObject(SBottom)), Nonnull, \dots) \implies SConflict
-    $$
-
-    *Note: Contradictions collapse to SConflict so that they poison both Joins
-    and Meets. If they collapsed to SBottom, the solver would unsoundly ignore
-    the error branch.*
-
-2.  **Indirection Collapse**: A reference to Bottom (unreachable) is itself
-    Bottom.
-
-    $$
-    RReference(Arr(SBottom), \dots) \implies SBottom
-    $$
-
-3.  **Nominal Mismatch**: Nominal types (Structs) or Existentials with different
-    nominal identities or parameter/binder counts collapse to **SConflict**.
-
-    -   **Soundness**: This enforces strict nominal integrity. Hic forbids
-        casting between different nominal templates to ensure that types remain
-        stable and predictable.
-
-4.  **Catch-All Mismatch**: Any attempt to meet two incompatible constructors
-    (e.g. Object and Function) results in **SConflict**. Any attempt to join
-    them results in **SAny**.
-
-5.  **Canonicalization Rule**: Before entering the solver, all nodes must be
-    canonicalized to ensure $O(V^2)$ state space:
-
-    -   **Existentials**: All binder IDs are replaced with **De Bruijn
-        Indices**.
-    -   **Nominals**: Struct and Union member types are pre-resolved from the
-        `Registry` into concrete Node IDs.
-
-6.  **Qualifier Contradiction**: Physically `const` objects (literals, const
-    globals) cannot be refined to `Mutable`.
-
-    -   While pointer capabilities allow $Mutable \sqsubset Const$, the
-        **Inherent Qualifiers** of an allocation are invariant. Any attempt to
-        meet a physically `const` object with a `Mutable` requirement results in
-        **SConflict**.
-
---------------------------------------------------------------------------------
-
-## 8. Formal Calculus of the Safety Algebra
-
-To ensure soundness and sound error propagation, the solver operates on a
-**Safety Algebra** $(\mathcal{L}, \sqcap, \sqcup)$ rather than a standard
-set-theoretic lattice. This section formally axiomatizes the behavior of the
-terminal nodes and the safety ordering.
-
-### A. The Domain and Terminals
-
-Let $\mathcal{L}$ be the set of all type structures. We distinguish three
-terminal elements:
-
--   **$\bot$ (SBottom)**: The uninhabited (unreachable) terminal.
--   **$\top_{any}$ (SAny)**: The universal supertype (top of the valid
-    hierarchy).
--   **$\top_{conflict}$ (SConflict)**: The absorbing error state (broken
-    invariant).
-
-### B. The Safety Ordering ($\le_{safe}$)
-
-The algebra is governed by a total safety ordering at the terminal boundaries:
-
-$$
-\bot < \text{Live} < \top_{any} < \top_{conflict}
-$$
-
--   **The Witness Set ($\mathcal{W}$)**: A subset of Live nodes that require a
-    non-bottom inhabitant for semantic validity. Specifically:
-
-    $$
-    \mathcal{W} = \{ RReference(p, Nonnull, \dots) \} \cup \{ RFunction(\dots) \}
-    $$
-
--   **Monotonicity**: The solver's transition function $\text{step}$ is
-    monotonic with respect to $\le_{safe}$. Any transition from a live node
-    toward $\top_{conflict}$ is a non-decreasing step in the safety domain.
-
-### C. Axioms of the Terminal Operations
-
-The operations $\sqcup$ (Join) and $\sqcap$ (Meet) are defined by the following
-axioms:
-
-#### 1. Axiom of Inescapability (Conflict Poisoning)
-
-The Conflict terminal is the **Universal Zero** for the entire algebra. Once a
-violation is witnessed, it cannot be discarded:
-
-$$
-\forall X \in \mathcal{L}, \forall \sigma \in \{\sqcap, \sqcup\} : X \star_{\sigma} \top_{conflict} = \top_{conflict}
-$$
-
-#### 2. Axiom of Universal Supertype (SAny)
-
-$\\top_{any}$ acts as the identity for refinement and the absorber for
-generalization within the live domain:
-
--   **Meet (Identity)**: $\forall X \le \top_{any} : X \sqcap \top_{any} = X$.
--   **Join (Absorber)**: $\forall X \le \top_{any} : X \sqcup \top_{any} =
-    \top_{any}$.
-
-#### 3. Axiom of Unreachability (SBottom)
-
-$\\bot$ acts as the identity for generalization and the zero for refinement:
-
--   **Join (Identity)**: $\forall X \in \mathcal{L} \setminus
-    \{\top_{conflict}\} : X \sqcup \bot = X$.
--   **Meet (Zero)**: $\forall X \in \text{Live} \setminus \mathcal{W} : X \sqcap
-    \bot = \bot$.
-
-#### 4. Axiom of Witness (Safety Enforcement)
-
-Meeting a **Witness Requirement** with an **Uninhabited State** ($\\bot$) is a
-proof of contradiction:
-
-$$
-\forall W \in \mathcal{W} : W \sqcap \bot = \top_{conflict}
-$$
-
-*Note: This is the core mechanism that enables sound null safety. Dereferencing
-or calling an unreachable subject transforms unreachability into a conflict.*
+`ProductState` (`Refined/State.hs`) keys memoisation on `(psNodeL, psNodeR, psPolarity, psOneWay, psGamma, psDepthL, psDepthR, psParentVar)`, ignoring the diagnostic metadata in `psOrigin` and `psFile`.

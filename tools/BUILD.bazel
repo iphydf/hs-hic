@@ -1,8 +1,18 @@
-load("@rules_haskell//haskell:defs.bzl", "haskell_binary")
+load("@rules_haskell//haskell:defs.bzl", "haskell_binary", "haskell_test")
+
+# Used by the hic_test rule.
+exports_files(["hic-test.sh"])
 
 haskell_binary(
     name = "hic-check",
     srcs = ["hic-check.hs"],
+    ghcopts = [
+        "-Wall",
+        "-Werror",
+        "-threaded",
+        "-rtsopts",
+        "-with-rtsopts=-N -A64m",
+    ],
     tags = [
         "haskell",
         "no-cross",
@@ -10,13 +20,15 @@ haskell_binary(
     visibility = ["//visibility:public"],
     deps = [
         "//hs-cimple",
+        "//hs-hic",
         "//hs-hic:hic-ast-inference",
         "//hs-hic:hic-core",
         "//hs-hic:hic-refined",
+        "//hs-hic:hic-refined-buffer-size",
+        "//hs-hic:hic-refined-solver",
         "//hs-hic:hic-typesystem-core",
         "//hs-hic:hic-typesystem-ordered",
         "//hs-hic:hic-typesystem-standard",
-        "//hs-hic:hs-hic",
         "//third_party/haskell:aeson",
         "//third_party/haskell:base",
         "//third_party/haskell:bytestring",
@@ -30,5 +42,28 @@ haskell_binary(
         "//third_party/haskell:process",
         "//third_party/haskell:text",
         "//third_party/haskell:time",
+    ],
+)
+
+haskell_test(
+    name = "hic_check_cli_test",
+    size = "small",
+    srcs = ["hic-check-test.hs"],
+    args = ["$(rootpath :hic-check)"],
+    data = [":hic-check"],
+    ghcopts = [
+        "-Wall",
+        "-Werror",
+    ],
+    tags = [
+        "haskell",
+        "no-cross",
+    ],
+    deps = [
+        "//third_party/haskell:base",
+        "//third_party/haskell:directory",
+        "//third_party/haskell:filepath",
+        "//third_party/haskell:hspec",
+        "//third_party/haskell:process",
     ],
 )

@@ -8,9 +8,7 @@ module Language.Hic.Inference.Passes.Iteration
     ) where
 
 import           Control.Monad.State.Strict           (State, modify)
-import qualified Control.Monad.State.Strict           as State
 import           Data.Fix                             (Fix (..), foldFix)
-import           Data.Foldable                        (foldMap)
 import           Data.Map.Strict                      (Map)
 import qualified Data.Map.Strict                      as Map
 import           Data.Maybe                           (listToMaybe)
@@ -32,7 +30,6 @@ feature = Feature
     , featureLower    = lower
     }
 
--- | Phase 2: Infer Iteration constructs.
 infer :: Context -> FilePath -> Node (C.Lexeme Text) -> State Bool (Node (C.Lexeme Text))
 infer ctx _file node = snd (foldFix alg node) Map.empty
   where
@@ -150,7 +147,10 @@ stripHic = foldFix $ \case
         case h of
             IterationElement _ c -> Fix (C.ArrayAccess c (Fix (C.VarExpr (dummyLexeme "dummy"))))
             IterationIndex _     -> Fix (C.VarExpr (dummyLexeme "dummy"))
-            _                    -> error "Unexpected HicNode in identifyContainers"
+            TaggedUnionMemberAccess obj isPtr uf m ->
+                let base = Fix (if isPtr then C.PointerAccess obj uf else C.MemberAccess obj uf)
+                in Fix (C.MemberAccess base m)
+            _                    -> Fix (C.VarExpr (dummyLexeme "dummy"))
 
 data Usage = Indexing (Node (C.Lexeme Text))
 
@@ -177,7 +177,8 @@ findUsages it = uiUsages . foldFix alg
         usages = (case f of
             CimpleNode (C.ArrayAccess container idx) ->
                 if uiIsIter idx then [Indexing (uiNode container)] else []
-            HicNode (IterationElement _ container) -> [Indexing (uiNode container)]
+            HicNode (IterationElement iter container) | C.lexemeText iter == it ->
+                [Indexing (uiNode container)]
             _ -> []) ++ foldMap uiUsages f
 
 isVar :: Text -> Node (C.Lexeme Text) -> Bool
@@ -192,9 +193,9 @@ substitute it containers = foldFix $ \f ->
         CimpleNode (C.ArrayAccess c idx)
             | isVar it idx ->
                 case listToMaybe [ con | con <- containers, C.removeSloc (stripHic c) == C.removeSloc (stripHic con) ] of
-                    Just con | length containers == 1 ->
+                    Just _ | length containers == 1 ->
                         case extractLexeme idx of
-                            Just l  -> Fix (HicNode (IterationElement l con))
+                            Just l  -> Fix (HicNode (IterationElement l c))
                             Nothing -> error "substitute: expected VarExpr"
                     _ -> Fix (CimpleNode (C.ArrayAccess c (Fix (HicNode (IterationIndex (dummyLexeme it))))))
         CimpleNode (C.VarExpr i)

@@ -27,11 +27,11 @@ import           Data.Maybe                                  (fromMaybe)
 import qualified Data.Set                                    as Set
 import           Data.Text                                   (Text)
 import qualified Data.Text                                   as T
-import qualified Data.Text.Read                              as TR
 import           Data.Word                                   (Word32)
 
 import           Language.Cimple                             (Lexeme (..))
 import qualified Language.Cimple                             as C
+import qualified Language.Hic.Core.AstUtils                  as AstUtils
 import           Language.Hic.Refined.Inference.Substitution
 import           Language.Hic.Refined.Inference.Types
 import           Language.Hic.Refined.Inference.Utils
@@ -42,17 +42,100 @@ import qualified Language.Hic.TypeSystem.Core.Base           as TS
 
 translateRegistry :: TS.TypeSystem -> State TranslatorState (Registry Word32)
 translateRegistry ts = do
-    defs <- Map.traverseWithKey (\_ d -> translateDescr d) ts
+    modify $ \s -> s { tsOwnParams = ownParams ts }
+    -- Skip FuncDescr entries: function types are built from prototypes (and
+    -- function typedefs are looked up directly in the type system), whereas
+    -- FuncDescr carries every template parameter of its arguments.
+    defs <- Map.traverseWithKey (\_ d -> translateDescr d) (Map.filter (not . isFunction) ts)
     return $ Registry defs
+  where
+    isFunction = \case
+        TS.FuncDescr{} -> True
+        _              -> False
+
+-- | Compute a boolean mask per struct, union, and function typedef marking
+-- parameters that belong to local storage. Exclude parameters of pointed-to
+-- structs, because pointed-to objects have separate parameter instances read as
+-- skolems.
+ownParams :: TS.TypeSystem -> Map.Map Text [Bool]
+ownParams ts = Map.mapMaybe (fmap (mask Set.empty) . storage) ts
+  where
+    storage = \case
+        TS.FuncDescr _ ps ret args -> Just (ps, ret : args)
+        descr                      -> fmap (fmap (map snd)) (members descr)
+
+    members = \case
+        TS.StructDescr _ ps ms _ -> Just (ps, ms)
+        TS.UnionDescr _ ps ms _  -> Just (ps, ms)
+        _                        -> Nothing
+
+    mask visited (ps, tys) = map (`Set.member` foldMap (storageVars visited) tys) ps
+
+    -- Guard against cycles in mutually recursive type references (e.g. via
+    -- function pointers or indirect typedefs).
+    storageVars visited (Fix ty) = case ty of
+        TS.PointerF target | isStruct ts (unqualified target) -> Set.empty
+        TS.TemplateF (TS.FT tid _) -> Set.singleton tid
+        TS.TypeRefF _ (L _ _ tid) args
+            | name <- TS.templateIdBaseName tid
+            , Just (ps, ms) <- members =<< TS.lookupType name ts ->
+                if name `Set.member` visited then Set.empty else
+                foldMap (storageVars visited) (knownArgs (mask (Set.insert name visited) (ps, map snd ms)) args)
+        _ -> foldMap (storageVars visited) ty
+
+    unqualified = \case
+        Fix (TS.QualifiedF _ t) -> unqualified t
+        Fix (TS.SizedF t _)     -> unqualified t
+        t                       -> t
+
+-- | Return whether a type refers to a struct or union in the type system.
+isStruct :: TS.TypeSystem -> TS.TypeInfo 'TS.Global -> Bool
+isStruct ts = \case
+    Fix (TS.TypeRefF _ (L _ _ tid) _) -> case TS.lookupType (TS.templateIdBaseName tid) ts of
+        Just TS.StructDescr{} -> True
+        Just TS.UnionDescr{}  -> True
+        _                     -> False
+    _ -> False
+
+-- | Filter type reference arguments to own parameters. In mutually recursive
+-- type groups, a reference may have fewer arguments than the final target
+-- parameter list. On length mismatch, return @[]@ to represent an arbitrary
+-- instance.
+knownArgs :: [Bool] -> [a] -> [a]
+knownArgs own args
+    | length own == length args = [ arg | (True, arg) <- zip own args ]
+    | otherwise                 = []
+
+-- | Translate a pointee type. A pointed-to struct or union is a separate object
+-- whose params become skolems on field access (@memberOf@ in
+-- "Language.Hic.Refined.Inference"), so translate it as an unparameterised
+-- 'VNominal' for any instance.
+translatePointee :: TS.TypeInfo 'TS.Global -> State TranslatorState Word32
+translatePointee inner = do
+    ts <- gets tsTypeSystem
+    let resolved = TS.resolveRef ts inner
+        TS.FlatType {..} = TS.toFlat resolved
+    case ftStructure of
+        TS.TypeRefF _ name _ | isStruct ts (Fix ftStructure) ->
+            register $ AnyRigidNodeF (RObject (VNominal (fmap translateTemplateIdGlobal name) []) (Quals (TS.QConst `Set.member` ftQuals) False))
+        _ -> translateType inner
+
+-- | Filter nominal type arguments to own parameters per 'ownParams'.
+ownArgs :: Text -> [a] -> State TranslatorState [a]
+ownArgs name args = do
+    masks <- gets tsOwnParams
+    return $ maybe args (`knownArgs` args) (Map.lookup name masks)
 
 translateDescr :: TS.TypeDescr 'TS.Global -> State TranslatorState (TypeDefinition Word32)
 translateDescr = \case
     TS.StructDescr name params members _ -> do
         memberDefs <- mapM translateMember members
-        return $ StructDef name (map ((, Invariant) . translateTemplateIdGlobal) params) memberDefs
+        ps <- ownArgs (C.lexemeText name) params
+        return $ StructDef name (map ((, Invariant) . translateTemplateIdGlobal) ps) memberDefs
     TS.UnionDescr name params members _ -> do
         memberDefs <- mapM translateMember members
-        return $ UnionDef name (map ((, Invariant) . translateTemplateIdGlobal) params) memberDefs
+        ps <- ownArgs (C.lexemeText name) params
+        return $ UnionDef name (map ((, Invariant) . translateTemplateIdGlobal) ps) memberDefs
     TS.EnumDescr name _ ->
         return $ EnumDef name []
     TS.IntDescr name _ ->
@@ -71,7 +154,14 @@ nodeToTypeInfo ts (Fix node) = case node of
         TS.Function (nodeToTypeInfo ts ret) (map (nodeToTypeInfo ts) params)
     C.VarDecl ty _ dims ->
         let baseTy = nodeToTypeInfo ts ty
-        in if null dims then baseTy else TS.Array (Just baseTy) (map (nodeToTypeInfo ts) dims)
+            -- Omit unsized array brackets (e.g. x[]) from the dimension list.
+            sizes = [ nodeToTypeInfo ts size | Fix (C.DeclSpecArray _ (Just size)) <- dims ]
+            -- Nullability on an array declarator is attached to the outermost
+            -- brackets (e.g. x[_Nullable N]).
+            nullability = case dims of
+                Fix (C.DeclSpecArray n _) : _ -> TS.arrayNullability n
+                _                             -> id
+        in if null dims then baseTy else nullability (TS.Array (Just baseTy) sizes)
     C.DeclSpecArray _ mSize -> maybe TS.Unconstrained (nodeToTypeInfo ts) mSize
     C.TyConst t -> TS.Const (nodeToTypeInfo ts t)
     C.TyNonnull t -> TS.Nonnull (nodeToTypeInfo ts t)
@@ -92,8 +182,8 @@ translateMember (name, ty) = do
     tyId <- translateType ty
     return $ Member name tyId
 
--- | Translates a standard Cimple type to a Refined RigidNode,
--- favoring the existential form if it exists.
+-- | Translate a Cimple type to a refined node, favouring the existential form
+-- if one exists.
 translateTypePack :: TS.TypeInfo 'TS.Global -> State TranslatorState Word32
 translateTypePack ty = do
     st <- get
@@ -107,12 +197,12 @@ translateTypePack ty = do
                 Nothing      -> translateType ty
         _ -> translateType ty
 
--- | Translates a standard Cimple type to a Refined RigidNode.
+-- | Translate a Cimple type to a refined node.
 translateType :: TS.TypeInfo 'TS.Global -> State TranslatorState Word32
 translateType = translateType'' False
 
--- | Translates a standard Cimple type to a Refined RigidNode,
--- marking the top-level structure as physically immutable.
+-- | Translate a Cimple type to a refined node, marking the top-level structure
+-- as physically immutable.
 translateTypePhysical :: TS.TypeInfo 'TS.Global -> State TranslatorState Word32
 translateTypePhysical = translateType'' True
 
@@ -122,9 +212,10 @@ translateType'' physical ty = do
     let ty' = TS.resolveRef (tsTypeSystem st) ty
 
     let fresh = isFreshCandidate ty'
-    -- Only cache non-void types to ensure freshness for void*
-    -- Also don't cache if we are forcing physical constancy, as it might
-    -- conflict with a non-physical cache entry.
+    -- Cache only types without void or anonymous templates. Every void* needs a
+    -- new template, whereas struct parameters belong to the definition and can
+    -- be shared. Skip caching when forcing physical constancy, because that can
+    -- conflict with a non-physical entry.
     mId <- if fresh || physical then return Nothing else gets (Map.lookup ty' . tsCache)
     case mId of
         Just nid -> return nid
@@ -143,7 +234,6 @@ translateType'' physical ty = do
     isFreshCandidate = foldFix (\case
         TS.BuiltinTypeF TS.VoidTy -> True
         TS.TemplateF (TS.FT tid _) -> case tid of
-            TS.TIdParam {}     -> True
             TS.TIdAnonymous {} -> True
             _                  -> False
         f -> any id f)
@@ -182,12 +272,21 @@ translateType' ty = do
                     retId <- translateReturnType ret
                     argIds <- mapM translateType args
                     return $ AnyRigidNodeF (RReference (Ptr (TargetFunction argIds retId)) nullability ownership quals)
-                TS.TypeRefF TS.FuncRef name _ -> do
+                TS.TypeRefF TS.FuncRef name refArgs -> do
                     st <- get
-                    case TS.lookupType (TS.templateIdBaseName (C.lexemeText name)) (tsTypeSystem st) of
-                        Just (TS.FuncDescr _ _ ret args) -> do
-                            retId <- translateReturnType ret
-                            argIds <- mapM translateType args
+                    let typedef = TS.templateIdBaseName (C.lexemeText name)
+                    case TS.lookupType typedef (tsTypeSystem st) of
+                        Just (TS.FuncDescr _ params ret args) -> do
+                            -- Instantiate typedef formal parameters with
+                            -- reference arguments for either the full parameter
+                            -- list or the own-parameter subset (see knownArgs).
+                            let own = maybe params (\m -> [ p | (True, p) <- zip m params ]) (Map.lookup typedef (tsOwnParams st))
+                                bound | length params == length refArgs = zip params refArgs
+                                      | length own == length refArgs    = zip own refArgs
+                                      | otherwise                       = []
+                                instantiate = TS.instantiateGlobal (Map.fromList bound)
+                            retId <- translateReturnType (instantiate ret)
+                            argIds <- mapM (translateType . instantiate) args
                             return $ AnyRigidNodeF (RReference (Ptr (TargetFunction argIds retId)) nullability ownership quals)
                         _ -> do
                             innerId <- translateType inner
@@ -199,7 +298,7 @@ translateType' ty = do
                     modify (addNode varNid (AnyRigidNodeF (RObject (VVar tid Nothing) (Quals False False))))
                     return $ AnyRigidNodeF (RReference (Ptr (TargetOpaque tid)) nullability ownership quals)
                 _ -> do
-                    innerId <- translateType inner
+                    innerId <- translatePointee inner
                     return $ AnyRigidNodeF (RReference (Ptr (TargetObject innerId)) nullability ownership quals)
 
         TS.FunctionF ret args -> do
@@ -213,7 +312,7 @@ translateType' ty = do
             return $ AnyRigidNodeF (RReference (Arr innerId dimIds) nullability ownership quals)
 
         TS.TypeRefF _ name params -> do
-            paramIds <- mapM translateType params
+            paramIds <- mapM translateType =<< ownArgs (TS.templateIdBaseName (C.lexemeText name)) params
             return $ AnyRigidNodeF (RObject (VNominal (fmap translateTemplateIdGlobal name) paramIds) quals)
 
         TS.TemplateF (TS.FT tid _) -> do
@@ -225,9 +324,9 @@ translateType' ty = do
 
         TS.IntLitF l -> do
             let t = TS.templateIdToText (C.lexemeText l)
-            case TR.decimal t of
-                Right (i, _) -> return $ AnyRigidNodeF (RObject (VSingleton S32Ty i) (Quals True True))
-                Left _       -> dtrace ("Translator SAny at IntLitF (invalid decimal): " ++ show t) $ return $ AnyRigidNodeF (RTerminal SAny)
+            case AstUtils.parseInteger t of
+                Just i  -> return $ AnyRigidNodeF (RObject (VSingleton S32Ty i) (Quals True True))
+                Nothing -> dtrace ("Translator SAny at IntLitF (invalid integer): " ++ show t) $ return $ AnyRigidNodeF (RTerminal SAny)
 
         TS.NameLitF l ->
             return $ AnyRigidNodeF (RObject (VEnum (fmap translateTemplateIdGlobal l)) quals)

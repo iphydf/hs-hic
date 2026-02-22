@@ -80,23 +80,18 @@ import           Data.Aeson                   (FromJSON (..), FromJSON1 (..),
                                                withObject, (.!=), (.:), (.:?),
                                                (.=))
 import qualified Data.Aeson                   as JS
-import           Data.Aeson.Types             (Options (..), Parser,
-                                               defaultOptions, genericParseJSON,
-                                               genericToJSON, toJSON)
+import           Data.Aeson.Types             (Parser, defaultOptions,
+                                               genericParseJSON, genericToJSON)
 import           Data.Bifunctor               (Bifunctor (..))
 import           Data.Fix                     (Fix (..), foldFix)
 import           Data.Foldable                (toList)
 import           Data.Functor.Classes         (Eq1, Ord1, Read1, Show1)
 import           Data.Functor.Classes.Generic (FunctorClassesDefault (..))
-import           Data.List                    (foldl')
 import           Data.Map.Strict              (Map)
-import qualified Data.Map.Strict              as Map
-import           Data.Maybe                   (mapMaybe)
 import           Data.Set                     (Set)
 import qualified Data.Set                     as Set
 import           Data.Text                    (Text)
 import qualified Data.Text                    as Text
-import qualified Debug.Trace                  as Debug
 import           GHC.Generics                 (Generic, Generic1)
 import           Language.Cimple              (Lexeme (..))
 import qualified Language.Cimple              as C
@@ -138,7 +133,7 @@ instance Arbitrary Phase where
     arbitrary = arbitraryBoundedEnum
     shrink = genericShrink
 
--- | Represents the source of a template identity.
+-- | Source of a template identity.
 data Origin
     = TopLevel
     | Arg Int
@@ -174,12 +169,12 @@ instance Arbitrary Origin where
         Internal   -> [TopLevel]
         TopLevel   -> []
 
--- | Structured identity for templates to ensure stable naming during solving.
+-- | Structured template identity for stable naming during solving.
 data TemplateId (p :: Phase) where
     TIdName      :: Text -> TemplateId 'Global        -- ^ Original name from source (e.g. "T")
-    TIdParam     :: Int -> Maybe Text -> Origin -> TemplateId 'Global -- ^ Generalized parameter (P0, P1, ...)
-    TIdInst      :: Integer -> TemplateId 'Global -> TemplateId 'Local -- ^ Instantiated at a specific call site ID
-    TIdPoly      :: Integer -> Int -> Maybe Text -> Origin -> TemplateId 'Local -- ^ Generalized parameter scoped to a phase
+    TIdParam     :: Int -> Maybe Text -> Origin -> TemplateId 'Global -- ^ Generalised parameter (P0, P1, ...)
+    TIdInst      :: Int -> TemplateId 'Global -> TemplateId 'Local -- ^ Instantiated at a specific call site ID
+    TIdPoly      :: Int -> Int -> Maybe Text -> Origin -> TemplateId 'Local -- ^ Generalised parameter scoped to a phase
     TIdSolver    :: Int -> Maybe Text -> TemplateId 'Local -- ^ Temporary solver template with an optional hint
     TIdAnonymous :: Int -> Maybe Text -> TemplateId p        -- ^ Anonymous template (e.g. from void*)
     TIdRec       :: Int -> TemplateId p               -- ^ Recursion point for equi-recursive types
@@ -196,7 +191,7 @@ instance ArbitraryTemplateId 'Global where
         [ TIdName . Text.pack <$> arbitrary
         , TIdParam <$> arbitrary <*> (fmap Text.pack <$> arbitrary) <*> arbitrary
         , TIdAnonymous <$> arbitrary <*> (fmap Text.pack <$> arbitrary)
-        , TIdRec <$> arbitrary
+        -- TIdRec is not generated: it's an internal representation for equi-recursive cycles
         ]
 
 instance ArbitraryTemplateId 'Local where
@@ -205,7 +200,7 @@ instance ArbitraryTemplateId 'Local where
         , TIdPoly <$> arbitrary <*> arbitrary <*> (fmap Text.pack <$> arbitrary) <*> arbitrary
         , TIdSolver <$> arbitrary <*> (fmap Text.pack <$> arbitrary)
         , TIdAnonymous <$> arbitrary <*> (fmap Text.pack <$> arbitrary)
-        , TIdRec <$> arbitrary
+        -- TIdRec is not generated: it's an internal representation for equi-recursive cycles
         ]
 
 instance ArbitraryTemplateId p => Arbitrary (TemplateId p) where
@@ -456,7 +451,7 @@ instance ArbitraryTemplateId p => Arbitrary (TypeInfo p) where
                    , Sized <$> scale (\x -> x - 1) arbitrary <*> arbitrary
                    , Qualified <$> arbitrary <*> scale (\x -> x - 1) arbitrary
                    , Array <$> scale (\x -> x - 1) arbitrary <*> scale (\x -> x - 1) (oneof [return [], (:[]) <$> arbitrary])
-                   , Function <$> scale (\x -> x - 1) arbitrary <*> scale (\x -> x - 1) (oneof [return [], (:[]) <$> arbitrary])
+                   , Function <$> scale (\x -> x - 1) arbitrary <*> scale (\x -> x - 1) (oneof [return [], (:[]) <$> arbitrary, (\a b -> [a, b]) <$> arbitrary <*> arbitrary])
                    , Template <$> arbitrary <*> scale (\x -> x - 1) arbitrary
                    , Singleton <$> arbitrary <*> arbitrary
                    , return VarArg
@@ -564,7 +559,10 @@ pattern Unsupported t = Fix (UnsupportedF t)
 
 {-# COMPLETE TypeRef, Pointer, Sized, Const, Owner, Nonnull, Nullable, Qualified, BuiltinType, ExternalType, Array, Var, Function, Template, Singleton, VarArg, IntLit, NameLit, EnumMem, Unconstrained, Conflict, Proxy, Unsupported #-}
 
-data Qualifier = QOwner | QNullable | QNonnull | QConst
+-- | Type qualifiers. 'QNullUnspecified' applies only to arrays (to override
+-- their default 'QNonnull' qualification), since pointers already have
+-- unspecified nullability unless qualified otherwise.
+data Qualifier = QOwner | QNullable | QNonnull | QConst | QNullUnspecified
     deriving (Show, Read, Eq, Ord, Generic, Enum, Bounded)
 
 instance ToJSON Qualifier
@@ -649,24 +647,29 @@ toFlat ty = go Set.empty Nothing (normalizeType ty)
         UnconstrainedF -> FlatType UnconstrainedF (normalizeQuals (Set.insert QNonnull qs)) Nothing
         ConflictF      -> FlatType ConflictF (normalizeQuals (Set.insert QNullable $ Set.insert QConst $ Set.insert QOwner qs)) Nothing
         BuiltinTypeF NullPtrTy | QNonnull `Set.member` qs -> FlatType UnconstrainedF (normalizeQuals qs) Nothing
-        SingletonF NullPtrTy 0 | QNonnull `Set.member` qs -> FlatType UnconstrainedF (normalizeQuals qs) Nothing
+        SingletonF NullPtrTy _ | QNonnull `Set.member` qs -> FlatType UnconstrainedF (normalizeQuals qs) Nothing
         QualifiedF qs' t -> go (qs <> qs') sz t
         SizedF t l  -> go qs (sz <|> Just l) t
         VarF _ t    -> go qs sz t
         ProxyF t    -> go qs sz t
         _           ->
             let qs' = case f of
-                        PointerF _  -> qs
-                        TemplateF _ -> qs
-                        TypeRefF {} -> qs
-                        FunctionF {} -> Set.insert QNonnull qs
-                        ArrayF {}    -> Set.insert QNonnull qs
+                        PointerF _  -> Set.delete QNullUnspecified qs
+                        TemplateF _ -> Set.delete QNullUnspecified qs
+                        TypeRefF {} -> Set.delete QNullUnspecified qs
+                        FunctionF {} -> Set.insert QNonnull (Set.delete QNullUnspecified qs)
+                        ArrayF {} | Set.member QNullUnspecified qs -> qs
+                                  | otherwise -> Set.insert QNonnull qs
                         _           -> Set.filter (\q -> q == QConst || q == QNonnull || q == QNullable) qs
             in FlatType f (normalizeQuals qs') sz
 
+-- | Keep only the most permissive nullability qualifier
+-- ('QNullable' > 'QNullUnspecified' > 'QNonnull').
 normalizeQuals :: Set Qualifier -> Set Qualifier
-normalizeQuals qs =
-    if Set.member QNullable qs then Set.delete QNonnull qs else qs
+normalizeQuals qs
+    | Set.member QNullable qs        = Set.delete QNonnull (Set.delete QNullUnspecified qs)
+    | Set.member QNullUnspecified qs = Set.delete QNonnull qs
+    | otherwise                      = qs
 
 wrapQualified :: Set Qualifier -> TypeInfo p -> TypeInfo p
 wrapQualified qs (Fix (QualifiedF qs' t)) = wrapQualified (qs <> qs') t

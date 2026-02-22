@@ -4,10 +4,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.TypeSystem.Core.BaseSpec (spec) where
 
-import           Data.Fix                          (unFix)
-import           Data.Map.Strict                   (Map)
 import qualified Data.Map.Strict                   as Map
-import           Data.Text                         (Text)
 import qualified Language.Cimple                   as C
 import           Language.Cimple.Program           as Program
 import           Language.Hic.TestUtils            (mustParse)
@@ -16,7 +13,7 @@ import           Test.Hspec
 
 spec :: Spec
 spec = do
-    it "normalizes templates in structs" $ do
+    it "normalises templates in structs" $ do
         prog <- mustParse ["struct My_Struct { void *a; void *b; };"]
         let ts = TS.collect (Program.toList prog)
         case Map.lookup "My_Struct" ts of
@@ -29,6 +26,20 @@ spec = do
                         tyB `shouldBe` TS.Pointer (TS.Template (TS.TIdParam 1 (Just "b") TS.TopLevel) Nothing)
                     _ -> expectationFailure "Expected 2 members"
             _ -> expectationFailure "Expected StructDescr for 'My_Struct'"
+
+    it "keeps an array typedef an array" $ do
+        prog <- mustParse ["typedef uint8_t Key[32];"]
+        let ts = TS.collect (Program.toList prog)
+        case Map.lookup "Key" ts of
+            Just (TS.AliasDescr _ _ (TS.Array (Just _) [_])) -> return ()
+            other -> expectationFailure $ "Expected an array alias, got " ++ show other
+
+    it "keeps an array parameter without a size an array" $ do
+        prog <- mustParse ["typedef void name_cb(const uint8_t name[_Nullable]);"]
+        let ts = TS.collect (Program.toList prog)
+        case Map.lookup "name_cb" ts of
+            Just (TS.FuncDescr _ _ _ [TS.Var _ (TS.Nullable (TS.Array (Just _) []))]) -> return ()
+            other -> expectationFailure $ "Expected an array parameter, got " ++ show other
 
     it "reuses named templates" $ do
         prog <- mustParse
@@ -275,7 +286,7 @@ spec = do
                     other -> expectationFailure $ "Expected Sized Owner type for 'data', got: " ++ show other
             _ -> expectationFailure "Expected StructDescr for 'My_Struct'"
 
-    it "stabilizes templates for Logger-style mutual recursion" $ do
+    it "stabilises templates for Logger-style mutual recursion" $ do
         prog <- mustParse
             [ "struct Logger { void *ctx; struct App *app; };"
             , "struct App { void *state; struct Logger *logger; };"
@@ -287,14 +298,12 @@ spec = do
                 tps `shouldBe` [TS.TIdParam 0 (Just "ctx") TS.TopLevel, TS.TIdParam 1 (Just "state") TS.TopLevel]
             _ -> expectationFailure "Expected StructDescr for 'Logger'"
 
-    it "terminates on self-referential template expansion (Tox_Memory pattern)" $ do
+    it "terminates when expanding callback templates in structs (Tox_Memory pattern)" $ do
         prog <- mustParse
             [ "typedef void dealloc_cb(void *ptr);"
             , "struct Memory { dealloc_cb *dealloc; void *ptr; };"
             ]
-        -- This forces resolve to handle:
-        -- Memory<P0, P1> = { dealloc: (Memory<P0, P1>*) -> void, ptr: P1 }
-        -- where P0 is derived from the dealloc_cb template.
+        -- Memory gets templates from both dealloc_cb's ptr and Memory.ptr.
         let ts = TS.collect (Program.toList prog)
         case Map.lookup "Memory" ts of
             Just (TS.StructDescr _ tps _ _) -> do
@@ -360,3 +369,13 @@ spec = do
                 resolved = TS.resolve tys
             Map.member "A" resolved `shouldBe` True
             Map.member "B" resolved `shouldBe` True
+
+    describe "Multi-dimensional arrays" $
+        it "preserves outermost-first dimension order in foldArray" $ do
+            prog <- mustParse ["struct Mat { int a[3][4]; };"]
+            let ts = TS.collect (Program.toList prog)
+            case Map.lookup "Mat" ts of
+                Just (TS.StructDescr _ _ [(_, TS.Array (Just (TS.Array (Just (TS.BuiltinType TS.S32Ty)) [TS.IntLit dInner])) [TS.IntLit dOuter])] _) -> do
+                    TS.templateIdBaseName (C.lexemeText dOuter) `shouldBe` "3"
+                    TS.templateIdBaseName (C.lexemeText dInner) `shouldBe` "4"
+                other -> expectationFailure $ "Unexpected Mat struct: " ++ show other

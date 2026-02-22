@@ -1,377 +1,133 @@
 # Hic Safety Model
 
-Hic is not just a C analyzer; it is a safer variant of C that enforces a more
-formal type system inspired by Rust. To maintain mathematical soundness
-(monotonicity) in its type lattice and provide formal safety, Hic imposes the
-following restrictions.
-
-## 1. The Core Safety Restrictions
-
-### A. Mandatory Immutability for Covariance
-
-C's raw pointers are invariant by default, which breaks lattice monotonicity.
-Hic resolves this by mandating that **subtyping is only allowed for immutable
-data**.
-
--   `T*` is strictly invariant. `T*` is a subtype of `S*` only if `T == S`.
--   `const T*` is covariant. `const T*` is a subtype of `const S*` if `T <: S`.
--   **LUB Discovery**: Joining two different types `T*` and `S*` results in
-    `const LUB(T, S)*`. This synthesis of `const` shields the targets, allowing
-    a sound covariant join.
-
-### B. Strict Separation of Pointers and Arrays
-
-To eliminate the ambiguity of C's pointer-array decay, Hic treats them as
-distinct constructors in the lattice.
-
--   **Raw Pointers (`T*`)**: Represent a reference to exactly one element. No
-    indexing is allowed.
--   **Arrays/Slices (`T[]`)**: Represent a collection of elements.
--   The solver forbids structural cross-joins between them in invariant
-    contexts, preventing the "fake array" hacks common in C analysis.
-
-### C. Explicit Ownership & Move Semantics
-
-Hic uses the `_Owned` qualifier to implement a linear type system.
-
--   An `_Owned` pointer cannot be aliased.
--   Assignment of an `_Owned` pointer results in a **Move**, rendering the
-    source variable inaccessible.
-
-### D. Non-Nullable by Default
-
-Hic adopts the modern safety standard where all pointers are `_Nonnull` by
-default.
-
--   Nullability must be explicitly opted into using the `_Nullable` qualifier.
--   This creates a strict, monotonic nullability lattice: `Nonnull < Unspecified
-    < Nullable`.
-
---------------------------------------------------------------------------------
-
-## 2. Core Language Invariants (Strict Hic)
-
-To ensure maximum safety and solver efficiency, Hic enforces the following
-invariants. The overarching philosophy is to move C's semantic model toward a
-**Rust-like strictness**, prioritizing nominal safety and explicit semantic
-links over physical layout-based assumptions.
-
-### A. Nominal Identity (No Structural Punning)
-
-Unlike standard C, a memory location in Hic has a **Single Nominal Truth**. Even
-if two structs have identical fields and layout, they are treated as **distinct,
-incompatible types** unless they share the same nominal declaration name.
-
--   **Goal**: This aligns Hic with the safety guarantees of languages like Rust
-    or Java and provides performance optimizations for the solver by replacing
-    recursive structural bisimulation with $O(1)$ nominal ID comparisons.
--   **Constraint**: Casting between unrelated nominal types (e.g., `(struct Beta
-    *)alpha_ptr`) is a hard type violation, even if the structs are physically
-    identical.
-
-### B. Deprecation of Raw `void *`
-
-The type-erasing `void *` is removed from the internal semantic model. In Hic,
-`void *` is treated as a **Syntactic Alias** for a fresh template parameter `T`.
-
--   **Occurrence-Based Freshness**: Each syntactic occurrence of `void *` in a
-    struct or function signature is lifted to a **Unique** template parameter
-    (e.g., `T1`, `T2`). This ensures that independent pointers do not conflict
-    unless a semantic link is discovered.
--   **User Writes**: `void *p, void *q`
--   **Hic Sees**: `T1 *p, T2 *q` (where T1 and T2 are independent polymorphic
-    variables)
--   **Recursive Indirection**: This rule applies recursively to all pointer
-    derivatives. `void **` is treated as `T **`, and `void ***` as `T ***`. The
-    "Single Nominal Truth" must be maintained at every level of indirection.
--   **Null Pointers**: The keyword `nullptr` is modeled as a **Reference to the
-    `NullPtrTy` Terminal** ($Reference(\perp_{obj})$). This terminal acts as the
-    **Nominal Bottom** for the object hierarchy.
-    -   **Subtyping Rule**: Since $\perp_{obj} \sqsubseteq T$ for all object
-        types $T$, it follows that $Reference(\perp_{obj}) \sqsubseteq
-        Reference(T)$ via standard covariance.
-    -   **Verification**: Dereferencing a Reference to Bottom is a proof of
-        contradiction (uninhabited type), triggering a safety violation and
-        collapsing to the **SConflict** state.
--   **Hardened Built-ins**: Functions that operate on raw memory (e.g.,
-    `memcpy`, `memcmp`) are hardened in the internal registry to use a **Single
-    Template Parameter**:
-    -   `memcpy<T>(T *dest, const T *src, size_t n)`
--   **Effect**: This ensures that every pointer has a stable nominal identity.
-    Hardening built-ins prevents `memcpy` from being used as a "backdoor" for
-    pointer type-punning, as the solver forces the destination and source to be
-    nominally unified.
+Hic checks Cimple programs in two layers. We run a type checker (selectable among `refined`, `ordered`, and `simple`), and in `--solver refined` we also run a set of companion whole-program analyses. We list all assumptions behind the refined checks in [trust.md](trust.md).
 
-### C. Flat Nominal Scope (No Inner or Anonymous Types)
+## Type-system rules
 
-Hic forbids the use of inner or anonymous struct/union definitions. All types
-must be defined at the global scope with an explicit nominal identifier.
+Because we built the three solvers separately, some rules differ between `Refined` (`--solver refined`) and `TypeSystem.Core` (`--solver ordered` and `--solver simple`).
 
--   **Anonymous Types**: Forbid `union { int i; float f; }`.
--   **Inner Types**: Forbid `struct Outer { struct Inner { int x; } in; };`.
--   **Reasoning**: This ensures that `Pure Nominal Identity` (1.A) is
-    unambiguous across all translation units and eliminates the need for
-    unstable name-mangling heuristics for anonymous members.
+### Nominal identity and permitted casts
 
-### D. Syntactic Union Refinement (No Raw Access)
+We match structs, unions, and enums by declaration name (and type arguments when parameterised), not by field layout. Casting between unrelated struct pointers (e.g. `(struct Beta *)alpha_ptr`) is a type error.
 
-Raw access to union members (e.g., `p->data.i`) is forbidden. Instead, Hic
-performs a syntactic transformation up-front to ensure that union access only
-occurs within a **Match** or **Switch** on its associated tag.
+We allow a few explicit exceptions:
 
--   This grounds the refinement in the program's syntax, simplifying the type
-    checker and eliminating the need for complex, probabilistic
-    path-sensitivity.
+- `sockaddr`, `sockaddr_storage`, `sockaddr_in`, and `sockaddr_in6` can be cast among themselves (`Platform.sameObject` in `Refined`, `Core.Base.isNetworkingStruct` in `Standard` and `Ordered`).
+- Explicit numeric casts and `const`-preserving casts among `char *`, `uint8_t *`, and `int8_t *` are accepted in `Refined`.
+- `TyForce` and `TyBitwise` lower to `SAny` in `Refined` (exempting the expression's type); integer-to-`HANDLE` casts (`Platform.isHandle`), `(LPSTR)` on argument 0 of `WSAStringToAddressA` (`Platform.readOnlyStrings`), and files passed to `--allow-casts` are exempt from cast checks in `Refined`.
 
-### E. Global Type Persistence (No "Kill Rule")
+### `void *` polymorphism and `nullptr`
 
-Hic enforces **Identity-Based Stability**: types are stable and refined
-identities (including the active variant of a union) are **immutable after
-construction**.
+We lift each syntactic `void *` in a declaration to a fresh polymorphic parameter rather than treating it as an unchecked universal pointer (`Ptr (TargetOpaque (TIdParam ...))` in `Refined`, `Template` in `Standard` and `Ordered`). This applies recursively, so `void **` becomes a pointer to a pointer to a template.
 
--   **Strict Immutability**: Once a pointer instance escapes its initialization
-    scope (e.g., after the constructor returns or the block ends), its tag and
-    internal semantic refinement are frozen for its entire lifetime.
--   **No "Kill Rule"**: Because refinements are persistent, the solver does not
-    need to invalidate facts after function calls. A refinement discovered for a
-    pointer instance remains valid forever.
--   **Single Allocation Stability**: Refinements are tied to the unique identity
-    of an allocation (stack entry or `malloc`).
--   **No Custom Allocators**: Hic forbids custom memory pools or allocators that
-    reuse memory for different object types, ensuring that "Global Persistence"
-    is mathematically sound.
+We represent `nullptr` with `NullPtrTy` (a reference to `NullPtrTy` in `Refined`, and `BuiltinType NullPtrTy` in `Standard` and `Ordered`). Dereferencing a bottom reference or meeting it with a `_Nonnull` requirement produces a conflict.
 
-### F. Explicitly Sized Integer Types
+`Core.Builtins` gives `memcpy` and `memcmp` a single template parameter (`memcpy<T>(T *, const T *, size_t)`) in `Standard` and `Ordered`. `Refined` does not load `Core.Builtins`. As a result, `memcpy(int32_t *, float *, 4)` passes the refined type solver, and we instead check `memcpy` buffer sizes in `BufferSize` and struct or userdata handling in `Lifetimes` and `ObjectTypes`.
 
-Hic does not support standard C integer types (`int`, `long`, `unsigned`, etc.)
-in its internal semantic model. All integers are mapped to their bit-sized
-versions assuming the **LP64 data model**:
+### `const` qualifiers
 
--   `int` -> `i32` (S32Ty)
--   `unsigned int` -> `u32` (U32Ty)
--   `long` -> `i64` (S64Ty)
--   `unsigned long` -> `u64` (U64Ty)
--   `short` -> `i16` (S16Ty)
+`const` follows `Mutable < Const`, so passing `T *` to `const T *` is allowed.
 
-This ensures that type size and layout are unambiguous and platform-independent
-within the solver.
+In `TypeSystem.Core`, a pointer to something that isn't `const` needs the same type behind it. Joining two pointers to different types adds `const` where it's needed (see [lattice.md](lattice.md)). `Ordered` has its own check for assignments in `Ordered/Unification.hs`, which follows C11 6.3.2.3 with `QualState`.
 
-### G. Qualifier Subtyping (Mutability)
+In `Refined`, `Quals` separates semantic `qConst` from physical immutability `qPhysical` (string literals and `const` globals). Under `PMeet`, we allow dropping non-physical `const`, while mutating a physically `const` allocation produces `SConflict`.
 
-Hic treats qualifiers (specifically `const`) as a restriction on capabilities.
+### Pointers, arrays, and pointer arithmetic
 
--   **Lattice Rule**: `Mutable` is a subtype of `Const` ($Mutable \sqsubset
-    Const$).
--   **Generalization (Join)**: `Join(Mutable, Const) = Const`. If a value can be
-    either mutable or const, the solver assumes it is `Const` to remain safe.
--   **Refinement (Meet)**: `Meet(Mutable, Const) = Mutable`. If a value must
-    satisfy both constraints, it must be the more restricted `Mutable` form
-    (allowing both read and write).
--   **Function Parameters**: Passing a `T *` (Mutable) to a function expecting
-    `const T *` (Const) is permitted, as it is a safe up-cast in the lattice.
+Both pointers (`T *`) and arrays (`T[]`) allow indexing (`p[i]`, `arr[i]`) in all three checkers. In `Refined`, `decayArray` decays an array to a pointer whenever it is paired with a pointer, and `TypeSystem.Core` can join an array with a pointer.
 
---------------------------------------------------------------------------------
+Adding or subtracting an integer (`p + n`, `p - n`, `p++`) degrades an array to a pointer while keeping element type and qualifiers. `Refined` rejects adding two pointers (`p1 + p2`) and subtracting a pointer from an integer (`n - p`). Subtracting two pointers (`p1 - p2`) produces `int64_t` (`S64Ty`) in `Refined` and `SizeTy` in `Standard` and `Ordered`.
 
-## 3. Forbidden C Constructs
+### Nullability
 
-To maintain soundness, the following common C patterns are strictly forbidden in
-Hic:
+Pointers are not `_Nonnull` by default in any checker. Unannotated pointers default to `QUnspecified` in the type lattices and `MaybeNull` in `Refined.Nullability`. We check explicit `_Nonnull` and `_Nullable` annotations along control flow.
 
-### A. Type-Erasing Casts
+### Ownership (`_Owned`)
 
--   Casting a pointer to an unrelated pointer type (e.g., `(int
-    *)my_float_ptr`).
--   Casting pointers to integers and back (e.g., `(uintptr_t)p`).
--   Using `void *` for any purpose other than as a template parameter $T$.
--   Using the integer literal `0` as a null pointer constant. All null pointers
-    must be explicitly written as `nullptr`.
+In Cimple syntax (`T *_Owned`), `_Owned` is only a static qualifier bit (`QOwned'` vs `QNonOwned'`). Note that `Core.Subtype` and `Refined.Transition` order ownership in opposite directions (see [lattice.md](lattice.md)). None of the checkers implements linear move semantics, use-after-move, or ownership DAGs. We check allocation and lifetime safety in `Refined.Lifetimes` instead.
 
-### B. Nominal Arity Modification
+### Integer types
 
--   Casting between "Base" and "Derived" struct patterns (e.g., treating a large
-    struct as a smaller one by casting the pointer).
--   Accessing struct fields via offsets rather than their declared names.
+The type solvers map C integer types (`int`, `unsigned int`, `long`, `unsigned long`, `short`, `size_t`) to `StdType` constructors (`S32Ty`, `U32Ty`, `S64Ty`, `U64Ty`, `S16Ty`, `SizeTy`). `Refined.BufferSize.Integers` models `char` (8-bit), `short` (16-bit), `int` (32-bit), `long long` (64-bit), and `long`, `size_t`, and pointers portably as either 32-bit or 64-bit.
 
-### C. Post-Initialization Variant Mutation
+### Unions and tagged unions
 
--   Changing the tag of a `TaggedUnion` after its initial construction.
--   Overwriting the active member of a union with a different variant.
--   Once a union is refined, its variant identity is fixed for its lifetime.
+AST lifting (`TaggedUnion.hs`) recognises two-field structs `[enum_tag, named_union]`. It lifts `switch` blocks to `Match` and sequential tag and member writes to `TaggedUnionConstruct`, and emits non-fatal inference diagnostics for unguarded accesses or uncoalesced writes.
 
-### D. Raw Pointers as Arrays
+Flow-sensitive tagged-union checking in `--solver refined` runs in `Refined.Unions`. It tracks the active variant across control flow, invalidates facts through `Effects` on aliasing or effectful calls, allows numeric-only unions without pointer fields, and allows updating the tag and union member together.
 
--   Using pointer arithmetic (e.g., `p++`, `p + 5`) on a type declared as a raw
-    pointer `T *`.
--   Indexing into a pointer that was not declared as an array `T[]`.
--   Hic strictly separates **References** (point to 1 element) from
-    **Collections** (point to $N$ elements).
+## Companion whole-program analyses (`--solver refined`)
 
-### E. Manual Memory Layout Assumptions
+`Refined.Inference.solveCollectedWith` lowers the Hic AST back to Cimple and runs six companion analyses alongside the refined type solver.
 
--   Assuming specific padding or alignment for struct fields.
--   Using `sizeof` for logic that depends on the physical byte-layout of types.
--   The solver treats types **Algebraically**, not physically.
+- `BufferSize` (`Refined/BufferSize/`) checks buffer bounds, pointer arithmetic bounds, `malloc`/`calloc`/`realloc` and `sizeof`/`roomFor` sizes, declared size comments (`/*! ... */`), callback dispatch tables (`Callbacks`), lookup tables (`Held`), assertions, and callee preconditions. It also checks signed overflow and underflow, division and modulo by zero, invalid shifts, and conversions that may change the sign of a number. It doesn't report a conversion that only cuts off high bits (`uint32_t` to `uint8_t`), but checks the sizes and indices calculated from the result.
+- `Nullability` (`Refined/Nullability.hs`) runs forward CFG dataflow to check `_Nonnull` and `_Nullable` dereferences, call arguments, returns, uninitialised local pointers and scalars (`unsetRoots`), and uninitialised allocated structs and pointer arrays (`unsetArrays`).
+- `Lifetimes` (`Refined/Lifetimes/`, `Holders`, `Lost`, `Chains`, `Linked`, `Counted`, `Owners`, `SameObjects`, `Handlers`, `Effects`) checks use-after-free, double-free, `realloc` invalidation, pointers to local variables after their block or function ends, shared-object dangling pointers across constructor-set paths up to 4 hops (`Holders`), lost counted objects and watches (`Lost`), singly linked lists and queues (`Chains`), doubly linked and flagged lists (`Linked`), trimmed counted arrays (`Counted`), reference-counted owners (`Owners`), and per-owner callback dispatch (`Handlers` and `Effects.ownedCopies`).
+- `Unions` (`Refined/Unions.hs`) checks active variants flow-sensitively on unions containing pointer fields.
+- `ObjectTypes` (`Refined/ObjectTypes.hs`) tracks client `void *` userdata across callbacks and reports internal functions that cast client `void *` to non-byte or non-`void *` struct types.
+- `Platform` (`Refined/Inference/Platform.hs`) enforces OS-layer isolation and bans unsafe libc calls, while `Desugar` (`Refined/Desugar.hs`) reports macros it could not expand.
 
-### F. Custom Allocators and Memory Pools
+## Boundaries and limitations
 
--   Reusing a memory region for a different object type or variant without a
-    formal deallocation/reallocation cycle.
--   Custom memory management that bypasses the standard stack/heap lifecycle is
-    forbidden, as it breaks the identity-based stability of the solver.
+We document external-call assumptions, unchecked library functions, and ABI assumptions in [trust.md](trust.md).
 
-### G. Volatile and Restrict Qualifiers
+`--solver refined` doesn't report most errors that a C compiler already finds: undefined names, unknown struct fields, wrong argument counts, missing `return` statements, and stores through a pointer to `const`. It also doesn't report memory leaks, except for counted objects and watches (`Lost`).
 
--   The `volatile` and `restrict` qualifiers are not supported in the Hic
-    semantic model.
--   **Volatile**: Hic assumes that memory is stable and only modified by the
-    code being analyzed (or safe external calls). Asynchronous modification of
-    memory (MMIO, signal handlers) is outside the solver's formal model.
--   **Restrict**: Aliasing is handled through **Lexical Alias Tracking** and
-    **Single Nominal Truth**. The `restrict` hint for optimization is ignored by
-    the safety engine.
+Cimple does not support `volatile`, `restrict`, anonymous inline structs or unions inside struct declarations, or raw C function-pointer field syntax (we use `typedef` for function pointers).
 
-### H. Unsupported Pointer Difference Type (ptrdiff_t)
+Several strict-mode type-solver ideas (external escape and contamination of existentials, immutable post-init union tags, and global template isolation) are still marked `pendingWith` in `test/Language/Hic/Refined/InferenceSpec.hs` and are not implemented. Also, `Scoped` AST lifting (`Inference/Passes/Scoped.hs`) emits no leak diagnostics (`featureValidate` returns `[]`).
 
--   The `ptrdiff_t` type and the operation of pointer subtraction (e.g., `p1 -
-    p2`) are not supported.
--   Because Hic treats **References** as points to individual objects rather
-    than memory addresses, the concept of a numeric "distance" between pointers
-    is semantically invalid.
--   Relative indexing is only permitted within an **Array** context via integer
-    indices.
+## Examples
 
---------------------------------------------------------------------------------
-
-## 4. Soundness and Path Persistence
-
-In the Strict Hic model, soundness is maintained through nominal stability
-rather than conservative invalidation.
-
-### A. Immutable Variants
-
-Refined tagged unions are **Immutable after Construction**. Once a union is
-initialized as a specific variant (indicated by its tag), the tag and the active
-member must not be mutated. This allows the solver to treat the refinement as a
-global truth for that object instance.
-
-### B. Captured Consistency (Skolem Variables)
-
-When accessing an existential (like a callback in a heterogeneous array), the
-solver "Unpacks" the hidden type as a **Skolem Variable** (a fresh, opaque ID).
-
--   **Instance Propagation**: This ID is not restricted to a single function
-    scope. Hic uses **Symbolic Return Mapping** to track the flow of pointers
-    through the call graph.
--   **Inter-procedural Stability**: If a function returns one of its parameters
-    (`return p;`), the solver unifies the return value with the parameter's
-    Instance ID. This ensures that the semantic link (e.g., `cb` vs `userdata`)
-    persists even after the pointer is passed through multiple layers of
-    non-inlined function calls.
-
---------------------------------------------------------------------------------
-
-## 5. Modular Soundness and External Boundaries
-
-When a struct "escapes" the analysis scope (e.g., it is passed to an unanalyzed
-external library), the solver must assume a pessimistic state to maintain
-modular soundness.
-
-### A. The Escape Rule
-
-If a struct `∃T. My_Callback<T>` is passed to an external function `extern void
-foo(struct My_Callback *m)`, the solver assumes the external library could break
-the semantic link. In the Strict Hic model, this is even more critical because
-the external library might perform raw casts that are illegal in Hic. The
-"trapped" property for that specific pointer instance is lost upon escape.
-
-### B. Contamination Boundaries
-
-Invalidation is limited to the **Pointer Instance** that escaped. Other
-instances of the same struct type that remain within analyzed code preserve
-their existential refinements. If a contaminated instance is used in a way that
-requires refinement, the solver collapses it to its base template form (e.g.,
-`My_Callback<T>`).
-
-### C. Safe Externalities (Whitelisting)
-
-Common C library functions that are known to preserve existential integrity
-(e.g., `qsort`, `pthread_create`) are whitelisted. Passing a refined struct to
-these functions does not trigger an "Escape" event.
-
---------------------------------------------------------------------------------
-
-## 6. Motivating Examples
-
-### A. Automatic Lifting of Heterogeneous Arrays
-
-Hic infers complex existential types from standard C code by observing usage
-patterns and semantic links.
-
-**What the User Writes (Raw C):**
+### Heterogeneous callback struct
 
 ```c
+typedef void my_callback_cb(void *userdata);
+
 struct My_Callback {
-    void (*cb)(void *userdata);
+    my_callback_cb *cb;
     void *userdata;
 };
 
 struct Callbacks {
     struct My_Callback cbs[256];
 };
-
-cbs.cbs[0].cb = int_cb; // void (*)(int *)
-cbs.cbs[0].userdata = &my_int;
 ```
 
-**What Hic Infers (Semantic Model):**
+In `Refined`, each `void *` becomes a polymorphic parameter on `My_Callback`. When we see `m->cb(m->userdata)`, `recordStructCalls` records the struct self-callback link, and `applyStructCalls` replays it on every instance that accesses both fields (`cbs[0]`, `cbs[1]`, etc., each with its own `TIdInstance` and cached `TIdSkolem`s).
 
-1.  **Lifting**: `struct My_Callback<T1, T2> { void (*cb)(T1 *u); T2 *u; };`
-2.  **Discovery**: Observing the call `m->cb(m->userdata)` creates a semantic
-    link forcing $T1 = T2$.
-3.  **Promotion**: `cbs :: Array<∃T. My_Callback<T>>`
-4.  **Unpacking**: Indexing `cbs[id]` produces a unique Skolem variable $S$ such
-    that `cb` is `void (*)(S *)` and `userdata` is $S *$.
-5.  **Result**: The call `m->cb(m->userdata)` is provably safe because the
-    internal `T` is synchronized across the instance.
-
-### B. Tagged Unions and Syntactic Refinement
+### Tagged union
 
 ```c
-struct Packet {
-    int type;
-    union {
-        int i;
-        char *s;
-    } data;
+typedef enum Packet_Type {
+    PACKET_INT,
+    PACKET_STR,
+} Packet_Type;
+
+union Packet_Data {
+    int32_t i;
+    char *s;
 };
 
-// Syntactic transformation forces access to be guarded by tag
-switch (p->type) {
-    case PACKET_INT:
-        print_int(p->data.i); // Safe: data.i is refined in this branch
-        break;
-    case PACKET_STR:
-        print_str(p->data.s); // Safe: data.s is refined in this branch
-        break;
+struct Packet {
+    Packet_Type type;
+    union Packet_Data data;
+};
+
+static void handle_packet(const struct Packet *_Nonnull p)
+{
+    switch (p->type) {
+        case PACKET_INT: {
+            print_int(p->data.i);
+            break;
+        }
+
+        case PACKET_STR: {
+            print_str(p->data.s);
+            break;
+        }
+    }
 }
 ```
 
---------------------------------------------------------------------------------
-
-## 7. Safety & Diagnostics (Validation Model)
-
-Hic uses a validation model for safety. During validation, the engine tracks
-which field accesses are safe based on the surrounding control flow (e.g.,
-inside a `Match` case for the specific variant).
-
--   Any direct field access to a `TaggedUnion` that has not been explicitly
-    validated as safe is flagged with an "Unrecognized access" diagnostic.
--   To enforce consistency and safety, Hic identifies and coalesces sequential
-    assignments to the tag and data fields into a single `TaggedUnionConstruct`
-    construct. Raw field-by-field assignments that cannot be safely coalesced
-    are discouraged and flagged as low-level violations.
-
-When the inference engine detects a pattern that *almost* matches a high-level
-construct but violates a safety condition (e.g., a potential resource leak in a
-`Scoped` block), it should produce a diagnostic rather than a silent incorrect
-lift.
+`TaggedUnion` lifts `struct Packet` to `TaggedUnion`, the `switch` to `Match`, and `p->data.i` and `p->data.s` to `TaggedUnionMemberAccess`. `Refined.Unions` checks that pointer-bearing members like `p->data.s` are only read when `p->type == PACKET_STR`.

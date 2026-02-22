@@ -12,17 +12,16 @@ import           Language.Hic.Inference.Program.Types (Program)
 
 data Feature = Feature
     { featureName     :: Text
-    -- | Phase 1: Gather global context.
-    -- Runs in the fixpoint loop.
+    -- | Gather global context. Runs in the fixpoint loop.
     , featureGather   :: Program (C.Lexeme Text) -> Context -> Context
 
-    -- | Phase 2: Infer high-level constructs.
-    -- Runs in the fixpoint loop. Returns True if changes were made.
+    -- | Infer high-level constructs. Runs in the fixpoint loop; returns 'True'
+    -- if anything changed.
     , featureInfer    :: Context -> FilePath -> Node (C.Lexeme Text) -> State Bool (Node (C.Lexeme Text))
 
-    -- | Phase 3: Validate invariants after inference is complete.
+    -- | Validate invariants after inference is complete.
     , featureValidate :: Context -> Program (C.Lexeme Text) -> [Text]
 
-    -- | Lowering: Convert high-level constructs back to Cimple.
+    -- | Convert high-level constructs back to Cimple.
     , featureLower    :: forall l. HicNode l (C.Node l) -> Maybe (C.Node l)
     }

@@ -5,7 +5,7 @@ module Language.Hic.Inference.Passes.Raise
     ( feature
     ) where
 
-import           Control.Monad.State.Strict     (State, modify)
+import           Control.Monad.State.Strict     (State)
 import qualified Control.Monad.State.Strict     as State
 import           Data.Fix                       (Fix (..), foldFix, foldFixM)
 import           Data.Text                      (Text)

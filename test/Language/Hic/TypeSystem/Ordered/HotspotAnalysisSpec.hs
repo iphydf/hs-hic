@@ -1,7 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.TypeSystem.Ordered.HotspotAnalysisSpec (spec) where
 
-import qualified Data.Map.Strict                                 as Map
 import qualified Data.Set                                        as Set
 import           Language.Hic.TestUtils                          (mustParse)
 import           Language.Hic.TypeSystem.Ordered.HotspotAnalysis

@@ -3,6 +3,7 @@ module Language.Hic.Inference.Passes.IterationSpec
     ( spec
     ) where
 
+import qualified Data.Map.Strict                   as Map
 import           Language.Hic.Inference.Engine     (inferProgram)
 import           Language.Hic.Inference.EngineSpec (checkInference, mustParse)
 import           Test.Hspec                        (Spec, describe, it,
@@ -186,4 +187,43 @@ spec = do
             , "  }"
             , "}"
             ]
+
+    describe "Nested loops and tagged union members" $ do
+        checkInference
+            [ "void fill(int *a, int *b, int n, int m) {"
+            , "    for (int i = 0; i < n; ++i) {"
+            , "        a[i] = 0;"
+            , "        for (int j = 0; j < m; ++j) {"
+            , "            b[j] = 1;"
+            , "        }"
+            , "    }"
+            , "}"
+            ]
+            [ "void fill(int* a, int* b, int n, int m) {"
+            , "  for_each i in a {"
+            , "    i = 0;"
+            , ""
+            , "    for_each j in b {"
+            , "      j = 1;"
+            , "    }"
+            , "  }"
+            , "}"
+            ]
+
+        it "does not crash in stripHic when a loop indexes a tagged-union member" $ do
+            prog <- mustParse
+                [ "typedef enum Item_Tag { ITEM_TAG_MATRIX } Item_Tag;"
+                , "typedef union Item_Data { int **matrix; } Item_Data;"
+                , "struct Item { Item_Tag tag; Item_Data data; };"
+                , "void clear_row(struct Item *item, int j, int n) {"
+                , "    switch (item->tag) {"
+                , "        case ITEM_TAG_MATRIX: {"
+                , "            for (int i = 0; i < n; ++i) { item->data.matrix[j][i] = 0; }"
+                , "            break;"
+                , "        }"
+                , "    }"
+                , "}"
+                ]
+            let (hicProg, _) = inferProgram prog
+            Map.size hicProg `shouldBe` 1
 

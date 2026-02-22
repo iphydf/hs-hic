@@ -16,74 +16,69 @@ module Language.Hic.TypeSystem.Ordered.ConstraintGeneration
     , runConstraintGeneration
     ) where
 
-import           Control.Applicative                             ((<|>))
-import           Control.Monad                                   (when,
-                                                                  zipWithM_)
-import           Control.Monad.State.Strict                      (State,
-                                                                  execState)
-import qualified Control.Monad.State.Strict                      as State
-import           Data.Aeson                                      (ToJSON)
-import           Data.Fix                                        (Fix (..),
-                                                                  foldFix,
-                                                                  foldFixM,
-                                                                  unFix)
-import           Data.List                                       (find, foldl')
-import           Data.Map.Strict                                 (Map)
-import qualified Data.Map.Strict                                 as Map
-import           Data.Maybe                                      (fromJust,
-                                                                  fromMaybe,
-                                                                  isJust,
-                                                                  mapMaybe)
-import           Data.Set                                        (Set)
-import qualified Data.Set                                        as Set
-import           Data.Text                                       (Text)
-import qualified Data.Text                                       as T
-import qualified Debug.Trace                                     as Debug
-import           GHC.Generics                                    (Generic)
-import           Language.Cimple                                 (Lexeme (..),
-                                                                  Node)
-import qualified Language.Cimple                                 as C
-import qualified Language.Cimple.Program                         as Program
-import           Language.Hic.Core.AstUtils                      (getAlexPosn,
-                                                                  getLexeme,
-                                                                  parseInteger)
-import           Language.Hic.Core.Errors                        (Context (..),
-                                                                  MismatchReason (..))
-import           Language.Hic.Core.TypeSystem                    (Phase (..),
-                                                                  StdType (..),
-                                                                  TemplateId (..),
-                                                                  TypeDescr (..),
-                                                                  TypeInfo,
-                                                                  TypeInfoF (..),
-                                                                  TypeRef (..),
-                                                                  TypeSystem,
-                                                                  isVoid,
-                                                                  pattern Array,
-                                                                  pattern BuiltinType,
-                                                                  pattern Const,
-                                                                  pattern Function,
-                                                                  pattern Nonnull,
-                                                                  pattern Nullable,
-                                                                  pattern Owner,
-                                                                  pattern Pointer,
-                                                                  pattern Singleton,
-                                                                  pattern Template,
-                                                                  pattern TypeRef,
-                                                                  pattern Unsupported,
-                                                                  pattern Var)
-import           Language.Hic.TypeSystem.Core.Base               (getInnerType,
-                                                                  isPointerLike,
-                                                                  promote,
-                                                                  promoteNonnull,
-                                                                  stripAllWrappers,
-                                                                  unwrap)
-import qualified Language.Hic.TypeSystem.Core.Base               as TS
-import           Language.Hic.TypeSystem.Core.Constraints        (Constraint (..))
-import           Language.Hic.TypeSystem.Ordered.ArrayUsage      (ArrayFlavor (..),
-                                                                  ArrayIdentity (..),
-                                                                  ArrayUsageResult (..))
-import           Language.Hic.TypeSystem.Ordered.HotspotAnalysis (GlobalAnalysisResult (..))
-import           Language.Hic.TypeSystem.Ordered.Nullability     (NullabilityResult (..))
+import           Control.Applicative                         ((<|>))
+import           Control.Monad                               (when, zipWithM_)
+import           Control.Monad.State.Strict                  (State, execState)
+import qualified Control.Monad.State.Strict                  as State
+import           Data.Aeson                                  (ToJSON)
+import           Data.Fix                                    (Fix (..), foldFix,
+                                                              foldFixM, unFix)
+import           Data.List                                   (find)
+import qualified Data.List                                   as List
+import           Data.Map.Strict                             (Map)
+import qualified Data.Map.Strict                             as Map
+import           Data.Maybe                                  (fromJust,
+                                                              fromMaybe, isJust,
+                                                              mapMaybe)
+import           Data.Set                                    (Set)
+import qualified Data.Set                                    as Set
+import           Data.Text                                   (Text)
+import qualified Data.Text                                   as T
+import qualified Debug.Trace                                 as Debug
+import           GHC.Generics                                (Generic)
+import           Language.Cimple                             (Lexeme (..), Node)
+import qualified Language.Cimple                             as C
+import qualified Language.Cimple.Program                     as Program
+import           Language.Hic.Core.AstUtils                  (getAlexPosn,
+                                                              getLexeme,
+                                                              parseInteger)
+import           Language.Hic.Core.Errors                    (Context (..),
+                                                              MismatchReason (..))
+import           Language.Hic.Core.TypeSystem                (Phase (..),
+                                                              Qualifier (..),
+                                                              StdType (..),
+                                                              TemplateId (..),
+                                                              TypeDescr (..),
+                                                              TypeInfo,
+                                                              TypeInfoF (..),
+                                                              TypeRef (..),
+                                                              TypeSystem,
+                                                              isVoid,
+                                                              pattern Array,
+                                                              pattern BuiltinType,
+                                                              pattern Const,
+                                                              pattern Nonnull,
+                                                              pattern Nullable,
+                                                              pattern Owner,
+                                                              pattern Pointer,
+                                                              pattern Qualified,
+                                                              pattern Singleton,
+                                                              pattern Sized,
+                                                              pattern Template,
+                                                              pattern TypeRef,
+                                                              pattern Unsupported,
+                                                              pattern Var)
+import           Language.Hic.TypeSystem.Core.Base           (getInnerType,
+                                                              isPointerLike,
+                                                              promote,
+                                                              stripAllWrappers,
+                                                              unwrap)
+import qualified Language.Hic.TypeSystem.Core.Base           as TS
+import           Language.Hic.TypeSystem.Core.Constraints    (Constraint (..))
+import           Language.Hic.TypeSystem.Ordered.ArrayUsage  (ArrayFlavor (..),
+                                                              ArrayIdentity (..),
+                                                              ArrayUsageResult (..))
+import           Language.Hic.TypeSystem.Ordered.Nullability (NullabilityResult (..))
 
 debugging :: Bool
 debugging = False
@@ -94,7 +89,7 @@ dtraceM msg = if debugging then Debug.traceM msg else return ()
 data ConstraintGenResult = ConstraintGenResult
     { cgrConstraints :: Map Text [Constraint 'Local] -- FunctionName -> [Constraint]
     , cgrDiagnostics :: [Text]               -- Unhandled nodes or other issues
-    , cgrFuncPhases  :: Map Text Integer      -- FunctionName -> PhaseId
+    , cgrFuncPhases  :: Map Text Int           -- FunctionName -> PhaseId
     } deriving (Show, Generic)
 
 instance ToJSON ConstraintGenResult
@@ -105,9 +100,9 @@ data ExtractionState = ExtractionState
     , esTypeSystem  :: TypeSystem
     , esContext     :: [Context 'Local]
     , esNextId      :: Int
-    , esCallSiteId  :: Integer
-    , esPhaseId     :: Integer
-    , esFuncPhases  :: Map Text Integer
+    , esCallSiteId  :: Int
+    , esPhaseId     :: Int
+    , esFuncPhases  :: Map Text Int
     , esReturnType  :: Maybe (TypeInfo 'Local)
     , esGlobals     :: Set Text
     , esArrayUsage  :: ArrayUsageResult
@@ -134,7 +129,7 @@ runConstraintGeneration ts aur nr program =
     collectGlobals = Map.foldlWithKey' toTypeInfo Map.empty
       where
         toTypeInfo acc name = \case
-            EnumDescr l mems     -> foldl' (\a -> \case TS.EnumMem ml@(L _ _ tid) -> Map.insert (TS.templateIdBaseName tid) (TS.toLocal 0 TS.TopLevel (TypeRef EnumRef (fmap TIdName l) [])) a; _ -> a) acc mems
+            EnumDescr l mems     -> List.foldl' (\a -> \case TS.EnumMem ml@(L _ _ tid) -> Map.insert (TS.templateIdBaseName tid) (TS.toLocal 0 TS.TopLevel (TypeRef EnumRef (fmap TIdName l) [])) a; _ -> a) acc mems
             AliasDescr _ _ t     -> Map.insert name (TS.toLocal 0 TS.TopLevel t) acc
             _                    -> acc
 
@@ -164,7 +159,7 @@ nextTemplate mHint = do
     dtraceM $ "nextTemplate: " ++ show res
     return res
 
-nextPhaseId :: Extract Integer
+nextPhaseId :: Extract Int
 nextPhaseId = do
     ph <- State.gets esPhaseId
     State.modify $ \s -> s { esPhaseId = ph + 1 }
@@ -192,7 +187,7 @@ lookupVar :: Text -> Extract (TypeInfo 'Local)
 lookupVar name = do
     dtraceM $ "lookupVar: " ++ T.unpack name
     vars <- State.gets esVars
-    res <- case foldl' (\acc m -> acc <|> Map.lookup name m) Nothing vars of
+    res <- case List.foldl' (\acc m -> acc <|> Map.lookup name m) Nothing vars of
         Just ty -> do
             mPos <- State.gets esCurrentPos
             mFunc <- State.gets esCurrentFunc
@@ -224,6 +219,14 @@ lookupVar name = do
                 _ -> return $ Unsupported $ "undefined variable: " <> name
     dtraceM $ "lookupVar result: " ++ show res
     return res
+
+-- | Promote Nullable to Nonnull in qualifier wrappers, but stop at structural
+-- types (Pointer, Array, etc.) to avoid corrupting pointee qualifiers.
+promoteNonnull :: TypeInfo p -> TypeInfo p
+promoteNonnull (Qualified qs t) = Qualified (Set.insert QNonnull (Set.delete QNullUnspecified (Set.delete QNullable qs))) (promoteNonnull t)
+promoteNonnull (Var l t)        = Var l (promoteNonnull t)
+promoteNonnull (Sized t l)      = Sized (promoteNonnull t) l
+promoteNonnull t                = t
 
 traverseNode :: Node (Lexeme Text) -> Extract (TypeInfo 'Local)
 traverseNode = snd . foldFix alg
@@ -403,6 +406,7 @@ traverseNode = snd . foldFix alg
                 return $ BuiltinType VoidTy
 
             C.AttrPrintf _ _ (_, nAction) -> nAction >> return (BuiltinType VoidTy)
+            C.AttrAllocSize _ (_, nAction) -> nAction >> return (BuiltinType VoidTy)
 
             C.PreprocDefine l -> do
                 State.modify $ \s -> s { esMacros = Map.insert (C.lexemeText l) ([], Fix (C.LiteralExpr C.Int (L (C.AlexPn 0 0 0) C.IdVar "1"))) (esMacros s) }
@@ -451,11 +455,12 @@ registerParam = snd . foldFix alg
         _ -> sequence_ (fmap snd f))
 
 addArrays :: TypeInfo 'Local -> [Node (Lexeme Text)] -> Extract (TypeInfo 'Local)
-addArrays = foldM add
+addArrays ty0 dims = TS.declaredArray dims <$> foldM add ty0 dims
   where
     add ty (Fix node) = case node of
         C.DeclSpecArray _ (Just n) -> case unFix n of
-            C.LiteralExpr C.Int l -> return $ Array (Just ty) [Singleton S32Ty (read (T.unpack (C.lexemeText l)))]
+            C.LiteralExpr C.Int l | Just val <- parseInteger (C.lexemeText l) ->
+                return $ Array (Just ty) [Singleton S32Ty val]
             _ -> do
                 dt <- inferExpr n
                 return $ Array (Just ty) [dt]
@@ -809,7 +814,7 @@ inferExpr (Fix node') = do
                 then return t
                 else do
                     ctx <- State.gets esContext
-                    addConstraint $ Subtype et t (getLexeme e) ctx GeneralMismatch
+                    addConstraint $ Subtype et t (getLexeme e) ctx CastMismatch
                     return t
         C.CompoundLiteral ty e -> do
             t <- convertToTypeInfo ty

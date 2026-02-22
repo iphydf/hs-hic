@@ -2,7 +2,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.Pretty
     ( ppNode
-    , showNode
     , showNodePlain
     ) where
 
@@ -49,7 +48,7 @@ ppHicNode = \case
     Match o _isPtr _tf c d ->
         (pretty ("match" :: Text)) <+> o <+> lbrace <> line <>
         indent 2 (vsep (map ppMatchCase c) <> maybe mempty (\def -> line <> (pretty ("default" :: Text)) <+> (pretty ("=>" :: Text)) <+> ppBraced' def) d) <> line <> rbrace
-    TaggedUnionMemberAccess o _uf m ->
+    TaggedUnionMemberAccess o _isPtr _uf m ->
         o <> dot <> ppLexeme m
     TaggedUnionGetTag _ _ o isPtr tf ->
         let op = if isPtr then pretty ("->" :: Text) else dot
@@ -105,9 +104,6 @@ ppReturnIntent = \case
     ReturnVoid      -> pretty ("return void" :: Text)
     ReturnValue v   -> (pretty ("return" :: Text)) <+> v
     ReturnError e   -> (pretty ("return" :: Text)) <+> e <> semi
-
-showNode :: Pretty a => Node (C.Lexeme a) -> Text
-showNode = CP.render . ppNode
 
 showNodePlain :: Pretty a => Node (C.Lexeme a) -> Text
 showNodePlain = renderStrict . layoutPretty defaultLayoutOptions . unAnnotate . ppNode

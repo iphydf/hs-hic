@@ -7,31 +7,22 @@ module Language.Hic.TypeSystem.Ordered.UnificationSpec (spec) where
 import           Control.Monad                               (forM_, void)
 import           Control.Monad.State.Strict                  (evalState)
 import qualified Control.Monad.State.Strict                  as State
-import           Data.Map.Strict                             (Map)
+import qualified Data.IntMap.Strict                          as IntMap
 import qualified Data.Map.Strict                             as Map
-import           Data.Set                                    (Set)
 import qualified Data.Set                                    as Set
-import           Data.Text                                   (Text)
-import qualified Data.Text                                   as T
-import           Language.Cimple                             (Lexeme (..))
 import qualified Language.Cimple                             as C
 import           Language.Hic.Core.Errors                    (ErrorInfo (..),
                                                               MismatchReason (..),
                                                               Provenance (..),
                                                               TypeError (..))
-import           Language.Hic.TypeSystem.Core.Base           (Phase (..),
-                                                              StdType (..),
-                                                              TypeDescr (..),
-                                                              TypeInfo,
+import           Language.Hic.TypeSystem.Core.Base           (StdType (..),
                                                               TypeRef (..),
                                                               pattern Array,
                                                               pattern BuiltinType,
                                                               pattern Const,
-                                                              pattern EnumMem,
                                                               pattern ExternalType,
                                                               pattern Function,
                                                               pattern IntLit,
-                                                              pattern NameLit,
                                                               pattern Nonnull,
                                                               pattern Nullable,
                                                               pattern Owner,
@@ -49,14 +40,18 @@ import           Language.Hic.TypeSystem.Ordered.Unification (Unify,
                                                               UnifyState (..),
                                                               applyBindings,
                                                               applyBindingsDeep,
+                                                              buildBindingsIndex,
                                                               resolveType,
                                                               runUnification,
                                                               subtype, unify)
 import           Test.Hspec
 
+mkUnifyStateFromBindings :: TS.TypeSystem -> Map.Map (TS.FullTemplate 'TS.Local) (TS.TypeInfo 'TS.Local, Provenance 'TS.Local) -> UnifyState
+mkUnifyStateFromBindings ts bindings = UnifyState bindings (buildBindingsIndex bindings) Set.empty [] ts IntMap.empty 0 True
+
 runUnifyWithBindings :: TS.TypeSystem -> Map.Map (TS.FullTemplate 'TS.Local) (TS.TypeInfo 'TS.Local, Provenance 'TS.Local) -> Unify a -> a
 runUnifyWithBindings ts bindings action =
-    evalState action (UnifyState bindings [] ts Set.empty 0 True)
+    evalState action (mkUnifyStateFromBindings ts bindings)
 
 spec :: Spec
 spec = do
@@ -104,7 +99,7 @@ spec = do
         length (urErrors res) `shouldSatisfy` (> 0)
 
     it "decays singletons to base type on mismatch when bound to template" $ do
-        pendingWith "Hypothesis: Binding a template to mismatching singletons results in TypeMismatch instead of decaying to the base type in the Unification engine."
+        pendingWith "binding a template to two different singletons currently gives TypeMismatch instead of decaying to the base type"
         let t = tLocalName "T0"
         let s2 = TS.toLocal 0 TS.TopLevel $ Singleton S32Ty 2
         let s3 = TS.toLocal 0 TS.TopLevel $ Singleton S32Ty 3
@@ -210,7 +205,7 @@ spec = do
         urErrors res `shouldSatisfy` null
         Map.lookup (TS.FullTemplate (TS.TIdAnonymous 0 (Just "T0")) Nothing) (urBindings res) `shouldSatisfy` (\case { Just (BuiltinType S32Ty, _) -> True; _ -> False })
 
-    it "resolves nested templates in applyBindings" $ do
+    it "resolves nested templates in applyBindingsDeep" $ do
         let t0 = TS.toLocal 0 TS.TopLevel $ Template (TS.TIdName "T0") Nothing
         let t1 = TS.toLocal 0 TS.TopLevel $ Template (TS.TIdName "T1") Nothing
         let res = runUnification ts $ do
@@ -243,6 +238,21 @@ spec = do
                 void $ unify t0 (Pointer t1) GeneralMismatch Nothing []
                 void $ unify t1 (Pointer t0) GeneralMismatch Nothing []
         urErrors res `shouldSatisfy` null
+
+    it "resolves mutual template cycles with applyBindingsDeep" $ do
+        -- T0 = T1*, T1 = T0* forms an indirect cycle.
+        -- applyBindingsDeep should produce a finite resolved type
+        -- (using TIdRec for the back-edge) rather than diverging.
+        let t0 = tLocalName "T0"
+        let t1 = tLocalName "T1"
+        let resolved = runUnifyWithBindings ts Map.empty $ do
+                void $ unify t0 (Pointer t1) GeneralMismatch Nothing []
+                void $ unify t1 (Pointer t0) GeneralMismatch Nothing []
+                applyBindingsDeep t0
+        -- T0 = T1* and T1 = T0* resolves to Pointer(TIdRec 0).
+        case resolved of
+            Pointer (Template (TS.TIdRec _) Nothing) -> return ()
+            other -> expectationFailure $ "expected Pointer(TIdRec _), got: " ++ show other
 
     it "binds templates with wrappers" $ do
         let t0 = tLocalName "T0"
@@ -374,9 +384,9 @@ spec = do
         let res1 = runUnification ts (subtype sized base GeneralMismatch Nothing [])
         urErrors res1 `shouldSatisfy` null
 
-        -- base <: Sized (disallowed)
+        -- base <: Sized (allowed: Sized is metadata from joinSizer, not a constraint on actual)
         let res2 = runUnification ts (subtype base sized GeneralMismatch Nothing [])
-        length (urErrors res2) `shouldSatisfy` (> 0)
+        urErrors res2 `shouldSatisfy` null
 
     it "handles subtyping between Owner and non-Owner pointers" $ do
         let base = Pointer (BuiltinType S32Ty)
@@ -396,11 +406,9 @@ spec = do
         let res = runUnification ts (subtype t1 t2 GeneralMismatch Nothing [])
         urErrors res `shouldSatisfy` null
 
-    it "handles subtyping of recursive TypeRefs with different arguments" $ do
+    it "rejects subtyping of TypeRefs with different constness in template args" $ do
         -- struct List<T> { T data; struct List<T> *next; }
-        -- List<int> should be void $ subtype of List<const int>?
-        -- In C, structs are nominal, but Hic treats them as structural with templates.
-        -- If we follow C, List<int> and List<const int> are DIFFERENT types.
+        -- List<int> and List<const int> aren't subtypes of each other.
         let l1 = TS.toLocal 0 TS.TopLevel $ TypeRef StructRef (C.L (C.AlexPn 0 0 0) C.IdSueType (TS.TIdName "List")) [BuiltinType S32Ty]
         let l2 = TS.toLocal 0 TS.TopLevel $ TypeRef StructRef (C.L (C.AlexPn 0 0 0) C.IdSueType (TS.TIdName "List")) [Const (BuiltinType S32Ty)]
 
@@ -488,11 +496,9 @@ spec = do
                 void $ subtype t0 t1 GeneralMismatch Nothing []
         length (urErrors res) `shouldSatisfy` (> 0)
 
-    it "handles subtyping between identical recursive TypeRefs" $ do
-        -- struct List { struct List *next; }
+    it "allows identical TypeRefs to subtype each other" $ do
         let l = TS.toLocal 0 TS.TopLevel $ TypeRef StructRef (C.L (C.AlexPn 0 0 0) C.IdSueType (TS.TIdName "List")) []
-        -- In our TS, List would have a member pointing back to List.
-        -- Here we just test List <: List
+        -- Empty ts, so this only checks List <: List.
         let res = runUnification ts (subtype l l GeneralMismatch Nothing [])
         urErrors res `shouldSatisfy` null
 
@@ -570,8 +576,8 @@ spec = do
         let res = runUnification tsWithIdent (subtype t1 t2 GeneralMismatch Nothing [])
         urErrors res `shouldSatisfy` null
 
-    it "handles subtyping between void* templates and nested structures" $ do
-        -- void* <: struct S*
+    it "binds a template to a struct via subtyping" $ do
+        -- struct S <: P0
         let p0 = tLocalName "P0"
         let s = TS.toLocal 0 TS.TopLevel $ TypeRef StructRef (C.L (C.AlexPn 0 0 0) C.IdVar (TS.TIdName "S")) []
         let res = runUnification ts (subtype s p0 GeneralMismatch Nothing [])
@@ -609,6 +615,26 @@ spec = do
         let base = Pointer (BuiltinType S32Ty)
         let res = runUnification ts (subtype (Nonnull base) (Nullable base) GeneralMismatch Nothing [])
         urErrors res `shouldSatisfy` null
+
+    it "allows subtyping from unqualified pointer to Nonnull pointer" $ do
+        -- int* <: _Nonnull int* (allowed - unqualified is not nullable)
+        let t1 = Pointer (BuiltinType S32Ty)
+        let t2 = Nonnull (Pointer (BuiltinType S32Ty))
+        let res = runUnification ts (subtype t1 t2 GeneralMismatch Nothing [])
+        urErrors res `shouldSatisfy` null
+
+    it "allows subtyping from unqualified struct pointer to Nonnull struct pointer" $ do
+        -- struct S* <: _Nonnull struct S*
+        let s = TS.toLocal 0 TS.TopLevel $ Pointer (TypeRef StructRef (C.L (C.AlexPn 0 0 0) C.IdSueType (TS.TIdName "S")) [])
+        let t2 = Nonnull s
+        let res = runUnification ts (subtype s t2 GeneralMismatch Nothing [])
+        urErrors res `shouldSatisfy` null
+
+    it "disallows subtyping from Nullable pointer to Nonnull pointer" $ do
+        -- _Nullable int* <: _Nonnull int* (disallowed)
+        let base = Pointer (BuiltinType S32Ty)
+        let res = runUnification ts (subtype (Nullable base) (Nonnull base) GeneralMismatch Nothing [])
+        length (urErrors res) `shouldSatisfy` (> 0)
 
     it "disallows subtyping between different TypeRef categories" $ do
         -- struct S <: union S
@@ -683,8 +709,7 @@ spec = do
         let res = runUnification ts (subtype t t GeneralMismatch Nothing [])
         urErrors res `shouldSatisfy` null
 
-    it "handles subtyping of complex recursive structs with multiple templates" $ do
-        -- struct Node<T, U> { T data; struct Node<T, U> *next; U metadata; }
+    it "unifies identical multi-arg TypeRefs" $ do
         let node_t_u = TS.toLocal 0 TS.TopLevel $ TypeRef StructRef (C.L (C.AlexPn 0 0 0) C.IdSueType (TS.TIdName "Node")) [Template (TS.TIdName "T") Nothing, Template (TS.TIdName "U") Nothing]
 
         let res = runUnification ts (unify node_t_u node_t_u GeneralMismatch Nothing [])
@@ -803,7 +828,7 @@ spec = do
         let bindings = Map.fromList [( ftLocalName "T0", (owner, FromContext (ErrorInfo Nothing [] (CustomError "foo") [])) )]
 
         let res = runUnification ts $ do
-                State.modify $ \s -> s { usBindings = bindings }
+                State.modify $ \s -> s { usBindings = bindings, usBindingsIndex = buildBindingsIndex bindings }
                 void $ subtype t owner GeneralMismatch Nothing []
         urErrors res `shouldSatisfy` null
 
@@ -861,17 +886,9 @@ spec = do
         urErrors res `shouldSatisfy` null
 
     it "allows T*** to T* const* const* subtyping (sound multi-level conversion)" $ do
-        -- Soundness explanation:
-        -- int*** <: int* const* const* is sound because every level where a qualifier is
-        -- added (Level 2: adding const, Level 3: adding const) is "shielded" by a const
-        -- qualifier at all outer levels (Level 1: const, Level 2: const).
-        --
-        -- Bug prevention:
-        -- In a conversion int*** -> P, a bug could only occur if P allowed us to write
-        -- a 'const int*' into a memory location that the source expects to be 'int*'.
-        -- However, since the intermediate level (Level 1) in the target is 'const',
-        -- the compiler/solver prevents any modification of that intermediate pointer,
-        -- thus "shielding" the non-const source from having const-data smuggled into it.
+        -- int*** <: int* const* const* is valid because every intermediate
+        -- level above an added const is also const, so you can't write a const
+        -- pointer back through it.
         let t1 = Pointer (Pointer (Pointer (BuiltinType S32Ty)))
         let t2 = Pointer (Const (Pointer (Const (Pointer (BuiltinType S32Ty)))))
         let res = runUnification ts (subtype t1 t2 GeneralMismatch Nothing [])
@@ -933,7 +950,7 @@ spec = do
         let initialBindings = Map.fromList [( t0, (BuiltinType S32Ty, FromContext (ErrorInfo Nothing [] (CustomError "init") [])) )]
         let t1 = TS.toLocal 0 TS.TopLevel $ TypeRef StructRef (C.L (C.AlexPn 0 0 0) C.IdSueType (TS.TIdName "Tox")) [Template (TS.TIdName "T0") Nothing]
         let t2 = TS.toLocal 0 TS.TopLevel $ TypeRef StructRef (C.L (C.AlexPn 0 0 0) C.IdSueType (TS.TIdName "Tox")) [BuiltinType F32Ty]
-        let finalState = State.execState (void $ unify t1 t2 GeneralMismatch Nothing []) (UnifyState initialBindings [] ts Set.empty 0 True)
+        let finalState = State.execState (void $ unify t1 t2 GeneralMismatch Nothing []) (mkUnifyStateFromBindings ts initialBindings)
         length (usErrors finalState) `shouldSatisfy` (> 0)
 
     it "detects conflict between Template (bound to Struct) and Builtin" $ do
@@ -941,7 +958,7 @@ spec = do
             structTy = TS.toLocal 0 TS.TopLevel $ TypeRef StructRef (C.L (C.AlexPn 0 0 0) C.IdSueType (TS.TIdName "My_Struct")) []
             intTy = BuiltinType S32Ty
             initialBindings = Map.fromList [(t0, (structTy, FromContext (ErrorInfo Nothing [] (CustomError "init") [])))]
-            finalState = State.execState (void $ unify (Template (TS.ftId t0) (TS.ftIndex t0)) intTy GeneralMismatch Nothing []) (UnifyState initialBindings [] ts Set.empty 0 True)
+            finalState = State.execState (void $ unify (Template (TS.ftId t0) (TS.ftIndex t0)) intTy GeneralMismatch Nothing []) (mkUnifyStateFromBindings ts initialBindings)
         length (usErrors finalState) `shouldSatisfy` (> 0)
 
     it "preserves template arguments of StructRef in resolveType" $ do
@@ -991,5 +1008,3 @@ spec = do
                 void $ unify t2 struct_s GeneralMismatch Nothing [] -- T2 -> S
                 void $ unify t1 int_ty GeneralMismatch Nothing [] -- T1 -> int (should fail)
         length (urErrors res) `shouldSatisfy` (> 0)
-
--- end of tests

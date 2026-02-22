@@ -2,6 +2,11 @@ load("@rules_haskell//haskell:defs.bzl", "haskell_library")
 load("//third_party/haskell/hspec-discover:build_defs.bzl", "hspec_test")
 load("//tools/project:build_defs.bzl", "project")
 
+GHCOPTS = [
+    "-Wall",
+    "-Werror",
+]
+
 project(
     custom_cirrus = True,
     license = "gpl3-https",
@@ -10,6 +15,7 @@ project(
 haskell_library(
     name = "hic-core",
     srcs = glob(["src/Language/Hic/Core/*.hs"]),
+    ghcopts = GHCOPTS,
     src_strip_prefix = "src",
     tags = [
         "haskell",
@@ -34,10 +40,8 @@ haskell_library(
 
 haskell_library(
     name = "hic-typesystem-core",
-    srcs = glob([
-        "src/Language/Hic/TypeSystem/Core/*.hs",
-        "src/Language/Hic/TypeSystem/Core/Transition/*.hs",
-    ]),
+    srcs = glob(["src/Language/Hic/TypeSystem/Core/*.hs"]),
+    ghcopts = GHCOPTS,
     src_strip_prefix = "src",
     tags = [
         "haskell",
@@ -64,6 +68,7 @@ haskell_library(
 haskell_library(
     name = "hic-typesystem-standard",
     srcs = glob(["src/Language/Hic/TypeSystem/Standard/*.hs"]),
+    ghcopts = GHCOPTS,
     src_strip_prefix = "src",
     tags = [
         "haskell",
@@ -87,6 +92,7 @@ haskell_library(
 haskell_library(
     name = "hic-typesystem-ordered",
     srcs = glob(["src/Language/Hic/TypeSystem/Ordered/*.hs"]),
+    ghcopts = GHCOPTS,
     src_strip_prefix = "src",
     tags = [
         "haskell",
@@ -115,6 +121,7 @@ haskell_library(
         "src/Language/Hic/Inference.hs",
         "src/Language/Hic/Pretty.hs",
     ],
+    ghcopts = GHCOPTS,
     src_strip_prefix = "src",
     tags = [
         "haskell",
@@ -138,12 +145,187 @@ haskell_library(
     ],
 )
 
+# The modules that both hic-refined-buffer-size and the other checks need.
+REFINED_PROGRAM_SRCS = [
+    "src/Language/Hic/Refined/BufferSize/Callbacks.hs",
+    "src/Language/Hic/Refined/BufferSize/Copies.hs",
+    "src/Language/Hic/Refined/BufferSize/Declared.hs",
+    "src/Language/Hic/Refined/BufferSize/Env.hs",
+    "src/Language/Hic/Refined/BufferSize/Escape.hs",
+    "src/Language/Hic/Refined/BufferSize/Facts.hs",
+    "src/Language/Hic/Refined/BufferSize/Held.hs",
+    "src/Language/Hic/Refined/BufferSize/Integers.hs",
+    "src/Language/Hic/Refined/BufferSize/Paths.hs",
+    "src/Language/Hic/Refined/Chains.hs",
+    "src/Language/Hic/Refined/Counted.hs",
+    "src/Language/Hic/Refined/Desugar.hs",
+    "src/Language/Hic/Refined/Effects.hs",
+    "src/Language/Hic/Refined/Handlers.hs",
+    "src/Language/Hic/Refined/Inference/Libraries.hs",
+    "src/Language/Hic/Refined/Inference/Platform.hs",
+    "src/Language/Hic/Refined/Linked.hs",
+    "src/Language/Hic/Refined/SameObjects.hs",
+]
+
+# The refined type solver.
+haskell_library(
+    name = "hic-refined-solver",
+    srcs = [
+        "src/Language/Hic/Refined/Context.hs",
+        "src/Language/Hic/Refined/Inference/Lifter.hs",
+        "src/Language/Hic/Refined/Inference/Substitution.hs",
+        "src/Language/Hic/Refined/Inference/Translator.hs",
+        "src/Language/Hic/Refined/Inference/Types.hs",
+        "src/Language/Hic/Refined/Inference/Utils.hs",
+        "src/Language/Hic/Refined/LatticeOp.hs",
+        "src/Language/Hic/Refined/PathContext.hs",
+        "src/Language/Hic/Refined/Pretty.hs",
+        "src/Language/Hic/Refined/Registry.hs",
+        "src/Language/Hic/Refined/SemanticEquality.hs",
+        "src/Language/Hic/Refined/Solver.hs",
+        "src/Language/Hic/Refined/State.hs",
+        "src/Language/Hic/Refined/Transition.hs",
+        "src/Language/Hic/Refined/Types.hs",
+    ],
+    ghcopts = GHCOPTS,
+    src_strip_prefix = "src",
+    tags = [
+        "haskell",
+        "no-cross",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":hic-core",
+        ":hic-typesystem-core",
+        "//hs-cimple",
+        "//third_party/haskell:aeson",
+        "//third_party/haskell:base",
+        "//third_party/haskell:containers",
+        "//third_party/haskell:data-fix",
+        "//third_party/haskell:hashable",
+        "//third_party/haskell:mtl",
+        "//third_party/haskell:prettyprinter",
+        "//third_party/haskell:prettyprinter-ansi-terminal",
+        "//third_party/haskell:text",
+    ],
+)
+
+# What the memory checks know about the program: types, effects, and aliases.
+haskell_library(
+    name = "hic-refined-program",
+    srcs = REFINED_PROGRAM_SRCS,
+    ghcopts = GHCOPTS,
+    src_strip_prefix = "src",
+    tags = [
+        "haskell",
+        "no-cross",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":hic-core",
+        "//hs-cimple",
+        "//third_party/haskell:base",
+        "//third_party/haskell:containers",
+        "//third_party/haskell:data-fix",
+        "//third_party/haskell:hashable",
+        "//third_party/haskell:mtl",
+        "//third_party/haskell:parallel",
+        "//third_party/haskell:text",
+    ],
+)
+
+# Buffer sizes and integers.
+haskell_library(
+    name = "hic-refined-buffer-size",
+    srcs = glob(
+        ["src/Language/Hic/Refined/BufferSize/*.hs"],
+        exclude = REFINED_PROGRAM_SRCS,
+    ) + ["src/Language/Hic/Refined/BufferSize.hs"],
+    ghcopts = GHCOPTS,
+    src_strip_prefix = "src",
+    tags = [
+        "haskell",
+        "no-cross",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":hic-core",
+        ":hic-refined-program",
+        "//hs-cimple",
+        "//third_party/haskell:base",
+        "//third_party/haskell:containers",
+        "//third_party/haskell:data-fix",
+        "//third_party/haskell:mtl",
+        "//third_party/haskell:parallel",
+        "//third_party/haskell:text",
+    ],
+)
+
+# Null and unset pointers.
+haskell_library(
+    name = "hic-refined-nullability",
+    srcs = [
+        "src/Language/Hic/Refined/NullReturns.hs",
+        "src/Language/Hic/Refined/Nullability.hs",
+    ],
+    ghcopts = GHCOPTS,
+    src_strip_prefix = "src",
+    tags = [
+        "haskell",
+        "no-cross",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":hic-core",
+        ":hic-refined-buffer-size",
+        ":hic-refined-program",
+        "//hs-cimple",
+        "//third_party/haskell:base",
+        "//third_party/haskell:containers",
+        "//third_party/haskell:data-fix",
+        "//third_party/haskell:mtl",
+        "//third_party/haskell:parallel",
+        "//third_party/haskell:text",
+    ],
+)
+
+# The lifetime analysis. Lifetimes.hs is in hic-refined because it needs
+# Nullability, so this can build at the same time as hic-refined-nullability.
+haskell_library(
+    name = "hic-refined-lifetimes",
+    srcs = glob(["src/Language/Hic/Refined/Lifetimes/*.hs"]),
+    ghcopts = GHCOPTS,
+    src_strip_prefix = "src",
+    tags = [
+        "haskell",
+        "no-cross",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":hic-core",
+        ":hic-refined-buffer-size",
+        ":hic-refined-program",
+        "//hs-cimple",
+        "//third_party/haskell:base",
+        "//third_party/haskell:containers",
+        "//third_party/haskell:data-fix",
+        "//third_party/haskell:hashable",
+        "//third_party/haskell:mtl",
+        "//third_party/haskell:text",
+    ],
+)
+
+# All refined checks together.
 haskell_library(
     name = "hic-refined",
-    srcs = glob([
-        "src/Language/Hic/Refined/**/*.hs",
-        "src/Language/Hic/Refined/*.hs",
-    ]),
+    srcs = [
+        "src/Language/Hic/Refined/Inference.hs",
+        "src/Language/Hic/Refined/Lifetimes.hs",
+        "src/Language/Hic/Refined/ObjectTypes.hs",
+        "src/Language/Hic/Refined/Owners.hs",
+        "src/Language/Hic/Refined/Unions.hs",
+    ],
+    ghcopts = GHCOPTS,
     src_strip_prefix = "src",
     tags = [
         "haskell",
@@ -153,24 +335,29 @@ haskell_library(
     deps = [
         ":hic-ast-inference",
         ":hic-core",
+        ":hic-refined-buffer-size",
+        ":hic-refined-lifetimes",
+        ":hic-refined-nullability",
+        ":hic-refined-program",
+        ":hic-refined-solver",
         ":hic-typesystem-core",
         "//hs-cimple",
-        "//third_party/haskell:aeson",
         "//third_party/haskell:base",
         "//third_party/haskell:containers",
         "//third_party/haskell:data-fix",
         "//third_party/haskell:hashable",
         "//third_party/haskell:mtl",
+        "//third_party/haskell:parallel",
         "//third_party/haskell:prettyprinter",
         "//third_party/haskell:prettyprinter-ansi-terminal",
         "//third_party/haskell:text",
-        "//third_party/haskell:transformers-compat",
     ],
 )
 
 haskell_library(
     name = "hs-hic",
     srcs = ["src/Language/Hic.hs"],
+    ghcopts = GHCOPTS,
     src_strip_prefix = "src",
     tags = [
         "haskell",
@@ -188,6 +375,7 @@ haskell_library(
         "//hs-cimple",
         "//third_party/haskell:aeson",
         "//third_party/haskell:base",
+        "//third_party/haskell:containers",
         "//third_party/haskell:data-fix",
         "//third_party/haskell:text",
         "//third_party/haskell:time",
@@ -197,21 +385,34 @@ haskell_library(
 haskell_library(
     name = "hic-test-utils",
     srcs = ["test/Language/Hic/TestUtils.hs"],
+    ghcopts = GHCOPTS,
     src_strip_prefix = "test",
+    tags = [
+        "haskell",
+        "no-cross",
+    ],
     deps = [
         "//hs-cimple",
         "//third_party/haskell:base",
+        "//third_party/haskell:data-fix",
         "//third_party/haskell:text",
     ],
 )
 
 hspec_test(
     name = "testsuite",
-    size = "medium",
+    size = "enormous",
+    data = glob(["test/programs/**"]),
+    ghcopts = GHCOPTS,
     deps = [
         ":hic-ast-inference",
         ":hic-core",
         ":hic-refined",
+        ":hic-refined-buffer-size",
+        ":hic-refined-lifetimes",
+        ":hic-refined-nullability",
+        ":hic-refined-program",
+        ":hic-refined-solver",
         ":hic-test-utils",
         ":hic-typesystem-core",
         ":hic-typesystem-ordered",
@@ -222,6 +423,8 @@ hspec_test(
         "//third_party/haskell:base",
         "//third_party/haskell:containers",
         "//third_party/haskell:data-fix",
+        "//third_party/haskell:directory",
+        "//third_party/haskell:filepath",
         "//third_party/haskell:groom",
         "//third_party/haskell:hspec",
         "//third_party/haskell:mtl",
@@ -233,8 +436,9 @@ hspec_test(
 
 hspec_test(
     name = "test-typesystem-core",
-    size = "small",
-    srcs = glob(["test/Language/Hic/TypeSystem/Core/**/*.hs"]),
+    size = "medium",
+    srcs = glob(["test/Language/Hic/TypeSystem/Core/*.hs"]),
+    ghcopts = GHCOPTS,
     deps = [
         ":hic-core",
         ":hic-test-utils",
@@ -254,6 +458,7 @@ hspec_test(
     name = "test-typesystem-standard",
     size = "medium",
     srcs = glob(["test/Language/Hic/TypeSystem/Standard/*.hs"]),
+    ghcopts = GHCOPTS,
     deps = [
         ":hic-core",
         ":hic-test-utils",
@@ -277,6 +482,7 @@ hspec_test(
     name = "test-typesystem-ordered",
     size = "small",
     srcs = glob(["test/Language/Hic/TypeSystem/Ordered/*.hs"]),
+    ghcopts = GHCOPTS,
     deps = [
         ":hic-core",
         ":hic-test-utils",

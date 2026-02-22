@@ -9,15 +9,12 @@ module Language.Hic.TypeSystem.Standard.ConstraintsSpec (spec) where
 import qualified Language.Hic.TypeSystem.Core.Base            as TS
 
 import           Data.Fix                                     (Fix (..))
-import           Data.Map.Strict                              (Map)
 import qualified Data.Map.Strict                              as Map
-import           Data.Text                                    (Text)
 import qualified Language.Cimple                              as C
 import           Language.Hic.Core.Errors                     (Context (..),
                                                                MismatchReason (..))
 import           Language.Hic.TestUtils                       (mustParseNodes)
 import           Language.Hic.TypeSystem.Core.Base            (StdType (..),
-                                                               TypeInfo,
                                                                TypeRef (..),
                                                                pattern BuiltinType,
                                                                pattern Function,
@@ -73,7 +70,7 @@ spec = do
                 _ -> False
         any isDependentAssign constraints `shouldBe` True
 
-    it "handles polymorphic callbacks with _Nonnull/_Nullable divergence" $ do
+    it "extracts a Callable constraint for packet_handler_cb registration" $ do
         nodes <- mustParseNodes
             [ "typedef struct IP_Port IP_Port;"
             , "typedef struct Networking_Core Networking_Core;"
@@ -98,8 +95,14 @@ spec = do
         let (constraints, _, _, _) = extractConstraints Map.empty "test.c" (Fix (C.Group nodes)) 0 0
         -- Verify that we have a Callable constraint relating the callback to the expected type
         let isRegistrationCallable = \case
-                Callable (Function _ params) _ _ _ _ _ ->
+                Callable (Function _ params) _ _ _ _ _ _ ->
                     any (\case Nullable (Pointer (TypeRef FuncRef (C.L _ _ tid) _)) -> TS.templateIdToText tid == "packet_handler_cb"; _ -> False) params
                 _ -> False
         any isRegistrationCallable constraints `shouldBe` True
+
+    it "extracts SizeTy for sizeof(type) and sizeof(expr)" $ do
+        nodes <- mustParseNodes ["void f(int x) { size_t a = sizeof(int); size_t b = sizeof(x); }"]
+        let (constraints, _, _, _) = extractConstraints Map.empty "test.c" (Fix (C.Group nodes)) 0 0
+        let sizeInitializers = [ () | Subtype (BuiltinType SizeTy) (BuiltinType SizeTy) _ _ InitializerMismatch <- constraints ]
+        length sizeInitializers `shouldBe` 2
 

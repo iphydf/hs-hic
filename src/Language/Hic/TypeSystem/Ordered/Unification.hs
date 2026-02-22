@@ -1,13 +1,16 @@
 {-# LANGUAGE DataKinds         #-}
 {-# LANGUAGE FlexibleContexts  #-}
 {-# LANGUAGE LambdaCase        #-}
+{-# LANGUAGE MonoLocalBinds    #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms   #-}
+{-# LANGUAGE StrictData        #-}
 module Language.Hic.TypeSystem.Ordered.Unification
     ( UnifyResult (..)
     , UnifyState (..)
     , Unify
     , runUnification
+    , buildBindingsIndex
     , unify
     , subtype
     , applyBindings
@@ -18,29 +21,25 @@ module Language.Hic.TypeSystem.Ordered.Unification
     ) where
 
 import           Control.Applicative                        ((<|>))
-import           Control.Monad                              (foldM, forM_,
-                                                             unless, void, when,
-                                                             zipWithM_)
-import           Control.Monad.State.Strict                 (State, StateT,
-                                                             execState, lift)
+import           Control.Monad                              (foldM, forM_, void,
+                                                             when)
+import           Control.Monad.State.Strict                 (State, execState)
 import qualified Control.Monad.State.Strict                 as State
-import           Data.Fix                                   (Fix (..), foldFix,
-                                                             foldFixM, unFix)
-import qualified Data.Graph                                 as Graph
+import           Data.Bits                                  (xor)
+import           Data.Fix                                   (Fix (..), foldFix)
+import           Data.IntMap.Strict                         (IntMap)
+import qualified Data.IntMap.Strict                         as IntMap
+import qualified Data.List                                  as List
 import           Data.Map.Strict                            (Map)
 import qualified Data.Map.Strict                            as Map
-import           Data.Maybe                                 (catMaybes,
-                                                             fromMaybe, isJust,
-                                                             isNothing,
-                                                             mapMaybe)
+import           Data.Maybe                                 (catMaybes)
 import           Data.Set                                   (Set)
 import qualified Data.Set                                   as Set
 import           Data.Text                                  (Text)
 import qualified Data.Text                                  as T
-import qualified Data.Tree                                  as Tree
 import qualified Debug.Trace                                as Debug
 import           Language.Cimple                            (Lexeme (..))
-import qualified Language.Cimple                            as C
+import           Language.Hic.Core.AstUtils                 (parseInteger)
 import           Language.Hic.Core.Errors                   (Context (..),
                                                              ErrorInfo (..),
                                                              MismatchContext (..),
@@ -60,7 +59,7 @@ import           Language.Hic.Core.TypeSystem               (FullTemplate,
                                                              TypeInfo,
                                                              TypeInfoF (..),
                                                              TypeRef (..),
-                                                             TypeSystem, isVoid,
+                                                             TypeSystem,
                                                              pattern Array,
                                                              pattern BuiltinType,
                                                              pattern Const,
@@ -80,25 +79,17 @@ import           Language.Hic.Core.TypeSystem               (FullTemplate,
                                                              pattern Template,
                                                              pattern TypeRef,
                                                              pattern Unsupported,
-                                                             pattern Var,
-                                                             pattern VarArg,
-                                                             templateIdBaseName,
-                                                             templateIdHint,
-                                                             templateIdToText)
+                                                             pattern Var)
 import           Language.Hic.TypeSystem.Core.Base          (isLPSTR,
                                                              isNetworkingStruct,
                                                              isPointerLike,
                                                              isPointerToChar,
-                                                             isVarArg,
-                                                             promoteNonnull,
-                                                             unwrap)
+                                                             isVarArg, unwrap)
 import qualified Language.Hic.TypeSystem.Core.Base          as TS
 import qualified Language.Hic.TypeSystem.Core.GraphSolver   as GS
-import           Language.Hic.TypeSystem.Core.Lattice       (join)
 import           Language.Hic.TypeSystem.Core.Qualification (QualState (..),
                                                              allowCovariance,
-                                                             stepQual,
-                                                             subtypeQuals)
+                                                             stepQual)
 import qualified Language.Hic.TypeSystem.Core.TypeGraph     as TG
 
 debugging :: Bool
@@ -113,21 +104,26 @@ data UnifyResult = UnifyResult
     } deriving (Show)
 
 data UnifyState = UnifyState
-    { usBindings   :: Map (FullTemplate 'Local) (TypeInfo 'Local, Provenance 'Local)
-    , usErrors     :: [ErrorInfo 'Local]
-    , usTypeSystem :: TypeSystem
-    , usSeen       :: Set (TypeInfo 'Local, TypeInfo 'Local, QualState)
-    , usNextId     :: Int
-    , usFinalPass  :: Bool
+    { usBindings      :: Map (FullTemplate 'Local) (TypeInfo 'Local, Provenance 'Local)
+    , usBindingsIndex :: Map (TemplateId 'Local) (Set (FullTemplate 'Local))
+    , usCyclicKeys    :: Set (FullTemplate 'Local)
+    , usErrors        :: [ErrorInfo 'Local]
+    , usTypeSystem    :: TypeSystem
+    , usSeen          :: IntMap (Set (TypeInfo 'Local, TypeInfo 'Local, QualState))
+    , usNextId        :: Int
+    , usFinalPass     :: Bool
     }
 
 type Unify = State UnifyState
 
 runUnification :: TypeSystem -> Unify a -> UnifyResult
 runUnification ts action =
-    let initialState = UnifyState Map.empty [] ts Set.empty 0 True
+    let initialState = UnifyState Map.empty Map.empty Set.empty [] ts IntMap.empty 0 True
         finalState = execState action initialState
     in UnifyResult (usErrors finalState) (usBindings finalState)
+
+buildBindingsIndex :: Map (FullTemplate 'Local) a -> Map (TemplateId 'Local) (Set (FullTemplate 'Local))
+buildBindingsIndex = Map.foldlWithKey' (\acc ft _ -> Map.insertWith Set.union (ftId ft) (Set.singleton ft) acc) Map.empty
 
 unify :: TypeInfo 'Local -> TypeInfo 'Local -> MismatchReason -> Maybe (Lexeme Text) -> [Context 'Local] -> Unify (Maybe (MismatchDetail 'Local))
 unify = unifyRecursive QualTop
@@ -144,38 +140,83 @@ subtype actual expected reason ml ctx = subtypeRecursive QualTop actual expected
 
 subtypeRecursive :: QualState -> TypeInfo 'Local -> TypeInfo 'Local -> MismatchReason -> Maybe (Lexeme Text) -> [Context 'Local] -> Unify (Maybe (MismatchDetail 'Local))
 subtypeRecursive qstate actual expected reason ml ctx = do
-    ab0 <- resolveType =<< applyBindings actual
-    eb0 <- resolveType =<< applyBindings expected
-    ab1 <- deVoidify ab0
-    eb1 <- deVoidify eb0
+    ab1 <- resolveAndDeVoidify =<< applyBindings actual
+    eb1 <- resolveAndDeVoidify =<< applyBindings expected
 
     dtraceM $ "SUBTYPE(" ++ show qstate ++ "): " ++ show ab1 ++ " <: " ++ show eb1
     seen <- State.gets usSeen
-    if Set.member (ab1, eb1, qstate) seen
+    let key = (ab1, eb1, qstate)
+        h = hashSeenKey key
+    if seenMember h key seen
         then dtraceM "  ALREADY SEEN" >> return Nothing
         else do
-            State.modify $ \s -> s { usSeen = Set.insert (ab1, eb1, qstate) (usSeen s) }
+            State.modify $ \s -> s { usSeen = seenInsert h key (usSeen s) }
             res <- subtypeImpl qstate ab1 eb1 reason ml ctx
             State.modify $ \s -> s { usSeen = seen }
             return res
 
-deVoidify :: TypeInfo 'Local -> Unify (TypeInfo 'Local)
-deVoidify = foldFixM alg
-  where
-    alg (PointerF it) | TS.isVoid it = do
-        tid <- nextSolverTemplate Nothing
-        return $ Pointer (applyWrappers it tid)
-    alg f = return $ Fix f
+-- | Bucketed seen-set for cycle detection, hashed cheaply to avoid full tree
+-- comparisons on every lookup.
+type SeenKey = (TypeInfo 'Local, TypeInfo 'Local, QualState)
+type SeenMap = IntMap (Set SeenKey)
 
-    applyWrappers (BuiltinType VoidTy) x = x
-    applyWrappers (Const t) x            = Const (applyWrappers t x)
-    applyWrappers (Owner t) x            = Owner (applyWrappers t x)
-    applyWrappers (Nonnull t) x          = Nonnull (applyWrappers t x)
-    applyWrappers (Nullable t) x         = Nullable (applyWrappers t x)
-    applyWrappers (Qualified qs t) x     = Qualified qs (applyWrappers t x)
-    applyWrappers (Var l t) x            = Var l (applyWrappers t x)
-    applyWrappers (Sized t l) x          = Sized (applyWrappers t x) l
-    applyWrappers _ x                    = x
+hashSeenKey :: SeenKey -> Int
+hashSeenKey (t1, t2, qs) = hashTypeInfo t1 `xor` (hashTypeInfo t2 * 31) `xor` fromEnum qs
+
+seenMember :: Int -> SeenKey -> SeenMap -> Bool
+seenMember h k m = case IntMap.lookup h m of
+    Nothing -> False
+    Just s  -> Set.member k s
+
+seenInsert :: Int -> SeenKey -> SeenMap -> SeenMap
+seenInsert h k = IntMap.insertWith Set.union h (Set.singleton k)
+
+-- | Cheap structural hash of a type tree. Only examines constructor tags and
+-- key discriminants (type names, template IDs) for bucket-based lookup.
+hashTypeInfo :: TypeInfo 'Local -> Int
+hashTypeInfo = foldFix $ \case
+    TypeRefF _ (L _ _ tid) hs       -> combine 1 (hashTid tid) `combineList` hs
+    PointerF h                      -> combine 2 h
+    SizedF h _                      -> combine 3 h
+    QualifiedF _ h                  -> combine 4 h
+    BuiltinTypeF bt                 -> combine 5 (hashStdType bt)
+    ExternalTypeF (L _ _ tid)       -> combine 6 (hashTid tid)
+    ArrayF mh _                     -> combine 7 (maybe 0 id mh)
+    VarF _ h                        -> combine 8 h
+    FunctionF rh phs                -> combine 9 rh `combineList` phs
+    TemplateF (FullTemplate tid mi) -> combine 10 (hashTid tid + maybe 0 (* 17) mi)
+    SingletonF bt v                 -> combine 11 (hashStdType bt) `xor` fromInteger v
+    VarArgF                         -> 12
+    UnconstrainedF                  -> 13
+    ConflictF                       -> 14
+    IntLitF (L _ _ tid)             -> combine 15 (hashTid tid)
+    NameLitF (L _ _ tid)            -> combine 16 (hashTid tid)
+    EnumMemF (L _ _ tid)            -> combine 17 (hashTid tid)
+    ProxyF h                        -> combine 18 h
+    UnsupportedF _                  -> 19
+  where
+    combine tag h = tag * 1000003 + h
+    combineList h hs = List.foldl' (\acc x -> acc * 31 + x) h hs
+    hashTid :: TemplateId 'Local -> Int
+    hashTid = \case
+        TIdInst n t       -> combine 1 n `xor` hashGlobalTid t
+        TIdPoly n i _ _   -> combine 2 (n + i)
+        TIdSolver i _     -> combine 3 i
+        TIdAnonymous i _  -> combine 4 i
+        TIdRec i          -> combine 5 i
+    hashGlobalTid :: TemplateId 'Global -> Int
+    hashGlobalTid = \case
+        TIdName t         -> combine 6 (T.length t)
+        TIdParam i _ _    -> combine 7 i
+        TIdAnonymous i _  -> combine 8 i
+        TIdRec i          -> combine 9 i
+    hashStdType :: StdType -> Int
+    hashStdType = \case
+        VoidTy    -> 0;  BoolTy    -> 1;  CharTy   -> 2
+        U08Ty     -> 3;  S08Ty     -> 4;  U16Ty    -> 5
+        S16Ty     -> 6;  U32Ty     -> 7;  S32Ty    -> 8
+        U64Ty     -> 9;  S64Ty     -> 10; SizeTy   -> 11
+        F32Ty     -> 12; F64Ty     -> 13; NullPtrTy -> 14
 
 nextSolverTemplate :: Maybe Text -> Unify (TypeInfo 'Local)
 nextSolverTemplate mHint = do
@@ -200,9 +241,13 @@ subtypeImpl qstate actual expected reason ml ctx = do
         (BuiltinType NullPtrTy, Nullable _) -> return Nothing
         (BuiltinType NullPtrTy, Pointer _) -> return Nothing
         (BuiltinType NullPtrTy, Owner _) -> return Nothing
+        (BuiltinType NullPtrTy, Array _ _) -> return Nothing
+        (BuiltinType NullPtrTy, Sized _ _) -> return Nothing
         (Nullable _, BuiltinType NullPtrTy) -> return Nothing
         (Pointer _, BuiltinType NullPtrTy) -> return Nothing
         (Owner _, BuiltinType NullPtrTy) -> return Nothing
+        (Array _ _, BuiltinType NullPtrTy) -> return Nothing
+        (Sized _ _, BuiltinType NullPtrTy) -> return Nothing
 
         (BuiltinType VoidTy, a) -> do
             let tid = TIdAnonymous 0 (Just "") -- Default hint for anonymous void*
@@ -213,6 +258,12 @@ subtypeImpl qstate actual expected reason ml ctx = do
 
         (Template t i, a) -> bind t i a reason ml ctx' >> return Nothing
         (a, Template t i) -> bind t i a reason ml ctx' >> return Nothing
+
+        -- Sized is metadata (length tracking from joinSizer), strip it before
+        -- qualifier checks so that Nullable/Nonnull match correctly on both sides.
+        (Sized a _, Sized e _)   -> subtypeRecursive qstate a e reason ml ctx'
+        (Sized a _, e)           -> subtypeRecursive qstate a e reason ml ctx'
+        (a, Sized e _)           -> subtypeRecursive qstate a e reason ml ctx'
 
         (Qualified qs a, Qualified es e) -> do
             let errNonnull = if Set.member QNonnull es && not (Set.member QNonnull qs)
@@ -234,7 +285,14 @@ subtypeImpl qstate actual expected reason ml ctx = do
                 []      -> subtypeRecursive qstate a e reason ml ctx'
 
         (Qualified qs a, e) -> do
-            let errNullable = if Set.member QNullable qs
+            -- Allow nullable actual when:
+            -- (1) The expected type is an Array: nullable pointers can be
+            --     indexed (programmer is responsible for null-checking).
+            -- (2) The constraint comes from a cast: explicit casts should be
+            --     able to strip nullable (e.g. casting a deVoidified void*
+            --     _Nullable return value to a concrete pointer type).
+            let isArr = case e of { Array _ _ -> True; _ -> False }
+            let errNullable = if Set.member QNullable qs && not isArr && reason /= CastMismatch
                               then Just (BaseMismatch expected actual)
                               else Nothing
             let errConst = if Set.member QConst qs && qstate /= QualTop
@@ -248,10 +306,8 @@ subtypeImpl qstate actual expected reason ml ctx = do
             let check q = case q of
                     QNonnull -> if Set.member QNonnull es
                                 then case a of
+                                    _ | isPointerLike a -> Nothing
                                     Function {} -> Nothing
-                                    Array {} -> Nothing
-                                    Pointer (Function {}) -> Nothing
-                                    Pointer (Array {}) -> Nothing
                                     _ -> Just (MissingQualifier QNonnull expected actual)
                                 else Nothing
                     QConst -> if Set.member QConst es && not (allowCovariance qstate)
@@ -264,10 +320,6 @@ subtypeImpl qstate actual expected reason ml ctx = do
             case catMaybes [check QNonnull, check QConst, check QOwner] of
                 (err:_) -> reportMismatch err
                 []      -> subtypeRecursive qstate a e reason ml ctx'
-
-        (Sized a _, Sized e _)   -> subtypeRecursive qstate a e reason ml ctx'
-        (Sized a _, e)           -> subtypeRecursive qstate a e reason ml ctx'
-        (_, Sized _ _)           -> reportMismatch (BaseMismatch expected actual)
 
         (Pointer _, Pointer _) -> fmap (wrap InPointer) <$> subtypePtr qstate actual expected reason ml ctx'
         (Array (Just _) _, Pointer _) -> fmap (wrap InPointer) <$> subtypePtr qstate actual expected reason ml ctx'
@@ -324,8 +376,8 @@ subtypeImpl qstate actual expected reason ml ctx = do
         (BuiltinType b1, BuiltinType b2) | b1 == b2 -> return Nothing
         (Singleton b1 v1, Singleton b2 v2) | b1 == b2 && v1 == v2 -> return Nothing
         (Singleton b1 v1, Singleton b2 v2) | b1 == b2 && v1 /= v2 -> reportMismatch (BaseMismatch expected actual)
-        (IntLit (L _ _ v1), Singleton b2 v2) | TS.isInt b2 && (read (T.unpack (TS.templateIdBaseName v1)) :: Integer) == v2 -> return Nothing
-        (Singleton b1 v1, IntLit (L _ _ v2)) | TS.isInt b1 && v1 == (read (T.unpack (TS.templateIdBaseName v2)) :: Integer) -> return Nothing
+        (IntLit (L _ _ v1), Singleton b2 v2) | TS.isInt b2 && parseInteger (TS.templateIdBaseName v1) == Just v2 -> return Nothing
+        (Singleton b1 v1, IntLit (L _ _ v2)) | TS.isInt b1 && parseInteger (TS.templateIdBaseName v2) == Just v1 -> return Nothing
         (Singleton b1 _, BuiltinType b2) | b1 == b2 -> return Nothing
         (BuiltinType b1, Singleton b2 _) | b1 == b2 -> return Nothing
 
@@ -396,6 +448,10 @@ compatible (BuiltinType NullPtrTy) (Pointer _) = True
 compatible (Pointer _) (BuiltinType NullPtrTy) = True
 compatible (BuiltinType NullPtrTy) (Nullable _) = True
 compatible (Nullable _) (BuiltinType NullPtrTy) = True
+compatible (BuiltinType NullPtrTy) (Array _ _) = True
+compatible (Array _ _) (BuiltinType NullPtrTy) = True
+compatible (BuiltinType NullPtrTy) (Sized _ _) = True
+compatible (Sized _ _) (BuiltinType NullPtrTy) = True
 compatible (Template _ _) _ = True
 compatible _ (Template _ _) = True
 compatible (Pointer _) (Array _ _) = True
@@ -412,8 +468,8 @@ compatible (BuiltinType b1) (Singleton b2 _) = compatible (BuiltinType b1) (Buil
 compatible (IntLit (L _ _ v1)) (IntLit (L _ _ v2)) = TS.templateIdBaseName v1 == TS.templateIdBaseName v2
 compatible (NameLit (L _ _ v1)) (NameLit (L _ _ v2)) = TS.templateIdBaseName v1 == TS.templateIdBaseName v2
 compatible (EnumMem (L _ _ v1)) (EnumMem (L _ _ v2)) = TS.templateIdBaseName v1 == TS.templateIdBaseName v2
-compatible (IntLit (L _ _ v1)) (Singleton b2 v2) = TS.isInt b2 && (read (T.unpack (TS.templateIdBaseName v1)) :: Integer) == v2
-compatible (Singleton b1 v1) (IntLit (L _ _ v2)) = TS.isInt b1 && v1 == (read (T.unpack (TS.templateIdBaseName v2)) :: Integer)
+compatible (IntLit (L _ _ v1)) (Singleton b2 v2) = TS.isInt b2 && parseInteger (TS.templateIdBaseName v1) == Just v2
+compatible (Singleton b1 v1) (IntLit (L _ _ v2)) = TS.isInt b1 && parseInteger (TS.templateIdBaseName v2) == Just v1
 compatible (IntLit _) (BuiltinType b) = TS.isInt b
 
 compatible (Var _ a) e = compatible a e
@@ -423,22 +479,26 @@ compatible _ _ = False
 
 
 bind :: TemplateId 'Local -> Maybe (TypeInfo 'Local) -> TypeInfo 'Local -> MismatchReason -> Maybe (Lexeme Text) -> [Context 'Local] -> Unify ()
+bind (TIdRec _) _ _ _ _ _ = return ()
 bind tid index ty reason ml ctx = do
     rep <- applyBindings (Template tid index)
     case rep of
         Template tid' index' -> do
-            bindings <- State.gets usBindings
+            s <- State.get
+            let bindings = usBindings s
             let k = FullTemplate tid' index'
 
-            -- Conflict check across exact/compatible matches.
-            forM_ (Map.toList bindings) $ \case
-                (FullTemplate tid'' index'', (existing, _)) | tid'' == tid' ->
-                    case (index', index'') of
-                        (Nothing, Nothing) -> void $ unify existing ty reason ml ctx
-                        (Just idx, Just idx')
-                            | compatible idx idx' || compatible idx' idx -> void $ unify existing ty reason ml ctx
-                        _ -> return ()
-                _ -> return ()
+            -- Conflict check across exact/compatible matches using secondary index.
+            let related = Map.findWithDefault Set.empty tid' (usBindingsIndex s)
+            forM_ related $ \ft@(FullTemplate _ index'') ->
+                case Map.lookup ft bindings of
+                    Just (existing, _) ->
+                        case (index', index'') of
+                            (Nothing, Nothing) -> void $ unify existing ty reason ml ctx
+                            (Just idx, Just idx')
+                                | compatible idx idx' || compatible idx' idx -> void $ unify existing ty reason ml ctx
+                            _ -> return ()
+                    Nothing -> return ()
 
             -- Add the binding if not already exactly present
             case Map.lookup k bindings of
@@ -449,12 +509,15 @@ bind tid index ty reason ml ctx = do
                         _ | occurs tid' index' ty -> do
                             let prov = FromContext (ErrorInfo ml ctx (TypeMismatch (Template tid' index') ty reason Nothing) [])
                             dtraceM $ "  BIND (Occurs): " ++ show (Template tid' index') ++ " -> " ++ show ty
-                            State.modify $ \s -> s { usBindings = Map.insert k (ty, prov) (usBindings s) }
+                            State.modify $ \s' -> s' { usBindings = Map.insert k (ty, prov) (usBindings s')
+                                                     , usBindingsIndex = Map.insertWith Set.union tid' (Set.singleton k) (usBindingsIndex s')
+                                                     , usCyclicKeys = Set.insert k (usCyclicKeys s') }
                         Unsupported _ -> return ()
                         _ -> do
                             let prov = FromContext (ErrorInfo ml ctx (TypeMismatch (Template tid' index') ty reason Nothing) [])
                             dtraceM $ "  BIND: " ++ show (Template tid' index') ++ " -> " ++ show ty
-                            State.modify $ \s -> s { usBindings = Map.insert k (ty, prov) (usBindings s) }
+                            State.modify $ \s' -> s' { usBindings = Map.insert k (ty, prov) (usBindings s')
+                                                     , usBindingsIndex = Map.insertWith Set.union tid' (Set.singleton k) (usBindingsIndex s') }
         _ -> void $ unify rep ty reason ml ctx
 
 
@@ -496,17 +559,75 @@ applyBindingsDeep ty = do
         maybe (Template tid i) TG.toTypeInfo (Map.lookup (FullTemplate tid i) m)
     alg _ f = Fix f
 
-resolveType :: TypeInfo 'Local -> Unify (TypeInfo 'Local)
-resolveType ty = do
+-- | Resolve type aliases and replace @void*@ with fresh templates in a single
+-- pass.
+resolveAndDeVoidify :: TypeInfo 'Local -> Unify (TypeInfo 'Local)
+resolveAndDeVoidify ty = do
     ts <- State.gets usTypeSystem
-    return $ go ts Set.empty ty
+    go ts Set.empty ty
   where
     go ts seen (TypeRef ref l@(L _ _ tid) args) =
         let name = TS.templateIdBaseName tid in
         if Set.member name seen
-        then TypeRef ref l (map (go ts seen) args)
+        then do
+            args' <- mapM (go ts seen) args
+            return $ TypeRef ref l args'
         else case TS.lookupType name ts of
-            Nothing -> TypeRef ref l (map (go ts seen) args)
+            Nothing -> do
+                args' <- mapM (go ts seen) args
+                return $ TypeRef ref l args'
+            Just descr ->
+                let tps = TS.getDescrTemplates descr
+                    argsV = if null args && not (null tps)
+                            then [ TS.instantiate 0 TS.TopLevel (Map.fromList (zip tps args)) (TS.Template t Nothing) | t <- tps ]
+                            else args
+                    descr' = TS.instantiateDescr 0 TS.TopLevel (Map.fromList (zip tps argsV)) descr
+                in case descr' of
+                    AliasDescr _ _ target ->
+                        go ts (Set.insert name seen) target
+                    FuncDescr _ _ ret params ->
+                        go ts (Set.insert name seen) (Function ret params)
+                    _ -> do
+                        let ref' = case descr' of
+                                     StructDescr{} -> TS.StructRef
+                                     UnionDescr{}  -> TS.UnionRef
+                                     EnumDescr{}   -> TS.EnumRef
+                                     _             -> TS.IntRef
+                        argsV' <- mapM (go ts seen) argsV
+                        return $ TypeRef ref' (TS.getDescrLexeme descr') argsV'
+    go ts seen (Fix (TS.VarF _ inner)) = go ts seen inner
+    go ts seen (Fix (PointerF inner)) = do
+        inner' <- go ts seen inner
+        if TS.isVoid inner' then do
+            tid <- nextSolverTemplate Nothing
+            return $ dvApplyWrappers inner' (Pointer tid)
+        else return $ Pointer inner'
+    go ts seen (Fix f) = do
+        f' <- traverse (go ts seen) f
+        return $ Fix f'
+
+    dvApplyWrappers (BuiltinType VoidTy) x = x
+    dvApplyWrappers (Const t) x            = Const (dvApplyWrappers t x)
+    dvApplyWrappers (Owner t) x            = Owner (dvApplyWrappers t x)
+    dvApplyWrappers (Nonnull t) x          = Nonnull (dvApplyWrappers t x)
+    dvApplyWrappers (Nullable t) x         = Nullable (dvApplyWrappers t x)
+    dvApplyWrappers (Qualified qs t) x     = Qualified qs (dvApplyWrappers t x)
+    dvApplyWrappers (Var l t) x            = Var l (dvApplyWrappers t x)
+    dvApplyWrappers (Sized t l) x          = Sized (dvApplyWrappers t x) l
+    dvApplyWrappers _ x                    = x
+
+-- | Resolve type aliases without deVoidifying (doesn't allocate templates).
+resolveType :: TypeInfo 'Local -> Unify (TypeInfo 'Local)
+resolveType ty = do
+    ts <- State.gets usTypeSystem
+    return $ goRT ts Set.empty ty
+  where
+    goRT ts seen (TypeRef ref l@(L _ _ tid) args) =
+        let name = TS.templateIdBaseName tid in
+        if Set.member name seen
+        then TypeRef ref l (map (goRT ts seen) args)
+        else case TS.lookupType name ts of
+            Nothing -> TypeRef ref l (map (goRT ts seen) args)
             Just descr ->
                 let tps = TS.getDescrTemplates descr
                     args' = if null args && not (null tps)
@@ -515,18 +636,18 @@ resolveType ty = do
                     descr' = TS.instantiateDescr 0 TS.TopLevel (Map.fromList (zip tps args')) descr
                 in case descr' of
                     AliasDescr _ _ target ->
-                        go ts (Set.insert name seen) target
+                        goRT ts (Set.insert name seen) target
                     FuncDescr _ _ ret params ->
-                        go ts (Set.insert name seen) (Function ret params)
+                        goRT ts (Set.insert name seen) (Function ret params)
                     _ ->
                         let ref' = case descr' of
                                      StructDescr{} -> TS.StructRef
                                      UnionDescr{}  -> TS.UnionRef
                                      EnumDescr{}   -> TS.EnumRef
                                      _             -> TS.IntRef
-                        in TypeRef ref' (TS.getDescrLexeme descr') (map (go ts seen) args')
-    go ts seen (Fix (TS.VarF _ inner)) = go ts seen inner
-    go ts seen (Fix f) = Fix (fmap (go ts seen) f)
+                        in TypeRef ref' (TS.getDescrLexeme descr') (map (goRT ts seen) args')
+    goRT ts seen (Fix (TS.VarF _ inner)) = goRT ts seen inner
+    goRT ts seen (Fix f) = Fix (fmap (goRT ts seen) f)
 
 reportError :: Maybe (Lexeme Text) -> [Context 'Local] -> TypeError 'Local -> Unify ()
 reportError ml ctx err = do
@@ -538,7 +659,7 @@ reportError ml ctx err = do
                 TypeMismatch expected actual _ _ -> expected : actual : concatMap getContextTypes ctx
                 _ -> concatMap getContextTypes ctx
         let expls = concatMap (P.explainType bindings) allTypes
-        State.modify $ \s -> s { usErrors = usErrors s ++ [ErrorInfo ml ctx err (P.dedupDocs expls)] }
+        State.modify $ \s -> s { usErrors = ErrorInfo ml ctx err (P.dedupDocs expls) : usErrors s }
   where
     getContextTypes = \case
         InUnification e a _ -> [e, a]

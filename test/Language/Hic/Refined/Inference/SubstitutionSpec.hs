@@ -3,18 +3,15 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.Refined.Inference.SubstitutionSpec (spec) where
 
-import           Control.Monad.State.Strict                  (get, modify,
-                                                              runState)
+import           Control.Monad.State.Strict                  (runState)
 import qualified Data.Map.Strict                             as Map
 import qualified Data.Set                                    as Set
-import           Data.Word                                   (Word32)
 import qualified Language.Cimple                             as C
 import           Language.Hic.Refined.Inference.Substitution
 import           Language.Hic.Refined.Inference.Types
 import           Language.Hic.Refined.Types
 import qualified Language.Hic.TypeSystem.Core.Base           as TS
 import           Test.Hspec
-import           Test.QuickCheck
 
 spec :: Spec
 spec = do
@@ -35,7 +32,7 @@ spec = do
             let (res, _) = runState (substitute lookupFunc 100) st
             res `shouldBe` 200
 
-        it "terminates on recursive types (memoization)" $ do
+        it "terminates on recursive types (memoisation)" $ do
             -- Node 100: struct List { struct List *next; }
             -- Simplified for substitution test: Node 100 = Ptr(100)
             let ptrNode = AnyRigidNodeF (RReference (Ptr (TargetObject 100)) QUnspecified QNonOwned' (Quals False False))
@@ -110,16 +107,21 @@ spec = do
                 _ -> expectationFailure $ "Expected fresh instance variable, got " ++ show (Map.lookup nid' (tsNodes st'))
 
     describe "refreshSignature" $ do
-        it "preserves structural links by using the same skolem hash" $ do
+        it "preserves structural links and maps original variable nodes to fresh skolems" $ do
             -- sig: f(T, T) -> T
             let tidT = TIdParam PLocal 10 (Just "T")
             let varNode = AnyRigidNodeF (RObject (VVar tidT Nothing) (Quals False False))
-            let st = st0 { tsNodes = Map.insert 100 varNode (tsNodes st0) }
-            let ((params', ret, _), _) = runState (refreshSignature [100, 100] (RetVal 100)) st
+            let ((varId, params', ret, nodeMapping), _) = runState (do
+                    vid <- register varNode
+                    (ps, r, mapping) <- refreshSignature [vid, vid] (RetVal vid)
+                    return (vid, ps, r, mapping)
+                    ) st0
             case ret of
                 RetVal ret' -> do
                     params' !! 0 `shouldBe` params' !! 1
                     params' !! 0 `shouldBe` ret'
+                    ret' `shouldNotBe` varId
+                    nodeMapping `shouldBe` Map.singleton varId ret'
                 _ -> expectationFailure "Expected RetVal"
 
     describe "substitutePtrTarget" $ do

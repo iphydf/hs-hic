@@ -1,85 +1,32 @@
-# Design Doc: High-Level Iteration Inference (ForEach / Find)
+# AST Lifting and Lowering
 
-This document outlines the design for inferring high-level iteration constructs
-(like `for_each`, `find`, `any`, and `all`) from low-level C `for` loops within
-the Hic framework.
+Hic lifts selected Cimple idioms into higher-level `HicNode` constructs (`src/Language/Hic/Ast.hs`) and lowers them back to Cimple (`src/Language/Hic/Inference.hs`).
 
-## 1. Goal
+## Engine (`Inference/Engine.hs`)
 
-The goal is to lift imperative C loops into declarative functional-style
-operations. This improves readability, enables formal verification of collection
-properties, and simplifies translation to languages with built-in iterator
-abstractions (Rust, Haskell, C++).
+`inferProgramWith` wraps every Cimple node in `CimpleNode`, builds a `Context` (`Inference/Context.hs`, holding enums, unions, typedefs, and discovered tagged unions) from the Phase 1 `TypeSystem`, and runs a fixed 3-pass loop over four `Feature` passes:
 
-## 2. Target Patterns
+1. `TaggedUnion` (`Inference/Passes/TaggedUnion.hs`)
+2. `Scoped` (`Inference/Passes/Scoped.hs`)
+3. `Raise` (`Inference/Passes/Raise.hs`)
+4. `Iteration` (`Inference/Passes/Iteration.hs`)
 
-We target the most common iteration patterns found in the Toxcore codebase:
+Each pass runs `featureGather` (updating `Context`) followed by `featureInfer` (rewriting ASTs). After the 3 passes finish, `featureValidate` collects non-fatal diagnostics. Lifting never uses Phase 6 solved types from `Ordered`.
 
-### 2.1. Basic ForEach
+## `Iteration` pass (`Inference/Passes/Iteration.hs`)
 
-**C Pattern:**
+`Iteration` lifts `for` loops into `ForEach`, `Find`, `IterationElement`, and `IterationIndex`. We do not have `Any`, `All`, or `IndexOf` constructs. The pass is purely syntactic, and `attemptTransform` ignores both `_ctx` and `_env`.
 
-```c
-for (uint32_t i = 0; i < collection_size; ++i) {
-    process(collection[i]);
-}
-```
+### Matching rules
 
-**Hic Lift:** `for_each(item in collection) { process(item); }`
+- `matchInit` matches a `VarDeclStmt` with any initialiser (without checking the type or an initial value of `0`) or an `AssignExpr` `i = val`.
+- `matchCond` matches any `BinaryExpr` `i <op> bound` (without checking the comparison operator or bound shape).
+- `matchStep` matches `++i` (`UopIncr`) or `i += 1`.
+- `identifyContainers` collects every `c[i]` indexing in the loop body and requires every unique container `c` to satisfy `isStable` (variables, `.` or `->` accesses, constant-indexed array accesses, and parentheses).
+- `isAssigned` rejects `ForEach` lifting if the loop body assigns to or increments or decrements `i`. It does not check whether the bound expression is modified.
+- `inferFind` matches a `ForStmt` or already-lifted `ForEach` inside a `CompoundStmt` when the loop body is a single `if (pred) then_` without `else`, and `pred` uses `i` to index a stable container. It does not check that `then_` contains `return` or `break`, and on a raw `ForStmt` it does not run `isAssigned`. If there is a statement immediately after the loop in the `CompoundStmt`, we attach it as `fOnMissing`.
 
-### 2.2. Find / IndexOf
-
-**C Pattern:**
-
-```c
-for (uint32_t i = 0; i < size; ++i) {
-    if (match(collection[i], key)) {
-        return i; // or return &collection[i]
-    }
-}
-return NOT_FOUND;
-```
-
-**Hic Lift:** `find_index(item in collection where match(item, key))`
-
-### 2.3. All / Any (Predicates)
-
-**C Pattern:**
-
-```c
-for (uint32_t i = 0; i < size; ++i) {
-    if (!is_valid(collection[i])) return false;
-}
-return true;
-```
-
-**Hic Lift:** `all(item in collection satisfies is_valid(item))`
-
-## 3. Inference Heuristics
-
-The inference engine identifies loops as candidates if they satisfy the
-following criteria:
-
-1.  **Induction Variable**: A single numeric variable (`i`) initialized to `0`
-    and incremented by `1`.
-2.  **Bound**: The loop condition compares `i` against a constant or a "length"
-    field of a struct.
-3.  **Access Pattern**: Within the loop body, the induction variable is
-    primarily used as an index into one or more arrays (`collection[i]`).
-4.  **No Induction Mutation**: The loop body must not modify the induction
-    variable or the collection's bound.
-
-### Lifting Search/Find logic
-
-If the loop body consists of an `if` statement containing a `return` or `break`,
-and that condition involves an array access at the current index, the entire
-loop (and potentially the trailing `return` sentinel) is lifted into a `Find`
-construct.
-
-## 4. IR Representation (`HicNode`)
-
-To satisfy the **reversibility constraint**, the lifted nodes must retain enough
-information to reconstruct the original C loop headers exactly.
+### `HicNode` representation (`src/Language/Hic/Ast.hs`)
 
 ```haskell
 | ForEach
@@ -110,51 +57,81 @@ information to reconstruct the original C loop headers exactly.
     }
 ```
 
-## 5. Implementation Strategy
+### Pretty-printed syntax (`src/Language/Hic/Pretty.hs`)
 
-Iteration inference is performed during **Phase 7: High-Level Construct
-Inference**, utilizing the sound type information verified in Phases 1-6.
+`Pretty.hs` renders lifted loops in four forms:
 
-1.  **Recognition**:
-    *   Implement `inferIteration` in `Language.Hic.Inference.Passes.Iteration`.
-    *   Recognize `for` loops and verify induction variable properties.
-    *   Trace usage of the index variable to identify the primary container.
-2.  **Type Validation**:
-    *   Use the verified types from the **Ordered Solver (Phase 6)** to ensure
-        that array accesses and element types are consistent with the lifted
-        construct.
-3.  **Round-trip Verification**:
-    *   Ensure that the lifted `ForEach` or `Find` node can be lowered back to
-        the exact same imperative C loop.
-4.  **Pretty-Printing**:
-    *   Show `for_each item in container { ... }`.
-    *   Show `find item in container where ...`.
+```text
+for_each i in arr { ... }                      // single container, no index use
+for_each (index, i) in enumerate(arr) { ... }  // single container, with index use
+for_each index in (a, b) { ... }               // multiple containers
+find i in arr where pred { ... } else { ... }  // search loop (else only when fOnMissing is Just)
+```
 
-## 6. Case Study: `net_crypto.c`
+### Example from `c-toxcore`
 
-In `getcryptconnection_id`:
+In `c-toxcore/toxcore/net_crypto.c` (`getcryptconnection_id`):
 
 ```c
-for (uint32_t i = 0; i < c->crypto_connections_length; ++i) {
-    if (pk_equal(public_key, c->crypto_connections[i].public_key)) {
+for (uint32_t i = 0; i < c->crypto_connections_count; ++i) {
+    if (!crypt_connection_id_is_valid(c, i)) {
+        continue;
+    }
+
+    if (pk_equal(public_key, c->crypto_connections[i].peer_id_public_key)) {
         return i;
     }
 }
+
 return -1;
 ```
 
-**Lifted Hic:**
+Because the body has two `if` statements (including the `continue` guard), `inferFind` does not match. Instead, `Iteration` lifts the loop to `ForEach` with `feHasIndex = True`:
 
-```c
-find i in c.crypto_connections where pk_equal(public_key, i.public_key) {
+```text
+for_each (index, i) in enumerate(c->crypto_connections) {
+  if (!crypt_connection_id_is_valid(c, index)) {
+    continue;
+  }
+
+  if (pk_equal(public_key, i.peer_id_public_key)) {
     return index;
-} else {
-    return -1;
+  }
 }
 ```
 
-## 7. Reversibility
+### Validation diagnostics
 
-To satisfy Hic's core mandate, the `ForEach`/`Find` nodes must store the
-original induction variable name and the exact comparison operator used in the
-loop header to ensure that `lower(lift(source)) == source`.
+`Iteration.validate` emits a non-fatal diagnostic when a `for` loop matches `matchInit`, `matchCond`, and `matchStep` and indexes with `i`, but either mutates `i` in the body or uses a non-stable container expression.
+
+## Other lifting passes
+
+- `TaggedUnion` (`Inference/Passes/TaggedUnion.hs`) discovers 2-field structs `[enum_tag, named_union]`. It lifts `switch` blocks on the tag field to `Match`, `obj->data.member` or `obj.data.member` accesses inside matching arms to `TaggedUnionMemberAccess`, single-ternary getter functions to `TaggedUnionGet`, single-return tag getter functions to `TaggedUnionGetTag`, and consecutive `tag = val; data.member = expr;` assignments to `TaggedUnionConstruct`. It emits non-fatal diagnostics for unguarded union accesses and uncoalesced writes.
+- `Scoped` (`Inference/Passes/Scoped.hs`) lifts a `CompoundStmt` that starts with an initialised `VarDeclStmt` and ends with a `Label`. It emits no validation diagnostics (`featureValidate` returns `[]`).
+- `Raise` (`Inference/Passes/Raise.hs`) lifts an assignment statement immediately before `return err;` when `err` is `1`, `-1`, `nullptr`, or `false`.
+
+## Lowering, reversibility, and `c-toxcore` counts
+
+`Language.Hic.Inference.lower` lowers each `HicNode` by dispatching to `featureLower` on each `Feature`. `hic-check` checks round-trip equality after stripping source locations (`C.removeSloc`) and flattening `C.Group` nodes (`C.elideGroups`), because `Scoped`, `Raise`, `TaggedUnionConstruct`, and `Find` lower to `C.Group`.
+
+Two limits remain in lowering:
+
+- `TaggedUnion.hs` doesn't lift a `switch` with `default:` before a `case:`, or with a `break` after a `return`, because lowering a `Match` wouldn't give the same code.
+- `Ast.Transition` is unimplemented and makes `lowerHic` fail with `error`.
+
+On the `//c-toxcore/testing:hic_test` input set (192 files, 99,903 raw lines), `hic-check` reports these lifted construct counts:
+
+| Construct | Count |
+| :--- | ---: |
+| `IterationElement` | 476 |
+| `Raise` | 199 |
+| `ForEach` | 177 |
+| `IterationIndex` | 160 |
+| `TaggedUnionMemberAccess` | 160 |
+| `Find` | 79 |
+| `TaggedUnionConstruct` | 46 |
+| `TaggedUnionGet` | 40 |
+| `Match` | 4 |
+| `TaggedUnion` | 3 |
+| `TaggedUnionGetTag` | 1 |
+| `Scoped` | 0 |

@@ -18,7 +18,7 @@ spec = do
             applyVariance Contravariant PJoin `shouldBe` PMeet
             applyVariance Contravariant PMeet `shouldBe` PJoin
 
-        it "returns PMeet for Invariant in both phases" $ do
+        it "returns PMeet for Invariant for both polarities" $ do
             applyVariance Invariant PMeet `shouldBe` PMeet
             applyVariance Invariant PJoin `shouldBe` PMeet
 

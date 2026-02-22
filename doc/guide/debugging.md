@@ -1,128 +1,103 @@
 # Hic Debugging Guide
 
-This document explains how to develop and debug Hic (High-level Cimple).
+## Inspecting Cimple ASTs
 
-## Debugging ASTs
+To see the exact Cimple AST for a C file, run `dump-ast` from `hs-cimple`:
 
-When implementing new heuristics, it is often necessary to see the exact
-structure of the Cimple AST. You can use the `dump-ast` tool from the
-`hs-cimple` package.
-
-### Using `dump-ast`
-
-To dump the AST of a C file:
-
-```bash
+```sh
 bazel run //hs-cimple/tools:dump-ast -- $PWD/path/to/file.c
+# Or JSON output:
+bazel run //hs-cimple/tools:dump-ast -- --json $PWD/path/to/file.c
 ```
 
-**Note**: Always use absolute paths (e.g., via `$PWD`) when running tools via
-Bazel if the files are outside the Bazel sandbox.
+Pass absolute paths (e.g. via `$PWD`) when using `bazel run`, because Bazel runs the binary in its own execroot rather than your shell directory.
 
-### Understanding the Output
+## Adding a lifting pass
 
-The output is a Haskell-style representation of the `Node` structure. For
-example:
+To add a new high-level construct, we touch six places:
 
-```haskell
-Fix (ForStmt
-  (Fix (VarDeclStmt ...))
-  (Fix (BinaryExpr ...))
-  (Fix (UnaryExpr ...))
-  (Fix (CompoundStmt ...)))
+1. Add a constructor to `HicNode` in `src/Language/Hic/Ast.hs` and update its `C.Concats` and `Bifunctor` instances.
+2. Implement a `Feature` (`featureGather`, `featureInfer`, `featureValidate`, and `featureLower`) in a new module under `src/Language/Hic/Inference/Passes/`.
+3. Register the `Feature` in both `src/Language/Hic/Inference/Engine.hs` (lifting and validation) and `src/Language/Hic/Inference.hs` (`lowerHic`).
+4. Update the pattern matches in `src/Language/Hic/Inference/Analyze.hs` (`nodeName`), `src/Language/Hic/Pretty.hs` (`ppHicNode`), and `src/Language/Hic/Refined/Inference.hs` (`collectRefinementsHic`).
+5. Add the new module to `hic.cabal`, because `hic.cabal` lists modules explicitly (unlike `BUILD.bazel`).
+6. Check round-trip integrity with `bazel test //hs-hic:testsuite` and `bazel test //c-toxcore/testing:hic_test`.
+
+## Debugging the refined analyser
+
+`hic-check` runs the refined analyser by default (`--solver refined`). These flags are the main ones we use while debugging:
+
+- `--cost-report N` prints the top `N` functions by type nodes created, top `N` functions by solver steps, and top `N` structs by type parameter count.
+- `--called-outside FILE` switches buffer-size, nullability, effects, and lifetime checks from `OpenWorld` to `ClosedExcept`, reading one externally callable function name per line.
+- `--allow-casts FILE` suppresses `RefinedCastMismatch` reports in `FILE` (you can pass it more than once).
+- `--max-errors N` caps printed diagnostics (the default is `5`; `hic-test.sh` passes `100000`).
+- `--no-owner` and `--no-nullable` strip `_Owned` or `_Nonnull`/`_Nullable` annotations before checking.
+- `--exemplars` prints one lifted exemplar per inferred `HicNode` kind instead of running round-trip checking.
+- `--color` forces ANSI colour output even when stdout is not a TTY.
+
+Several modules under `src/Language/Hic/` also define a local `debugging :: Bool` flag (`False` by default) that enables `dtrace` and `dtraceM` logging.
+
+To run `hic-check` against `c-toxcore` with the exact CI inputs and external-caller list, run:
+
+```sh
+bazel test //c-toxcore/testing:hic_test
 ```
 
-You can use this output to identify the patterns you want to match in
-`Language.Hic.Inference`.
+We also have `./hs-hic/tools/run-hic-check.sh`, which runs `hic-check` in `OpenWorld` mode (without `--called-outside`) over `c-toxcore/toxcore/` and `toxencryptsave/defines.h`. It skips `toxav/` and `third_party/cmp/`, and saves logs longer than 200 lines to `hic-check.log` in the workspace root.
 
-## Implementing a New Heuristic
+## Debugging the ordered type checker
 
-1.  **Define the Node**: Add a new constructor to `HicNode` in
-    `src/Language/Hic/Ast.hs`.
-2.  **Implement Lowering**: Update `lowerHic` in `src/Language/Hic.hs` to
-    transform your new node back into standard Cimple nodes.
-3.  **Implement Inference**: Add a pattern match in
-    `src/Language/Hic/Inference.hs` within `inferNode`.
-4.  **Verify Round-trip**: Run the verification tool to ensure your change is
-    reversible and doesn't break existing code: `bash
-    ./hs-hic/tools/run-hic-check.sh`
+The ordered checker runs 7 phases (`global-structural`, `array-usage`, `call-graph`, `structural-invariants`, `nullability`, `constraint-gen`, and `solving`). You can dump intermediate JSON by passing `--solver ordered` (or `--stop-after PHASE`) with `--dump-json $PWD/output`:
 
-## Debugging the Type Checker
-
-The type checker follows a 7-phase modular architecture. You can debug each
-phase independently using the `hic-check` tool.
-
-### Phase-Based Debugging
-
-Use `--stop-after` to halt execution at a specific phase and `--dump-json` to
-export the results:
-
-```bash
+```sh
 bazel run //hs-hic/tools:hic-check -- \
-    $PWD/file.c \
-    --stop-after global-structural \
-    --dump-json output
+    --solver ordered \
+    --stop-after nullability \
+    --dump-json $PWD/output \
+    $PWD/file.c
 ```
 
-This will produce `output-global-structural.json`.
+Use an absolute prefix (`$PWD/output`) under `bazel run`, otherwise `hic-check` writes to Bazel's execroot. `--dump-json` always writes all 7 `output-<phase>.json` files, putting `null` in the files for phases that did not run. If you omit `--stop-after` with the default `--solver refined`, only `global-structural` runs.
 
-### Inspecting Results with `jq`
+You can inspect the dumped JSON with `jq`:
 
--   **List generic hotspots**:
+```sh
+# List generic hotspots:
+jq '.garHotspots' output-global-structural.json
 
-    ```bash
-    jq '.garHotspots' output-global-structural.json
-    ```
+# Count mixed-access arrays:
+jq '.aurFlavors | map(select(.[1] == "FlavorMixed")) | length' output-array-usage.json
 
--   **Count mixed-access arrays**:
+# Find cyclic SCCs in the call graph:
+jq '.cgrSccs | map(select(.tag == "Cyclic"))' output-call-graph.json
 
-    ```bash
-    jq '.aurFlavors | map(select(.[1] == "FlavorMixed")) | length' output-array-usage.json
-    ```
+# View constraints for one function:
+jq '.cgrConstraints["my_func"]' output-constraint-gen.json
 
--   **Check recursion in call graph**:
-
-    ```bash
-    jq '.cgrSccs | map(select(.tag == "Cyclic"))' output-call-graph.json
-    ```
-
--   **View constraints for a specific function**:
-
-    ```bash
-    jq '.cgrConstraints["my_func"]' output-constraint-gen.json
-    ```
-
--   **Check nullability facts**:
-
-    ```bash
-    jq '.narFacts' output-nullability.json
-    ```
-
--   **Inspect high-level inference results**:
-
-    ```bash
-    jq '.hirNodes' output-inference.json
-    ```
-
-## Running and Filtering Tests
-
-To run the type system tests:
-
-```bash
-bazel test //hs-hic:test-typesystem-ordered
+# Check nullability facts:
+jq '.nrFunctionFacts' output-nullability.json
+jq '.nrStatementFacts' output-nullability.json
 ```
 
-### Filtering Tests
+## Running and filtering tests
 
-When debugging a specific issue, you can run a subset of tests using the
-`--match` flag via `bazel run`:
+We expose six Bazel test targets:
 
-```bash
-# Either bazel run:
+```sh
+bazel test //hs-hic:testsuite                  # All Hspec specs (Core, Inference, Refined, Standard, Ordered)
+bazel test //hs-hic:test-typesystem-core       # TypeSystem.Core specs only
+bazel test //hs-hic:test-typesystem-standard   # TypeSystem.Standard specs only
+bazel test //hs-hic:test-typesystem-ordered    # TypeSystem.Ordered specs only
+bazel test //hs-hic/tools:hic_check_cli_test   # CLI exit codes, banners, and flags
+bazel test //c-toxcore/testing:hic_test        # Full toxcore + toxav check against hic_known.txt
+```
+
+`ProgramsSpec` checks each program in `test/programs`. A comment `// error: text` at the end of a line says what we must report there.
+
+To run a single spec, pass `--match`:
+
+```sh
 bazel run //hs-hic:test-typesystem-ordered -- --match="some test description"
-# Or bazel test:
+# Or via bazel test:
 bazel test //hs-hic:test-typesystem-ordered --test_arg=--match="some test description"
 ```
-
-This is often faster and provides more direct output than running the full test
-suite.

@@ -8,16 +8,13 @@
 module Language.Hic.Refined.TransitionSpec (spec) where
 
 import           Control.Monad.Writer.Strict           (runWriter)
-import           Data.Bifunctor                        (first)
 import qualified Data.IntMap.Strict                    as IntMap
-import qualified Data.List                             as List
-import           Data.Map.Strict                       (Map)
 import qualified Data.Map.Strict                       as Map
 import           Data.Word                             (Word32)
 import           Language.Cimple                       (AlexPosn (..),
                                                         Lexeme (..),
                                                         LexemeClass (..))
-import           Language.Hic.Refined.Arbitrary        (dummyL)
+import           Language.Hic.Refined.Arbitrary        ()
 import           Language.Hic.Refined.Context
 import           Language.Hic.Refined.LatticeOp
 import           Language.Hic.Refined.PathContext
@@ -25,14 +22,14 @@ import           Language.Hic.Refined.Registry
 import           Language.Hic.Refined.SemanticEquality
 import           Language.Hic.Refined.State
 import           Language.Hic.Refined.Transition       (TransitionEnv (..),
-                                                        isBot, isNonnull,
-                                                        isRefinable, isTop,
-                                                        step, variableKey)
+                                                        isNonnull, isRefinable,
+                                                        isTop, step,
+                                                        transitionEnv,
+                                                        variableKey)
 import           Language.Hic.Refined.Types
 import           Test.Hspec
 import           Test.Hspec.QuickCheck                 (prop)
-import           Test.QuickCheck                       (Gen, forAll, shuffle,
-                                                        (==>))
+import           Test.QuickCheck                       ((==>))
 
 spec :: Spec
 spec = do
@@ -45,6 +42,7 @@ spec = do
         i32PtrID = 6
         voidPtrID = 7
         voidPtrSkolemID = 17
+        voidSkolem = TIdSkolem 752 752 2802
         voidPtrConstID = 18
         i32ArrID = 8
         funcID = 9
@@ -93,7 +91,7 @@ spec = do
             , (i32Lit0ID, AnyRigidNodeF (RObject (VSingleton S32Ty 0) (Quals True True)))
             , (i32PtrID, AnyRigidNodeF (RReference (Ptr (TargetObject i32ID)) QUnspecified QNonOwned' (Quals False False)))
             , (voidPtrID, AnyRigidNodeF (RReference (Ptr (TargetOpaque (TIdName "T"))) QUnspecified QNonOwned' (Quals False False)))
-            , (voidPtrSkolemID, AnyRigidNodeF (RReference (Ptr (TargetOpaque (TIdSkolem 752 752 2802))) QUnspecified QNonOwned' (Quals False False)))
+            , (voidPtrSkolemID, AnyRigidNodeF (RReference (Ptr (TargetOpaque voidSkolem)) QUnspecified QNonOwned' (Quals False False)))
             , (voidPtrConstID, AnyRigidNodeF (RReference (Ptr (TargetOpaque (TIdName "T"))) QUnspecified QNonOwned' (Quals True False)))
             , (i32ArrID, AnyRigidNodeF (RReference (Arr i32ID []) QUnspecified QNonOwned' (Quals False False)))
             , (funcID, AnyRigidNodeF (RFunction [i32ID] RetVoid))
@@ -138,7 +136,7 @@ spec = do
             ]
         pathCtx = PathContext Map.empty Map.empty
 
-        env pol = TransitionEnv nodes registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+        env pol = transitionEnv nodes registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
         getRes (r, _, _) = r
         isTop' n r d i = fst $ runWriter $ isTop n r d i
         isNonnull' n r d i = fst $ runWriter $ isNonnull n r d i
@@ -151,8 +149,8 @@ spec = do
         it "is True for PGlobal parameters" $ isRefinable (TIdParam PGlobal 0 Nothing) `shouldBe` True
 
     describe "step" $ do
-        context "PJoin (Generalization)" $ do
-            it "Bottom join X = X (Rigorous Identity)" $ do
+        context "PJoin (generalisation)" $ do
+            it "Bottom join X = X" $ do
                 let ps = ProductState botID i32ID PJoin False emptyContext 0 0 Nothing Nothing Nothing
                 let (res, _, _) = step (env PJoin) ps emptyRefinements
                 case res of
@@ -193,13 +191,19 @@ spec = do
                 getRes (step (env PJoin) ps emptyRefinements) `shouldBe` fmap (\i -> ps { psNodeL = i, psNodeR = i }) (nodes Map.! voidPtrID)
 
             it "void* const join void* skolem = void* const" $ do
+                -- Binds voidSkolem to the target object varID (T), not to the
+                -- pointer node voidPtrConstID.
                 let ps = ProductState voidPtrConstID voidPtrSkolemID PJoin False emptyContext 0 0 Nothing Nothing Nothing
-                getRes (step (env PJoin) ps emptyRefinements) `shouldBe` fmap (const (ps { psNodeL = voidPtrConstID, psNodeR = voidPtrSkolemID })) (nodes Map.! voidPtrConstID)
+                    (res, refs, _) = step (env PJoin) ps emptyRefinements
+                res `shouldBe` AnyRigidNodeF (RReference (Ptr (TargetObject (ps { psNodeL = varID, psNodeR = varID }))) QUnspecified QNonOwned' (Quals True False))
+                getRefinement (variableKey nodes 0 voidSkolem) refs `shouldBe` Just varID
 
             it "i32* join void* = void* (refined)" $ do
+                -- Target T is paired as an object target and refined to i32.
                 let ps = ProductState i32PtrID voidPtrID PJoin False emptyContext 0 0 Nothing Nothing Nothing
-                getRes (step (env PJoin) ps emptyRefinements) `shouldBe`
-                    AnyRigidNodeF (RReference (Ptr (TargetObject (ps { psNodeL = i32ID, psNodeR = i32ID }))) QUnspecified QNonOwned' (Quals False False))
+                    (res, refs, _) = step (env PJoin) ps emptyRefinements
+                res `shouldBe` AnyRigidNodeF (RReference (Ptr (TargetObject (ps { psNodeL = i32ID, psNodeR = varID }))) QUnspecified QNonOwned' (Quals False False))
+                getRefinement (variableKey nodes 0 (TIdName "T")) refs `shouldBe` Just i32ID
 
             it "i32[] join i32[] = i32[]" $ do
                 let ps = ProductState i32ArrID i32ArrID PJoin False emptyContext 0 0 Nothing Nothing Nothing
@@ -300,11 +304,11 @@ spec = do
                     AnyRigidNodeF (RObject (VExistential _ _) _) -> return ()
                     _ -> expectationFailure $ "Expected Existential, got " ++ show res2
 
-            it "sizeof(i32) join alignof(i32) = Top (Mismatch)" $ do
+            it "sizeof(i32) join alignof(i32) = Conflict" $ do
                 let ps = ProductState propID alignPropID PJoin False emptyContext 0 0 Nothing Nothing Nothing
                 getRes (step (env PJoin) ps emptyRefinements) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
-            it "Exist(1) join Exist(2) = Top (Binder mismatch)" $ do
+            it "Exist(1) join Exist(2) = Conflict (binder mismatch)" $ do
                 let ps = ProductState existID exist2ID PJoin False emptyContext 0 0 Nothing Nothing Nothing
                 getRes (step (env PJoin) ps emptyRefinements) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
@@ -318,7 +322,7 @@ spec = do
                         psPolarity retPS `shouldBe` PJoin
                     _ -> expectationFailure $ "Expected RFunction with RetVal, got " ++ show res
 
-            it "SizeExpr Mismatch: PJoin(sizeof i32, alignof i32) = Top" $ do
+            it "PJoin(sizeof i32, alignof i32) = Conflict" $ do
                 let ps = ProductState propID alignPropID PJoin False emptyContext 0 0 Nothing Nothing Nothing
                 getRes (step (env PJoin) ps emptyRefinements) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
@@ -412,12 +416,10 @@ spec = do
                 let ps = ProductState i32Lit0ID i32ID PMeet False emptyContext 0 0 Nothing Nothing Nothing
                 getRes (step (env PMeet) ps emptyRefinements) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
-            it "Issue: meeting const VBuiltin with mutable results in mutable (unsound for globals)" $ do
-                -- i32ConstID is RObject (VBuiltin S32Ty) (Quals True True)
-                -- i32ID is RObject (VBuiltin S32Ty) (Quals False False)
+            it "meeting non-physical const VBuiltin with mutable results in mutable" $ do
+                -- i32ConstID has Quals True False (not physical const); globals need qPhysical = True.
                 let ps = ProductState i32ConstID i32ID PMeet False emptyContext 0 0 Nothing Nothing Nothing
                 let (res, _, _) = step (env PMeet) ps emptyRefinements
-                -- Currently this results in i32ID (mutable), which we want to change for globals.
                 res `shouldBe` fmap (\i -> ps { psNodeL = i, psNodeR = i }) (nodes Map.! i32ID)
 
             it "refines tid 'T' (identity)" $ do
@@ -470,7 +472,7 @@ spec = do
                 let refs1 = setRefinement (variableKey (teNodes te) 0 tidL) idI32 emptyRefinements
 
                 let (_, refs2, _) = step te ps refs1
-                -- We want T NOT to be refined to Int (one-way refinement)
+                -- T shouldn't be refined to Int (one-way refinement).
                 getRefinement (variableKey (teNodes te) 0 tidR) refs2 `shouldBe` Nothing
 
             it "results in concrete type when meeting with non-refinable variable (one-way)" $ do
@@ -486,7 +488,7 @@ spec = do
                     AnyRigidNodeF (RObject (VBuiltin S32Ty) _) -> return ()
                     _ -> expectationFailure $ "Expected i32 node, got " ++ show res
 
-            it "Refinement Conflict: persistent refinement A meet B = Top if A /= B" $ do
+            it "conflicts when a variable bound to i32 meets char" $ do
                 let tid = TIdSkolem 10 20 0
                     nodeQ = AnyRigidNodeF (RObject (VVar tid Nothing) (Quals False False))
                     qID = 100
@@ -496,13 +498,13 @@ spec = do
                     refs = setRefinement (variableKey (teNodes te) 0 tid) i32ID emptyRefinements
                 getRes (step te ps refs) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
-            it "Physical Constancy: PMeet(Literal, Mutable) = Top" $ do
+            it "conflicts when a physically const literal meets a mutable type" $ do
                 -- i32Lit0ID is physically const (Quals True True)
                 -- i32ID is mutable (Quals False False)
                 let ps = ProductState i32Lit0ID i32ID PMeet False emptyContext 0 0 Nothing Nothing Nothing
                 getRes (step (env PMeet) ps emptyRefinements) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
-            it "Variant Mismatch: PMeet(Variant1, Variant2) = Top" $ do
+            it "conflicts when meeting variants with disjoint tags" $ do
                 let ps = ProductState variantID variant2ID PMeet False emptyContext 0 0 Nothing Nothing Nothing
                 getRes (step (env PMeet) ps emptyRefinements) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
@@ -526,7 +528,7 @@ spec = do
                         m IntMap.! 1 `shouldBe` nextL i32ID f32ID
                     _ -> expectationFailure $ "Expected VVariant, got " ++ show res
 
-            it "SizeExpr Mismatch: PMeet(sizeof i32, alignof i32) = Top" $ do
+            it "PMeet(sizeof i32, alignof i32) = Conflict" $ do
                 let ps = ProductState propID alignPropID PMeet False emptyContext 0 0 Nothing Nothing Nothing
                 getRes (step (env PMeet) ps emptyRefinements) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
@@ -555,13 +557,13 @@ spec = do
                         tid `shouldBe` min tidL tidR
                     _ -> expectationFailure $ "Expected TargetOpaque, got " ++ show res
 
-        context "Bugs and Critical Mistakes" $ do
-            it "Issue 1: Mutable Literal Assignment (correctly forbidden in Strict Hic)" $ do
+        context "Regressions" $ do
+            it "rejects meeting mutable i32 with a literal 0" $ do
                 let ps = ProductState i32ID i32Lit0ID PMeet False emptyContext 0 0 Nothing Nothing Nothing
                 let (res, _, _) = step (env PMeet) ps emptyRefinements
                 res `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
-            it "Issue 4: Asymmetric depth shifting in Packing Rule (PJoin)" $ do
+            it "shifts only the existential side's depth when packing in PJoin" $ do
                 let db0 = TIdDeBruijn 0
                     nodeVar = AnyRigidNodeF (RObject (VVar db0 Nothing) (Quals False False))
                     idVarL = 5000
@@ -572,9 +574,9 @@ spec = do
                 let (res, _, _) = step te ps emptyRefinements
                 case res of
                     AnyRigidNodeF (RObject (VExistential _ childPS) _) -> do
-                        -- The left side was concrete, it stays at depth 1
+                        -- Left side isn't an existential, so it stays at depth 1.
                         psDepthL childPS `shouldBe` 1
-                        -- The right side was an Existential, it shifts to depth 2
+                        -- Right side is an existential, so it shifts to depth 2.
                         psDepthR childPS `shouldBe` 2
                     _ -> expectationFailure $ "Expected Existential, got " ++ show res
 
@@ -583,7 +585,7 @@ spec = do
                 let (result, _, _) = step (env PMeet) ps emptyRefinements
                 result `shouldNotBe` AnyRigidNodeF (RTerminal SConflict)
 
-            it "SizeExpr Mismatch: PJoin(sizeof i32, alignof i32) = Top" $ do
+            it "PJoin(sizeof i32, alignof i32) = Conflict" $ do
                 let ps = ProductState propID alignPropID PJoin False emptyContext 0 0 Nothing Nothing Nothing
                 getRes (step (env PJoin) ps emptyRefinements) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
@@ -614,12 +616,9 @@ spec = do
                 let ps = ProductState i32ID sizeExprID PMeet False emptyContext 0 0 Nothing Nothing Nothing
                 getRes (step (env PMeet) ps emptyRefinements) `shouldBe` AnyRigidNodeF (RTerminal SConflict)
 
-    describe "Size Expression Incompleteness" $ do
-        it "fails to unify semantically identical but physically distinct size expressions" $ do
-            -- Size expression A: sizeof(i32)
-            -- Size expression B: sizeof(i32)
-            -- These are semantically identical (both refer to S32Ty size)
-            -- but the VProperty nodes have different physical IDs.
+    describe "Size expressions" $ do
+        it "pairs matching size properties by semantic order instead of node ID" $ do
+            -- Nodes' (sizeA_ID/sizeB_ID) is merged below but not stepped directly.
 
             let propA_ID = 200
                 propB_ID = 201
@@ -663,32 +662,22 @@ spec = do
                     , (sizeB_ID', AnyRigidNodeF (RObject (VSizeExpr [(propChar_B, 1), (propI32_B, 1)]) (Quals True True)))
                     ]
 
-                env'' = TransitionEnv (Map.union nodes'' nodes') registry PJoin pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env'' = transitionEnv (Map.union nodes'' nodes') registry PJoin pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps'' = ProductState sizeA_ID' sizeB_ID' PJoin False emptyContext 0 0 Nothing Nothing Nothing
 
-            -- Physical sort A: [(210, i32), (211, char)]
-            -- Physical sort B: [(204, char), (205, i32)]
-            -- zipWith pairs (i32, char) and (char, i32).
-            -- BUT aggS checks semantic equality first.
-            -- Semantic sort A: [(char, 1), (i32, 1)]
-            -- Semantic sort B: [(char, 1), (i32, 1)]
-            -- aggS says they are semantically equal.
-            -- THEN aggS' sorts physically and zips.
-            -- It will pair (propI32_A, propChar_B) and (propChar_A, propI32_B).
-            -- This results in a VSizeExpr that is semantically WRONG!
-            -- Because it pairs different properties.
+            -- Sorting by physical ID puts A in (i32, char) order and B in
+            -- (char, i32) order; zipping must pair matching properties by
+            -- semantic order instead.
 
             let (res, _, _) = step env'' ps'' emptyRefinements
             case res of
                 AnyRigidNodeF (RObject (VSizeExpr final) _) -> do
-                    -- final should contain (ProductState propChar_A propChar_B) and (ProductState propI32_A propI32_B)
-                    -- but it will contain (ProductState propI32_A propChar_B) and (ProductState propChar_A propI32_B)
                     let isCharPair (p, _) = psNodeL p == propChar_A && psNodeR p == propChar_B
                     any isCharPair final `shouldBe` True
                 _ -> expectationFailure $ "Expected VSizeExpr, got " ++ show res
 
     describe "Universal Properties" $ do
-        prop "Idempotence: step(pol, X, X) semantically X" $ \pol (nodeX :: AnyRigidNodeF TemplateId Word32) ->
+        prop "step(pol, X, X) is semantically equal to X" $ \pol (nodeX :: AnyRigidNodeF TemplateId Word32) ->
             let isPhys (AnyRigidNodeF (RObject s q)) = not (qConst q) && case s of
                     VSingleton{}       -> True
                     VBuiltin NullPtrTy -> True
@@ -697,7 +686,7 @@ spec = do
                 isPhys _ = False
             in not (isPhys nodeX) ==>
                 let nodes' = Map.fromList [(2, nodeX)]
-                    env' = TransitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                    env' = transitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                     ps = ProductState 2 2 pol False emptyContext 0 0 Nothing Nothing Nothing
                     (res, _, _) = step env' ps emptyRefinements
                 in semEqStep res psNodeL nodeX
@@ -713,18 +702,15 @@ spec = do
                     VSingleton bt _ -> bt /= NullPtrTy
                     _               -> False
                 isPhysical _ = False
-                -- Commutativity is broken for mixed Symbolic/Physical PMeet operations (Intentional Decay).
-                -- As defined in doc/numeric-decay.md, the transition is a "reductive transformation":
-                --   Symbolic ⊓ Physical = Physical (Decay)
-                --   Physical ⊓ Symbolic = Conflict (Hardening)
-                -- This directional behavior preserves safety in hardened contexts while allowing
-                -- flexible assignment to generic integer variables.
+                -- Mixed symbolic/physical PMeet isn't commutative by design (see doc/numeric-decay.md):
+                --   Symbolic ⊓ Physical = Physical (decay)
+                --   Physical ⊓ Symbolic = Conflict
                 isMixedMeet = pol == PMeet &&
                               ((isSymbolic nodeL && isPhysical nodeR) ||
                                (isPhysical nodeL && isSymbolic nodeR))
             in not isMixedMeet ==>
                 let nodes' = Map.fromList [(2, nodeL), (3, nodeR)]
-                    env' = TransitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                    env' = transitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                     swapStepResult (AnyRigidNodeF n) = AnyRigidNodeF (fmap swapPS n)
                     swapPS ps = ps { psNodeL = psNodeR ps, psNodeR = psNodeL ps, psDepthL = psDepthR ps, psDepthR = psDepthL ps }
                     psL = ProductState 2 3 pol False emptyContext 0 0 Nothing Nothing Nothing
@@ -735,7 +721,7 @@ spec = do
 
         prop "Identity for PJoin: step(PJoin, X, Bottom) == X" $ \nodeX ->
             let nodes' = Map.fromList [(botID, AnyRigidNodeF (RTerminal SBottom)), (anyID, AnyRigidNodeF (RTerminal SAny)), (conflictID, AnyRigidNodeF (RTerminal SConflict)), (3, nodeX)]
-                env' = TransitionEnv nodes' registry PJoin pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry PJoin pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 3 botID PJoin False emptyContext 0 0 Nothing Nothing Nothing
                 res = getRes (step env' ps emptyRefinements)
                 -- Map nodeX to use identical product states for identity comparison
@@ -746,7 +732,7 @@ spec = do
 
         prop "Zero for PJoin: step(PJoin, X, Any) == Any or Conflict" $ \nodeX ->
             let nodes' = Map.fromList [(botID, AnyRigidNodeF (RTerminal SBottom)), (anyID, AnyRigidNodeF (RTerminal SAny)), (conflictID, AnyRigidNodeF (RTerminal SConflict)), (3, nodeX)]
-                env' = TransitionEnv nodes' registry PJoin pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry PJoin pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 3 anyID PJoin False emptyContext 0 0 Nothing Nothing Nothing
                 res = getRes (step env' ps emptyRefinements)
             in if isTop' nodes' emptyRefinements 0 3
@@ -755,7 +741,7 @@ spec = do
 
         prop "Identity for PMeet: step(PMeet, X, Any) == X" $ \nodeX ->
             let nodes' = Map.fromList [(botID, AnyRigidNodeF (RTerminal SBottom)), (anyID, AnyRigidNodeF (RTerminal SAny)), (conflictID, AnyRigidNodeF (RTerminal SConflict)), (3, nodeX)]
-                env' = TransitionEnv nodes' registry PMeet pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry PMeet pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 3 anyID PMeet False emptyContext 0 0 Nothing Nothing Nothing
                 res = getRes (step env' ps emptyRefinements)
                 expectedResult = fmap (\i -> ProductState i i PMeet False emptyContext 0 0 Nothing Nothing Nothing) nodeX
@@ -765,19 +751,19 @@ spec = do
 
         prop "Poisoning for PJoin: step(PJoin, X, Conflict) == Conflict" $ \nodeX ->
             let nodes' = Map.fromList [(conflictID, AnyRigidNodeF (RTerminal SConflict)), (3, nodeX)]
-                env' = TransitionEnv nodes' registry PJoin pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry PJoin pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 3 conflictID PJoin False emptyContext 0 0 Nothing Nothing Nothing
             in getRes (step env' ps emptyRefinements) == AnyRigidNodeF (RTerminal SConflict)
 
         prop "Poisoning for PMeet: step(PMeet, X, Conflict) == Conflict" $ \nodeX ->
             let nodes' = Map.fromList [(conflictID, AnyRigidNodeF (RTerminal SConflict)), (3, nodeX)]
-                env' = TransitionEnv nodes' registry PMeet pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry PMeet pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 3 conflictID PMeet False emptyContext 0 0 Nothing Nothing Nothing
             in getRes (step env' ps emptyRefinements) == AnyRigidNodeF (RTerminal SConflict)
 
         prop "Zero for PMeet: step(PMeet, X, Bottom) == Bottom or Conflict (Safety Algebra)" $ \nodeX ->
             let nodes' = Map.fromList [(botID, AnyRigidNodeF (RTerminal SBottom)), (anyID, AnyRigidNodeF (RTerminal SAny)), (conflictID, AnyRigidNodeF (RTerminal SConflict)), (3, nodeX)]
-                env' = TransitionEnv nodes' registry PMeet pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry PMeet pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 3 botID PMeet False emptyContext 0 0 Nothing Nothing Nothing
                 res = getRes (step env' ps emptyRefinements)
                 expected = if isTop' nodes' emptyRefinements 0 3 || isNonnull' nodes' emptyRefinements 0 3 then AnyRigidNodeF (RTerminal SConflict) else AnyRigidNodeF (RTerminal SBottom)
@@ -786,22 +772,22 @@ spec = do
         prop "NullPtr Collapse: Reference(NullPtrTy) collapses to SBottom" $ \pol ->
             let node = AnyRigidNodeF (RReference (Ptr (TargetObject nullPtrTyID)) QUnspecified QNonOwned' (Quals False False))
                 nodes' = Map.fromList [(2, node), (nullPtrTyID, nodes Map.! nullPtrTyID)]
-                env' = TransitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 2 2 pol False emptyContext 0 0 Nothing Nothing Nothing
             in getRes (step env' ps emptyRefinements) == AnyRigidNodeF (RTerminal SBottom)
 
-        prop "Nominal Mismatch: step(pol, Nominal A, Nominal B) == Top if A /= B" $ \pol ->
+        prop "step(pol, Nominal A, Nominal B) == Conflict when A /= B" $ \pol ->
             let nodeA = AnyRigidNodeF (RObject (VNominal (dummyL' (TIdName "Point")) []) (Quals False False))
                 nodeB = AnyRigidNodeF (RObject (VNominal (dummyL' (TIdName "Callback")) []) (Quals False False))
                 nodes' = Map.fromList [(2, nodeA), (3, nodeB)]
-                env' = TransitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 2 3 pol False emptyContext 0 0 Nothing Nothing Nothing
             in getRes (step env' ps emptyRefinements) == AnyRigidNodeF (RTerminal SConflict)
 
         prop "Polarity Inversion: Function arguments flip polarity" $ \pol ->
             let nodeF = AnyRigidNodeF (RFunction [i32ID] RetVoid)
                 nodes' = Map.fromList [(1000, nodeF), (i32ID, nodes Map.! i32ID)]
-                env' = TransitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 1000 1000 pol False emptyContext 0 0 Nothing Nothing Nothing
                 (res, _, _) = step env' ps emptyRefinements
             in case res of
@@ -813,7 +799,7 @@ spec = do
             let nodeM = AnyRigidNodeF (RObject (VBuiltin S32Ty) (Quals False False))
                 nodeC = AnyRigidNodeF (RObject (VBuiltin S32Ty) (Quals True False))
                 nodes' = Map.fromList [(2, nodeM), (3, nodeC)]
-                env' = TransitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
+                env' = transitionEnv nodes' registry pol pathCtx emptyPath (botID, anyID, conflictID, botID) True True
                 ps = ProductState 2 3 pol False emptyContext 0 0 Nothing Nothing Nothing
                 (res, _, _) = step env' ps emptyRefinements
             in case res of
@@ -845,12 +831,11 @@ spec = do
 
             let (res, refs, _) = step te ps emptyRefinements
 
-            -- 1. Result should be the existential
             case res of
                 AnyRigidNodeF (RObject (VExistential _ _) _) -> return ()
                 _ -> expectationFailure $ "Expected Existential, got " ++ show res
 
-            -- 2. T1 and T2 must NOT be refined (unified)
+            -- T1 and T2 must not be unified.
             getRefinement (variableKey (teNodes te) 0 tid1) refs `shouldBe` Nothing
             getRefinement (variableKey (teNodes te) 0 tid2) refs `shouldBe` Nothing
 
@@ -887,9 +872,8 @@ spec = do
 
     describe "Bound Variable Isolation" $ do
         it "does not refine TIdDeBruijn variables (bound variables) in MappingRefinements" $ do
-            -- Bound variables must not be refined globally.
-            -- Joining a bound variable (DeBruijn 0) with a concrete type (i32)
-            -- should result in SAny and NO refinements.
+            -- Joining a bound variable (DeBruijn 0) with i32 should give SAny
+            -- without recording any refinement.
             let db0 = TIdDeBruijn 0
                 nodeV = AnyRigidNodeF (RObject (VVar db0 Nothing) (Quals False False))
                 idV = 300
@@ -898,10 +882,8 @@ spec = do
 
             let (res, refs, _) = step te ps emptyRefinements
 
-            -- 1. Result should be Top (Join of different categories/un-unified variables)
             res `shouldBe` AnyRigidNodeF (RTerminal SAny)
 
-            -- 2. MappingRefinements must remain empty
             mrRefinements refs `shouldBe` IntMap.empty
 
     describe "One-Way Inheritance (psOneWay)" $ do
@@ -916,8 +898,8 @@ spec = do
                 -- oneWay = True
                 ps = ProductState idL idR PMeet True emptyContext 0 0 Nothing Nothing Nothing
 
-            -- Meeting two variables with oneWay=True should NOT unify them.
-            -- It should return L and NOT refine R.
+            -- With oneWay=True, meeting two variables returns L without
+            -- unifying or refining R.
             let (res, refs, _) = step te ps emptyRefinements
 
             case res of

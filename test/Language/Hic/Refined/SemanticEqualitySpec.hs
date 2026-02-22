@@ -4,12 +4,9 @@
 
 module Language.Hic.Refined.SemanticEqualitySpec (spec) where
 
-import           Data.Map.Strict                       (Map)
-import qualified Data.Map.Strict                       as Map
 import qualified Language.Cimple                       as C
 import           Language.Hic.Refined.Arbitrary        ()
-import           Language.Hic.Refined.Context          (emptyContext,
-                                                        emptyRefinements)
+import           Language.Hic.Refined.Context          (emptyContext)
 import           Language.Hic.Refined.LatticeOp        (Polarity (..))
 import           Language.Hic.Refined.SemanticEquality
 import           Language.Hic.Refined.State
@@ -37,7 +34,7 @@ spec = do
             semEqStep @TemplateId ps psNodeL orig `shouldBe` True
 
     describe "semEqResult" $ do
-        prop "is reflexive (canonicalized)" $ \(node :: AnyRigidNodeF TemplateId ProductState) ->
+        prop "is reflexive (canonicalised)" $ \(node :: AnyRigidNodeF TemplateId ProductState) ->
             semEqResult node node
 
 dummyL' :: t -> C.Lexeme t

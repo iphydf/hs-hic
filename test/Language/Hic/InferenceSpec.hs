@@ -2,12 +2,11 @@
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns #-}
 module Language.Hic.InferenceSpec where
 
-import           Data.Fix                (Fix (..), unFix)
-import           Data.Text               (Text)
-import           Test.Hspec              (Spec, describe, it, shouldBe)
+import           Data.Fix               (Fix (..))
+import           Data.Text              (Text)
+import           Test.Hspec             (Spec, describe, it, shouldBe)
 
-import qualified Language.Cimple         as C
-import qualified Language.Cimple.Program as C
+import qualified Language.Cimple        as C
 import           Language.Hic.Ast
 import           Language.Hic.Inference
 

@@ -14,8 +14,9 @@ import qualified Language.Cimple            as C
 import           Language.Hic.Refined.State (ProductState (..))
 import           Language.Hic.Refined.Types
 
--- | Checks if a 'StepResult' matches an original node (by applying a selector to 'ProductState').
--- Assumes both nodes are in canonical form (sorted collections).
+-- | Check whether a step result matches an existing node after projecting each
+-- 'ProductState' with the selector. Sorts 'VSizeExpr' before comparing, and
+-- compares other lists positionally.
 semEqStep :: Eq tid => AnyRigidNodeF tid ProductState -> (ProductState -> Word32) -> AnyRigidNodeF tid Word32 -> Bool
 semEqStep (AnyRigidNodeF n1) selector (AnyRigidNodeF n2) =
     case (n1, n2) of
@@ -73,6 +74,6 @@ semEqStepRet r1 selector r2 = case (r1, r2) of
     (RetVoid, RetVoid)     -> True
     _                      -> False
 
--- | Checks if two 'StepResult's are semantically equal (canonicalizing order/duplicates).
+-- | Check whether two 'StepResult's are semantically equal.
 semEqResult :: Eq tid => AnyRigidNodeF tid ProductState -> AnyRigidNodeF tid ProductState -> Bool
-semEqResult = (==) -- Results are guaranteed canonical by 'step'
+semEqResult = (==) -- 'step' already returns canonical results

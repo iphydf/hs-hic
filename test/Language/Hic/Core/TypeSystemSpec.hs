@@ -11,6 +11,7 @@ import           Data.Fix                     (Fix (..))
 import           Data.Maybe                   (isJust)
 import qualified Data.Set                     as Set
 import qualified Language.Cimple              as C
+import qualified Language.Hic.Core.AstUtils   as AstUtils
 import           Language.Hic.Core.TypeSystem
 
 spec :: Spec
@@ -70,4 +71,18 @@ spec = do
             let loc = C.L (C.AlexPn 0 0 0) C.IdVar (TIdName "len")
             let ty = Sized (BuiltinType S32Ty) loc
             Qualified (normalizeQuals $ Set.singleton QConst) ty `shouldBe` Sized (Const (BuiltinType S32Ty)) loc
+
+    describe "AstUtils.parseInteger" $ do
+        it "parses decimal, hex, binary, and octal C integer literals" $ do
+            AstUtils.parseInteger "0" `shouldBe` Just 0
+            AstUtils.parseInteger "42u" `shouldBe` Just 42
+            AstUtils.parseInteger "-7" `shouldBe` Just (-7)
+            AstUtils.parseInteger "0xFF" `shouldBe` Just 255
+            AstUtils.parseInteger "0b1010" `shouldBe` Just 10
+            AstUtils.parseInteger "010" `shouldBe` Just 8
+            AstUtils.parseInteger "-010" `shouldBe` Just (-8)
+
+        it "rejects invalid octal and double-negated literals" $ do
+            AstUtils.parseInteger "08" `shouldBe` Nothing
+            AstUtils.parseInteger "--1" `shouldBe` Nothing
 

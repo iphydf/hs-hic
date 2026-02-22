@@ -1,0 +1,21 @@
+# Like c-toxcore's code, but without a line limit: an expected report is a
+# comment at the end of its line.
+BasedOnStyle: WebKit
+Language: Cpp
+ColumnLimit: 0
+CommentPragmas: '^ error:'
+ReflowComments: false
+PointerAlignment: Right
+AlignTrailingComments: false
+SpacesBeforeTrailingComments: 1
+AllowShortBlocksOnASingleLine: Never
+AllowShortFunctionsOnASingleLine: None
+IndentCaseLabels: true
+IndentGotoLabels: false
+SeparateDefinitionBlocks: Always
+KeepEmptyLinesAtTheStartOfBlocks: false
+MaxEmptyLinesToKeep: 1
+SortIncludes: Never
+Cpp11BracedListStyle: true
+SpaceBeforeCpp11BracedList: false
+AttributeMacros: ['_Nonnull', '_Nullable']

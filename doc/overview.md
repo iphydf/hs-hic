@@ -1,75 +1,49 @@
-# Hic Design Principles
+# Hic Overview
 
-Hic is designed to provide a semantic bridge between low-level C code and
-high-level language features (similar to Rust, Haskell, or C++). It treats C as
-a "high-level assembly" and attempts to reconstruct the original programmer's
-intent.
+Hic loads an entire Cimple program (all headers and `.c` files) at once and runs two layers of processing. First, it can lift common C patterns into higher-level AST nodes and lower them back. Second, it runs static analysis using one of three selectable checkers.
 
-## 1. Reversibility
+## Whole-program loading
 
-The most critical constraint of Hic is **strict reversibility**.
-`lower(infer(source)) == source`.
+C compilers inspect one translation unit at a time. We parse every input file into a single `Language.Cimple.Program` instead. That gives both the lifting passes and the static analysers access to struct layouts, typedefs, call graphs, callee summaries, and cross-file contracts without repeating internal invariants in headers.
 
--   Any high-level construct must contain enough metadata to reconstruct the
-    original C AST exactly (ignoring source locations).
--   If a pattern is ambiguous and cannot be lowered back to the *exact* same
-    original AST, Hic must either:
-    1.  Produce a diagnostic error.
-    2.  Fall back to a standard `CimpleNode` wrapper.
+## Static analysis
 
-## 2. Global Semantic Inference
+You can select one of three solvers in `hic-check` with `--solver`.
 
-While C is traditionally processed file-by-file, Hic processes the entire
-`C.Program` at once. This allows heuristics to:
+### Refined (`--solver refined`, default)
 
--   Trace `typedef` chains.
--   Understand struct field layouts across headers.
--   Identify ownership transfer patterns based on function naming conventions
-    and types.
+The refined checker runs a global `Word32`-indexed type-constraint solver (`Language.Hic.Refined.Solver`) along with companion whole-program analyses.
 
-## 3. Supported Intent Structures
+- `BufferSize` checks buffer bounds, pointer arithmetic, signed overflow, division, shifts, integer conversions, assertions, and callee preconditions.
+- `Nullability` runs CFG dataflow for nullability and unset pointers or locals.
+- `Lifetimes` checks use-after-free, dangling pointers, escaping locals, shared-object holders, intrusive lists and queues, counted arrays, and reference-counted owners.
+- `Unions` checks pointer-bearing tagged unions flow-sensitively.
+- `ObjectTypes` checks `void *` callback and userdata types.
+- `Platform` enforces OS-layer isolation and bans unsafe libc calls, and `Desugar` reports macros it could not expand.
 
-Hic currently identifies or is planned to identify the following constructs:
+See [doc/model/safety.md](model/safety.md) and [doc/model/trust.md](model/trust.md) for the exact rules and assumptions.
 
-### Control Flow & Safety
+### Ordered (`--solver ordered`) and simple (`--solver simple`)
 
--   **`Scoped`**: Reconstructs scoped resource management. It identifies
-    allocation/initialization followed by a mandatory label-based cleanup block
-    (the `goto CLEANUP` pattern).
--   **`Raise`**: Identifies error propagation logic, such as setting an
-    out-parameter error variable and returning a sentinel value (e.g., `-1`,
-    `nullptr`, or `false`).
+`ordered` runs a 7-phase pipeline (`Phase` in `Language.Hic`) over call-graph SCCs. It classifies array usage, discovers structural invariants, runs CFG nullability, generates constraints, and solves them with eager unification (using `TypeSystem.Core.GraphSolver` for cyclic bindings). `simple` runs the older 4-pass global constraint solver in `Language.Hic.TypeSystem.Standard`. See [doc/engine/pipeline.md](engine/pipeline.md).
 
-### Data & Iteration
+## AST lifting and lowering
 
--   **`ForEach`**: Lifts standard index-based `for` loops into functional-style
-    iterations over collections.
--   **`Find` / `Index`**: Reconstructs search logic returning elements or
-    indices.
--   **`Any` / `All`**: Lifts loops that verify predicates across collections.
--   **`IterationElement` / `IterationIndex`**: Semantic representation of
-    collection access within a loop.
+`Language.Hic.Inference.Engine` runs a fixed 3-pass loop over four `Feature` passes (`TaggedUnion`, `Scoped`, `Raise`, and `Iteration`). It uses the Phase 1 `TypeSystem` and a whole-program `Context` holding enums, unions, typedefs, and discovered tagged unions.
 
-### Protocols & State
+### Reversibility
 
--   **`Transition`**: Within a `switch`-based state machine, identifies
-    assignment to a state variable as a first-class state transition.
--   **`TaggedUnion`**: Reconstructs sum types from a struct containing an enum
-    tag and a union of data variants.
+Every lifted node stores enough of the original Cimple AST to lower back through `Language.Hic.Inference.lower` and `Program.toCimple`. `hic-check` checks round-trip equality after stripping source positions and flattening `C.Group` nodes in one pass (`comparable`, equivalent to `C.removeSloc . C.elideGroups`), because `Scoped`, `Raise`, `TaggedUnionConstruct`, and `Find` lower to `C.Group`.
 
-### Patterns
+`TaggedUnion.hs` doesn't lift a `switch` that puts `default:` before a `case:`, because `Match` lowers `default` at the end.
 
--   **`Match`**: Reconstructs pattern matching over a `TaggedUnion`. It verifies
-    that member access is safely guarded by the corresponding tag value and
-    enforces strict control flow (mandatory `break` or `return` at the end of
-    each branch).
--   **`TaggedUnionGet`**: Lifts ternary expressions that safely extract a union
-    member into a type-safe getter.
--   **`TaggedUnionGetTag`**: Lifts simple getter functions that return the tag
-    of a sum type.
--   **`TaggedUnionMemberAccess`**: Reconstructs high-level semantic access to a
-    union member (rendered as `obj.member`), hiding the internal union field
-    layout.
--   **`TaggedUnionConstruct`**: Represents the atomic initialization of a sum
-    type. It is inferred from either C compound literals or coalesced from
-    sequential assignments to the tag and a corresponding union member.
+### Implemented `HicNode` constructs
+
+The 12 lifted constructs in `src/Language/Hic/Ast.hs` fall into four groups:
+
+- Control flow: `Scoped` wraps a `CompoundStmt` that starts with an initialised `VarDeclStmt`, ends with a `Label` (e.g. `CLEANUP: free(x);`), and has at least one `goto` to that label in between. `Raise` pairs an assignment with an immediately following `return err;` where `err` is `1`, `-1`, `nullptr`, or `false`.
+- Iteration: `ForEach` lifts a `for` loop stepped by `++i` or `i += 1` over one or more stable container expressions `c[i]`, as long as the body doesn't assign to `i`. `Find` lifts a `for` loop with a single `if (pred) then_` (no `else`) where `pred` indexes `c[i]`, paired with the next statement if there is one. Inside those loops, `IterationElement` and `IterationIndex` mark element and index uses.
+- Tagged unions: `TaggedUnion` matches a two-field `struct` containing a known `enum` tag field followed by a known `union` field. `Match` lifts a `switch` on that tag field when every case ends in `break` or `return`, and `TaggedUnionMemberAccess` lifts matching `obj->data.member` or `obj.data.member` accesses inside a `Match` arm.
+- Tagged-union helpers: `TaggedUnionGet` lifts a function consisting of `return obj->tag == val ? obj->data.member : else;` (or `.` access), `TaggedUnionGetTag` lifts `return obj->field;` (or `.` access), and `TaggedUnionConstruct` coalesces consecutive tag and member assignments (`obj.tag = val; obj.data.member = data;`) when `val` matches `member`.
+
+`Ast.hs` also defines a `Transition` constructor that we neither lift nor lower (`lowerHic` fails with `error` on it). See [doc/engine/inference.md](engine/inference.md) for details.

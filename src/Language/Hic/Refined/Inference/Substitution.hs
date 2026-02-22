@@ -13,6 +13,7 @@ module Language.Hic.Refined.Inference.Substitution
     , collectRefinableVars
     , refreshInstance
     , refreshSignature
+    , ownSignature
     , register
     ) where
 
@@ -22,18 +23,15 @@ import           Data.Hashable                        (hash)
 import qualified Data.IntMap.Strict                   as IntMap
 import           Data.Map.Strict                      (Map)
 import qualified Data.Map.Strict                      as Map
-import           Data.Maybe                           (fromMaybe)
 import           Data.Set                             (Set)
 import qualified Data.Set                             as Set
 import           Data.Text                            (Text)
 import           Data.Word                            (Word32)
 
 import           Language.Cimple                      (Lexeme)
-import           Language.Hic.Refined.Context
 import           Language.Hic.Refined.Inference.Types
 import           Language.Hic.Refined.Inference.Utils
 import           Language.Hic.Refined.PathContext
-import           Language.Hic.Refined.State
 import           Language.Hic.Refined.Transition
 import           Language.Hic.Refined.Types
 
@@ -67,9 +65,9 @@ substitute lookupFunc nid = do
         Just res -> return res
         Nothing -> do
             -- Pre-insert the original ID to terminate recursion.
-            -- If we find it again, we haven't finished substituting it yet,
-            -- but returning the ID itself is safe as it represents a fixed point
-            -- for Equi-recursive types when no substitution is triggered deeper.
+            -- If we encounter the ID again before finishing substitution,
+            -- returning the original ID is safe because it forms a fixed point
+            -- for equi-recursive types when no deeper substitution occurs.
             modify $ \s -> s { tsSubstCache = Map.insert nid nid (tsSubstCache s) }
 
             res <- case Map.lookup nid (tsNodes st) of
@@ -130,10 +128,13 @@ substituteReturnType lookupFunc = \case
     RetVal v -> RetVal <$> substitute lookupFunc v
     RetVoid -> return RetVoid
 
+-- | Collect refinable type variables belonging to a value's own storage.
+-- Does not recurse through pointers to nominal types, since a pointed-to
+-- struct or union is a separate object with its own parameter instance (read
+-- as skolems of that instance).
 collectRefinableVars :: Word32 -> State TranslatorState (Set TemplateId)
 collectRefinableVars nid = do
     modify $ \s -> s { tsSubstCache = Map.empty }
-    -- Clear substitution cache to avoid stale results. Visited nodes are tracked via local state.
     collectRefinableVars' Set.empty nid
 
 collectRefinableVars' :: Set Word32 -> Word32 -> State TranslatorState (Set TemplateId)
@@ -145,6 +146,11 @@ collectRefinableVars' visited nid
             Just (AnyRigidNodeF n) -> foldMapVar (Set.insert nid visited) n
             Nothing                -> return Set.empty
   where
+    pointee vset o = do
+        st <- get
+        case Map.lookup o (tsNodes st) of
+            Just (AnyRigidNodeF (RObject VNominal{} _)) -> return Set.empty
+            _                                           -> collectRefinableVars' vset o
     foldMapVar :: Set Word32 -> RigidNodeF k TemplateId Word32 -> State TranslatorState (Set TemplateId)
     foldMapVar vset = \case
         RObject s _ -> case s of
@@ -159,7 +165,7 @@ collectRefinableVars' visited nid
             _ -> return Set.empty
         RReference r _ _ _ -> case r of
             Ptr t -> case t of
-                TargetObject o -> collectRefinableVars' vset o
+                TargetObject o -> pointee vset o
                 TargetFunction args ret -> do
                     as <- mapM (collectRefinableVars' vset) args
                     rs <- case ret of { RetVal v -> collectRefinableVars' vset v; RetVoid -> return Set.empty }
@@ -185,6 +191,24 @@ refreshVars mkTid vars = do
         return (tid, nodeId)
         ) [0..length vars - 1] vars
 
+-- | Assign fresh local type variables to global template parameters referenced
+-- by a function signature. Global analysis numbers definition parameters from
+-- 0. Without fresh variables, signatures referencing a typedef parameter (like
+-- a callback @void *@) would share a variable across functions. A @void *@
+-- written directly in the signature already has a local variable.
+ownSignature :: Word32 -> State TranslatorState Word32
+ownSignature nid = do
+    vars <- Set.filter isGlobal <$> collectRefinableVars nid
+    if Set.null vars then return nid
+    else do
+        freshMap <- refreshVars (\nextId i -> TIdParam PLocal (nextId + i) (Just "T")) (Set.toList vars)
+        modify $ \s -> s { tsSubstCache = Map.empty }
+        substitute (return . (`Map.lookup` freshMap)) nid
+  where
+    isGlobal = \case
+        TIdParam PGlobal _ _ -> True
+        _                    -> False
+
 refreshInstance :: Maybe (Lexeme Text) -> Word32 -> State TranslatorState Word32
 refreshInstance loc nid = do
     vars <- collectRefinableVars nid
@@ -207,6 +231,7 @@ refreshInstance loc nid = do
             let node = AnyRigidNodeF (RObject (VVar tid Nothing) (Quals False False))
             modify (addNode freshId node)
             modify (addConstraint loc (PathContext Map.empty Map.empty) freshId nid')
+            modify $ \s -> s { tsDefinitions = Map.insert freshId nid' (tsDefinitions s) }
             return freshId
 
 
@@ -219,7 +244,7 @@ refreshSignature params ret = do
     else do
         st <- get
         let varList = Set.toList vars
-        let varToNode = Map.fromList [ (tid, nid) | (nid, AnyRigidNodeF (RObject (VVar tid _) _)) <- Map.toList (tsNodes st), tid `Set.member` vars ]
+        let varToNode = Map.restrictKeys (tsVarNodes st) vars
 
         let h = fromIntegral (hash allIds)
         freshMap <- refreshVars (\nextId i -> TIdSkolem h h (nextId + i)) varList

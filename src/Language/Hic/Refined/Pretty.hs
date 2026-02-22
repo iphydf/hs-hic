@@ -8,14 +8,10 @@ module Language.Hic.Refined.Pretty
     , ppAnyRefinedType
     ) where
 
-import           Data.IntMap.Strict            (IntMap)
 import qualified Data.IntMap.Strict            as IntMap
-import           Data.Map.Strict               (Map)
-import qualified Data.Map.Strict               as Map
 import           Data.Maybe                    (fromMaybe)
-import           Data.Text                     (Text)
 import qualified Data.Text                     as T
-import           Language.Cimple               (Lexeme (..), lexemeText)
+import           Language.Cimple               (lexemeText)
 import           Language.Hic.Refined.Types
 import           Prettyprinter
 import           Prettyprinter.Render.Terminal (AnsiStyle, Color (..), bold,
@@ -70,10 +66,12 @@ ppObjectStructure pp = \case
     VBuiltin std -> ppStdType std
     VSingleton std v -> ppStdType std <> "=" <> literalStyle (pretty v)
     VNominal l params ->
-        let name = T.pack $ show $ lexemeText l
+        let name = case lexemeText l of
+                TIdName t -> t
+                tid       -> T.pack (show tid)
             prefix = if "struct " `T.isPrefixOf` name || "union " `T.isPrefixOf` name then mempty else keywordStyle "struct" <+> mempty
-        in prefix <> typeStyle (pretty name) <> if null params then mempty else angles (hsep $ punctuate comma $ map pp params)
-    VEnum l -> keywordStyle "enum" <+> typeStyle (pretty $ show $ lexemeText l)
+        in prefix <> typeStyle (ppTemplateId (lexemeText l)) <> if null params then mempty else angles (hsep $ punctuate comma $ map pp params)
+    VEnum l -> keywordStyle "enum" <+> typeStyle (ppTemplateId (lexemeText l))
     VVar tid idx -> ppTemplateId tid <> maybe mempty (brackets . ppIndex) idx
     VExistential tids body -> "∃" <> hsep (map ppTemplateId tids) <> "." <+> pp body
     VVariant m -> "Refined Union" <+> braces (hsep $ punctuate comma $ map ppCase $ IntMap.toList m)

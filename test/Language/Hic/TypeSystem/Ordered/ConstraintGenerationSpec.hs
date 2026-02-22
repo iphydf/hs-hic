@@ -6,16 +6,13 @@
 {-# LANGUAGE PatternSynonyms   #-}
 module Language.Hic.TypeSystem.Ordered.ConstraintGenerationSpec (spec) where
 
-import           Data.Fix                                             (Fix (..),
-                                                                       foldFix)
-import           Data.Map.Strict                                      (Map)
+import           Data.Fix                                             (foldFix)
 import qualified Data.Map.Strict                                      as Map
 import           Data.Text                                            (Text)
 import qualified Language.Cimple                                      as C
 import qualified Language.Cimple.Program                              as Program
 import           Language.Hic.TestUtils                               (mustParse)
-import           Language.Hic.TypeSystem.Core.Base                    (Phase (..),
-                                                                       TypeInfo,
+import           Language.Hic.TypeSystem.Core.Base                    (TypeInfo,
                                                                        pattern BuiltinType,
                                                                        pattern Pointer,
                                                                        pattern Singleton,
@@ -46,7 +43,7 @@ spec = do
         let res = runCG prog
 
         -- In 'f', the assignment 'r->h[0] = p' should use an indexed template
-        -- because even if 'h' is mixed-access, literal access [0] can be specialized.
+        -- because even if 'h' is mixed-access, literal access [0] can be specialised.
         case Map.lookup "f" (cgrConstraints res) of
             Just constrs -> do
                 -- We expect a Subtype constraint where the expected type is indexed
@@ -73,7 +70,7 @@ spec = do
                 filter isIndexed constrs `shouldSatisfy` \cs -> length cs >= 2
             _ -> expectationFailure "Expected constraints for function 'f'"
 
-    it "generates MemberAccess constraints" $ do
+    it "generates HasMember constraints" $ do
         prog <- mustParse
             [ "struct My_Struct { int x; };"
             , "void f(struct My_Struct *s) { s->x = 1; }"
@@ -207,7 +204,7 @@ spec = do
                 any isIntAssignment constrs `shouldBe` True
             _ -> expectationFailure "Expected constraints for f"
 
-    it "generates detailed field-by-field constraints for struct initializers" $ do
+    it "generates field-by-field constraints for struct initialisers" $ do
         prog <- mustParse
             [ "struct My_Struct { int x; float y; };"
             , "void f() { struct My_Struct s = { 1, 1.0f }; }"
@@ -232,7 +229,7 @@ spec = do
                 any isIdxSubtype constrs `shouldBe` True
             _ -> expectationFailure "Expected constraints for f"
 
-    it "performs recursive de-voidification on structs" $ do
+    it "turns a void* struct field into a template in hotspot analysis" $ do
         prog <- mustParse
             [ "struct My_Struct { void *ptr; };"
             , "void f(struct My_Struct *s) { /* hotspots should ensure `ptr` is a template */ }"
@@ -288,6 +285,7 @@ spec = do
             Just constrs -> do
                 -- We expect a constraint between the <int> result and y (int)
                 -- and ideally between x (float) and the cast target (int)
+                -- and ideally between x (float) and the cast target (int).
                 let isCastConstraint (Subtype (BuiltinType TS.F32Ty) (BuiltinType TS.S32Ty) _ _ _) = True
                     isCastConstraint _ = False
                 any isCastConstraint constrs `shouldBe` True
@@ -303,7 +301,7 @@ spec = do
                 any isUnsupported constrs `shouldBe` False
             _ -> expectationFailure "Expected constraints for f"
 
-    it "generates constraints for union initializers" $ do
+    it "generates constraints for union initialisers" $ do
         prog <- mustParse
             [ "union My_Union { int x; float y; };"
             , "void f() { union My_Union u = { 1 }; }"
@@ -311,7 +309,7 @@ spec = do
         let res = runCG prog
         case Map.lookup "f" (cgrConstraints res) of
             Just constrs -> do
-                -- Union initializer should constrain the first member (int)
+                -- Union initialiser should constrain the first member (int)
                 let isIntInit (Subtype (Singleton TS.S32Ty 1) (BuiltinType TS.S32Ty) _ _ _) = True
                     isIntInit _ = False
                 any isIntInit constrs `shouldBe` True
@@ -433,7 +431,7 @@ spec = do
                 any isDeallocCall constrs `shouldBe` True
             _ -> expectationFailure "Expected constraints for tox_memory_free"
 
-    it "generates Pointer constraints for dereferences" $ do
+    it "generates a Subtype constraint to Pointer for dereferences" $ do
         prog <- mustParse ["void f(int x) { *x = 1; }"]
         let res = runCG prog
         case Map.lookup "f" (cgrConstraints res) of

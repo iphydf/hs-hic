@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -e
 
-# Run the hic-check tool on toxcore files with necessary include paths.
-# We need to find all .c and .h files in toxcore and its subdirectories,
-# and also include defines.h from toxencryptsave.
+# Runs hic-check on toxcore headers, the given .c files (or all toxcore .c
+# files) and toxencryptsave/defines.h.
 
 ulimit -v 4000000
 
@@ -15,12 +14,26 @@ DEFINES_H=$(realpath "$WORKSPACE_ROOT/c-toxcore/toxencryptsave/defines.h")
 
 SOURCES=()
 FLAGS=()
-for arg in "$@"; do
-    if [[ "$arg" == *.c ]]; then
-        SOURCES+=("$(realpath "$arg")")
-    else
-        FLAGS+=("$arg")
-    fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --allow-casts|--called-outside|--dump-json|--stop-after|--max-errors|--solver|--cost-report)
+            FLAGS+=("$1")
+            if [ $# -ge 2 ]; then
+                FLAGS+=("$2")
+                shift
+            fi
+            ;;
+        -*)
+            FLAGS+=("$1")
+            ;;
+        *.c)
+            SOURCES+=("$(realpath "$1")")
+            ;;
+        *)
+            FLAGS+=("$1")
+            ;;
+    esac
+    shift
 done
 
 if [ ${#SOURCES[@]} -eq 0 ]; then

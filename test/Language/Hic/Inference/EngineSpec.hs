@@ -8,24 +8,27 @@ module Language.Hic.Inference.EngineSpec
     , spec
     ) where
 
-import           Data.Fix                      (Fix (..))
-import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
-import           Data.Maybe                    (fromMaybe)
 import           Data.Text                     (Text)
 import qualified Data.Text                     as T
 import           GHC.Stack                     (HasCallStack)
-import           Test.Hspec                    (Spec, describe, it, shouldBe,
+import           Test.Hspec                    (Spec, it, shouldBe,
                                                 shouldContain)
 
-import qualified Language.Cimple               as C
-import qualified Language.Cimple.IO            as C
-import qualified Language.Cimple.Program       as C
-import           Language.Hic.Ast              as H
-import           Language.Hic.Inference        (lower)
-import           Language.Hic.Inference.Engine (inferProgram)
-import           Language.Hic.Pretty           (showNodePlain)
-import           Language.Hic.TestUtils        (mustParse, mustParseNodes)
+import qualified Language.Cimple                                 as C
+import qualified Language.Cimple.Program                         as Program
+import           Language.Hic.Inference                          (lower)
+import           Language.Hic.Inference.Engine                   (inferProgram)
+import           Language.Hic.Inference.Program                  (fromCimple,
+                                                                  fromCimpleWith,
+                                                                  progAsts,
+                                                                  progDiagnostics,
+                                                                  toCimple)
+import           Language.Hic.Pretty                             (showNodePlain)
+import           Language.Hic.TestUtils                          (mustParse,
+                                                                  mustParseNodes)
+import           Language.Hic.TypeSystem.Ordered.HotspotAnalysis (garTypeSystem,
+                                                                  runGlobalStructuralAnalysis)
 
 checkInference :: HasCallStack => [Text] -> [Text] -> Spec
 checkInference input expectedHic = checkRefactoring input expectedHic input
@@ -83,4 +86,29 @@ spec = do
         printed `shouldContain` "TOX_EVENT_FRIEND_MESSAGE => {"
         printed `shouldContain` "handle_message(i.friend_message);"
 
--- end of tests
+        -- Round-trip back to Cimple via Program.fromCimple / toCimple must be lossless
+        let hicProg = fromCimple prog
+        progDiagnostics hicProg `shouldBe` []
+        let normalize = map (C.removeSloc . C.elideGroups)
+        map (\(f, ns) -> (f, normalize ns)) (Program.toList (toCimple hicProg))
+            `shouldBe` map (\(f, ns) -> (f, normalize ns)) (Program.toList prog)
+
+    it "fromCimpleWith matches fromCimple when reusing a precomputed TypeSystem" $ do
+        prog <- mustParse
+            [ "typedef enum Tox_Event_Type { TOX_EVENT_FRIEND_MESSAGE } Tox_Event_Type;"
+            , "typedef union Tox_Event_Data { struct Tox_Event_Friend_Message *friend_message; } Tox_Event_Data;"
+            , "struct Tox_Event { Tox_Event_Type type; Tox_Event_Data data; };"
+            , "void f(struct Tox_Event event) {"
+            , "    switch (event.type) {"
+            , "        case TOX_EVENT_FRIEND_MESSAGE: {"
+            , "            handle_message(event.data.friend_message);"
+            , "            break;"
+            , "        }"
+            , "    }"
+            , "}"
+            ]
+        let ts = garTypeSystem (runGlobalStructuralAnalysis prog)
+            p1 = fromCimple prog
+            p2 = fromCimpleWith ts prog
+        progDiagnostics p2 `shouldBe` progDiagnostics p1
+        progAsts p2 `shouldBe` progAsts p1

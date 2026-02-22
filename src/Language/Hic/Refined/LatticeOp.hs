@@ -11,9 +11,9 @@ module Language.Hic.Refined.LatticeOp
 import           Data.Aeson   (ToJSON)
 import           GHC.Generics (Generic)
 
--- | Polarity of the lattice operation.
--- PJoin: Least Upper Bound (Union / Generalization)
--- PMeet: Greatest Lower Bound (Intersection / Refinement)
+-- | Polarity of a lattice operation.
+-- 'PJoin' is least upper bound (union / generalisation);
+-- 'PMeet' is greatest lower bound (intersection / refinement).
 data Polarity = PJoin | PMeet
     deriving (Show, Eq, Ord, Generic, Bounded, Enum)
 
@@ -23,8 +23,8 @@ instance ToJSON Polarity
 data Variance = Covariant | Contravariant | Invariant
     deriving (Show, Eq, Ord, Generic, Bounded, Enum)
 
--- | Flips the polarity based on variance.
--- Used when traversing contravariant positions (function arguments).
+-- | Apply parameter variance to a polarity (e.g. flipping it for contravariant
+-- function arguments).
 applyVariance :: Variance -> Polarity -> Polarity
 applyVariance Covariant p     = p
 applyVariance Invariant _     = PMeet -- Invariance always forces refinement

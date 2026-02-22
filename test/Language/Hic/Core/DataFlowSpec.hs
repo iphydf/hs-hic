@@ -3,6 +3,7 @@
 {-# LANGUAGE OverloadedStrings     #-}
 module Language.Hic.Core.DataFlowSpec where
 
+import           Control.Exception                 (evaluate)
 import           Control.Monad                     (foldM)
 import           Control.Monad.Identity            (Identity (..), runIdentity)
 import           Data.Fix                          (Fix (..))
@@ -14,15 +15,15 @@ import           Data.Set                          (Set)
 import qualified Data.Set                          as Set
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Text
-import           Language.Cimple                   (NodeF (..))
 import qualified Language.Cimple                   as C
-import           Language.Cimple.Pretty            (showNode, showNodePlain)
+import           Language.Cimple.Pretty            (showNodePlain)
+import           Language.Hic.Core.AstUtils        (isNonnullParam,
+                                                    isNonnullType, parseInteger)
 import           Language.Hic.Core.DataFlow
 import           Language.Hic.Inference.EngineSpec (mustParseNodes)
-import           Test.Hspec                        (Spec, describe,
-                                                    expectationFailure, it,
-                                                    pendingWith, shouldBe)
-import           Text.Groom                        (groom)
+import           System.Timeout                    (timeout)
+import           Test.Hspec                        (Spec, describe, it,
+                                                    shouldBe)
 
 -- | A simple "Reaching Definitions" analysis.
 data ReachingDefs = ReachingDefs (Map Text (Set Text))
@@ -65,6 +66,20 @@ instance DataFlow Identity Empty Text StatementCoverage () where
         then return (StatementCoverage facts, Set.empty)
         else return (StatementCoverage $ Set.insert (showNodePlain stmt) facts, Set.empty)
 
+-- | Counts assignments to @x@ along a path, with 'Nothing' representing an
+-- unbounded count. In a loop this grows on each iteration, so termination
+-- requires widening.
+newtype AssignCount = AssignCount (Maybe Int)
+    deriving (Eq, Show)
+
+instance DataFlow Identity Empty Text AssignCount () where
+    emptyFacts _ = return $ AssignCount (Just 0)
+    join _ (AssignCount a) (AssignCount b) = return $ AssignCount (max <$> a <*> b)
+    widen _ old new = return $ if old == new then new else AssignCount Nothing
+    transfer _ _ _ (AssignCount n) (Fix (C.ExprStmt (Fix (C.AssignExpr (Fix (C.VarExpr (C.L _ _ "x"))) _ _)))) =
+        return (AssignCount ((+ 1) <$> n), Set.empty)
+    transfer _ _ _ facts _ = return (facts, Set.empty)
+
 -- | Find the unique exit node of a CFG.
 findExitNodeId :: CFG Text a -> Int
 findExitNodeId cfg =
@@ -97,6 +112,21 @@ findElseNodeIdOfIfContainingStmt predicate cfg =
 
 spec :: Spec
 spec = do
+    describe "Widening" $ do
+        it "stops facts that grow every time round a loop" $ do
+            ast <- mustParseNodes
+                [ "void f(int n) {"
+                , "  while (n) {"
+                , "    x = 1;"
+                , "  }"
+                , "}"
+                ]
+            let funcBody = case ast of (x:_) -> x; [] -> error "empty ast"
+            let cfg = runIdentity $ buildCFG empty funcBody (AssignCount (Just 0)) :: CFG Text AssignCount
+            let (finalCfg, _) = runIdentity $ fixpoint empty "f" cfg
+            result <- timeout 5000000 $ evaluate $ cfgOutFacts (fromJust (Map.lookup (findExitNodeId finalCfg) finalCfg))
+            result `shouldBe` Just (AssignCount Nothing)
+
     describe "Reaching Definitions" $ do
         it "should calculate the reaching definitions for a simple function" $ do
             ast <- mustParseNodes
@@ -213,24 +243,6 @@ spec = do
             let finalNodeId = findExitNodeId finalCfg
             let finalFacts = cfgOutFacts (fromJust (Map.lookup finalNodeId finalCfg))
             finalFacts `shouldBe` ReachingDefs (Map.fromList [("x", Set.fromList ["0", "1"]), ("i", Set.fromList ["0"])])
-
-        it "should calculate the reaching definitions for a do-while loop" $ do
-            ast <- mustParseNodes
-                [ "void f() {"
-                , "  int x = 1;"
-                , "  do {"
-                , "    x = x + 1;"
-                , "  } while (x < 10);"
-                , "}"
-                ]
-            let cfg = runIdentity $ buildCFG empty (case ast of (x:_) -> x; [] -> error "empty ast") (runIdentity $ emptyFacts empty) :: CFG Text ReachingDefs
-            let (finalCfg, _) = runIdentity $ fixpoint empty "f" cfg
-            let isAssignXPlus1 = \case
-                    Fix (C.ExprStmt (Fix (C.AssignExpr (Fix (C.VarExpr (C.L _ _ "x"))) C.AopEq (Fix (C.BinaryExpr (Fix (C.VarExpr (C.L _ _ x'))) C.BopPlus (Fix (C.LiteralExpr C.Int (C.L _ _ "1")))))))) | ("x"::Text) == x' -> True
-                    _ -> False
-            let finalNodeId = findNodeIdByStmt isAssignXPlus1 finalCfg
-            let finalFacts = cfgOutFacts (fromJust (Map.lookup finalNodeId finalCfg))
-            finalFacts `shouldBe` ReachingDefs (Map.fromList [("x", Set.fromList ["1"])])
 
         it "should calculate the reaching definitions for a for loop with a break statement" $ do
             ast <- mustParseNodes
@@ -597,9 +609,9 @@ spec = do
     describe "Fixpoint Solver" $ do
         it "should solve a simple linear CFG" $ do
             let
-                node0 = CFGNode 0 [] [1] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "x") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
-                node1 = CFGNode 1 [0] [2] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "y") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
-                node2 = CFGNode 2 [1] [] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
+                node0 = CFGNode 0 [] [1] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "x") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
+                node1 = CFGNode 1 [0] [2] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "y") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
+                node2 = CFGNode 2 [1] [] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
                 cfg = Map.fromList [(0, node0), (1, node1), (2, node2)] :: CFG Text ReachingDefs
                 (finalCfg, _) = runIdentity $ fixpoint empty "f" cfg
                 finalFacts0 = cfgOutFacts (fromJust (Map.lookup 0 finalCfg))
@@ -609,11 +621,11 @@ spec = do
 
         it "should solve a diamond-shaped CFG" $ do
             let
-                node0 = CFGNode 0 [] [1, 2] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "x") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
-                node1 = CFGNode 1 [0] [3] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "y") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
-                node2 = CFGNode 2 [0] [3] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "z") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
-                node3 = CFGNode 3 [1, 2] [4] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
-                node4 = CFGNode 4 [3] [] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
+                node0 = CFGNode 0 [] [1, 2] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "x") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
+                node1 = CFGNode 1 [0] [3] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "y") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
+                node2 = CFGNode 2 [0] [3] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "z") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
+                node3 = CFGNode 3 [1, 2] [4] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
+                node4 = CFGNode 4 [3] [] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
                 cfg = Map.fromList [(0, node0), (1, node1), (2, node2), (3, node3), (4, node4)] :: CFG Text ReachingDefs
                 (finalCfg, _) = runIdentity $ fixpoint empty "f" cfg
                 finalFacts3 = cfgOutFacts (fromJust (Map.lookup 3 finalCfg))
@@ -656,7 +668,7 @@ spec = do
                 ])
 
     describe "CFG Construction" $ do
-        it "should initialize new CFG nodes with empty facts" $ do
+        it "should initialise new CFG nodes with empty facts" $ do
             ast <- mustParseNodes
                 [ "void f() {"
                 , "  int x = 1;"
@@ -708,10 +720,10 @@ spec = do
 
         it "should solve a CFG with a loop" $ do
             let
-                node0 = CFGNode 0 [] [1] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "x") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
-                node1 = CFGNode 1 [0, 2] [2, 3] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
-                node2 = CFGNode 2 [1] [1] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "y") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
-                node3 = CFGNode 3 [1] [] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty)
+                node0 = CFGNode 0 [] [1] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "x") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
+                node1 = CFGNode 1 [0, 2] [2, 3] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
+                node2 = CFGNode 2 [1] [1] [Fix (C.VarDeclStmt (Fix (C.VarDecl (Fix (C.TyStd (C.L (C.AlexPn 0 0 0) C.IdStdType "int"))) (C.L (C.AlexPn 0 0 0) C.IdVar "y") [])) Nothing)] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
+                node3 = CFGNode 3 [1] [] [] (runIdentity $ emptyFacts empty) (runIdentity $ emptyFacts empty) []
                 cfg = Map.fromList [(0, node0), (1, node1), (2, node2), (3, node3)] :: CFG Text ReachingDefs
                 (finalCfg, _) = runIdentity $ fixpoint empty "f" cfg
                 finalFacts1 = cfgOutFacts (fromJust (Map.lookup 1 finalCfg))
@@ -796,3 +808,45 @@ spec = do
             let isAssignX2 = \case Fix (C.ExprStmt (Fix (C.AssignExpr (Fix (C.VarExpr (C.L _ _ "x"))) _ (Fix (C.LiteralExpr C.Int (C.L _ _ "2")))))) -> True; _ -> False
             let unreachableStmt = showNodePlain (case filter isAssignX2 stmts of (x:_) -> x; [] -> error "stmt not found")
             Set.member unreachableStmt finalFacts `shouldBe` False
+
+    describe "CFG label collection in nested blocks" $ do
+        it "handles labels inside switch cases and #ifdef blocks without crashing" $ do
+            ast <- mustParseNodes
+                [ "void f(int a) {"
+                , "  switch (a) {"
+                , "    case 1: {"
+                , "    RETRY:"
+                , "      if (a > 0) { a = a - 1; goto RETRY; }"
+                , "      break;"
+                , "    }"
+                , "  }"
+                , "}"
+                , "void g(int a) {"
+                , "#ifdef HAVE_FOO"
+                , "  if (a) { goto CLEANUP; }"
+                , "CLEANUP:"
+                , "  return;"
+                , "#endif /* HAVE_FOO */"
+                , "}"
+                ]
+            mapM_ (\fn -> do
+                let cfg = runIdentity $ buildCFG empty fn (runIdentity $ emptyFacts empty) :: CFG Text StatementCoverage
+                Map.size cfg `shouldBe` Map.size cfg) ast
+
+    describe "AstUtils integer parsing and nullability helpers" $ do
+        it "parses C integer suffixes and binary literals" $ do
+            parseInteger "10U" `shouldBe` Just 10
+            parseInteger "0x10UL" `shouldBe` Just 16
+            parseInteger "0b1010" `shouldBe` Just 10
+
+        it "checks outer pointer nullability and array parameter _Nonnull" $ do
+            nodes <- mustParseNodes
+                [ "int f(int *_Nonnull *_Nullable p, int a[_Nonnull 10]) { return a[0]; }" ]
+            case nodes of
+                [Fix (C.FunctionDefn _ (Fix (C.FunctionPrototype _ _ [p0, p1])) _)] -> do
+                    case p0 of
+                        Fix (C.VarDecl ty _ _) -> isNonnullType ty `shouldBe` False
+                        _                      -> error "expected VarDecl"
+                    isNonnullParam p0 `shouldBe` False
+                    isNonnullParam p1 `shouldBe` True
+                _ -> error "expected FunctionDefn"

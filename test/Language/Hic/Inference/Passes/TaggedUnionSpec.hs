@@ -95,6 +95,46 @@ spec = do
             , "void handle_event_direct(struct Tox_Event event) {"
             , "    switch (event.type) {"
             , "        case TOX_EVENT_FRIEND_MESSAGE: {"
+            , "            handle_message(event.data.friend_message);"
+            , "            break;"
+            , "        }"
+            , "    }"
+            , "}"
+            ]
+            [ "typedef enum Tox_Event_Type {"
+            , "  TOX_EVENT_FRIEND_MESSAGE,"
+            , "} Tox_Event_Type;"
+            , "typedef union Tox_Event_Data {"
+            , "  struct Tox_Event_Friend_Message* friend_message;"
+            , "} Tox_Event_Data;"
+            , "tagged union Tox_Event {"
+            , "  tag field: type"
+            , "  union field: data"
+            , "  TOX_EVENT_FRIEND_MESSAGE => friend_message"
+            , "};"
+            , "void handle_event_direct(struct Tox_Event event) {"
+            , "  match event {"
+            , "    TOX_EVENT_FRIEND_MESSAGE => {"
+            , "      handle_message(event.friend_message);"
+            , "    }"
+            , "  }"
+            , "}"
+            ]
+
+        checkInference
+            [ "typedef enum Tox_Event_Type {"
+            , "    TOX_EVENT_FRIEND_MESSAGE"
+            , "} Tox_Event_Type;"
+            , "typedef union Tox_Event_Data {"
+            , "    struct Tox_Event_Friend_Message *friend_message;"
+            , "} Tox_Event_Data;"
+            , "struct Tox_Event {"
+            , "    Tox_Event_Type type;"
+            , "    Tox_Event_Data data;"
+            , "};"
+            , "void handle_event_direct(struct Tox_Event event) {"
+            , "    switch (event.type) {"
+            , "        case TOX_EVENT_FRIEND_MESSAGE: {"
             , "            break;"
             , "        }"
             , "    }"
@@ -354,6 +394,30 @@ spec = do
             , "get event.type == ? event.friend_message"
             ]
 
+        it "does not lift a getter whose ternary accesses a different receiver" $ do
+            prog <- mustParse
+                [ "typedef enum Tox_Event_Type {"
+                , "    TOX_EVENT_FRIEND_MESSAGE"
+                , "} Tox_Event_Type;"
+                , "typedef union Tox_Event_Data {"
+                , "    struct Tox_Event_Friend_Message *friend_message;"
+                , "} Tox_Event_Data;"
+                , "struct Tox_Event {"
+                , "    Tox_Event_Type type;"
+                , "    Tox_Event_Data data;"
+                , "};"
+                , "const Tox_Event_Friend_Message *bad_getter(struct Tox_Event event, struct Tox_Event other) {"
+                , "    return event.type == TOX_EVENT_FRIEND_MESSAGE ? other.data.friend_message : nullptr;"
+                , "}"
+                ]
+            let (_, diags) = inferProgram prog
+            -- Because the ternary is not a valid getter on `event`, it must stay
+            -- unlifted and therefore trigger low-level access diagnostics.
+            diags `shouldBe`
+                [ "test.c:12: in function 'bad_getter': Unrecognized low-level access to tagged union 'Tox_Event' field 'type'"
+                , "test.c:12: in function 'bad_getter': Unrecognized low-level access to tagged union 'Tox_Event' field 'data'"
+                ]
+
         checkInference
             [ "typedef enum Tox_Event_Type {"
             , "    TOX_EVENT_FRIEND_MESSAGE"
@@ -559,4 +623,26 @@ spec = do
             let (_, diags) = inferProgram prog
             diags `shouldBe` []
 
--- end of tests
+        it "does not lift an ordinary (enum, struct) pair as a tagged union" $ do
+            prog <- mustParse
+                [ "typedef enum Proxy_Type { PROXY_NONE, PROXY_HTTP } Proxy_Type;"
+                , "typedef struct Ip_Port { int port; } Ip_Port;"
+                , "struct Proxy_Info { Proxy_Type type; Ip_Port ip_port; };"
+                , "int get_port(const struct Proxy_Info *info) { return info->ip_port.port; }"
+                ]
+            let (_, diags) = inferProgram prog
+            diags `shouldBe` []
+
+        it "ignores comments inside unions when mapping enum variants to union members" $ do
+            prog <- mustParse
+                [ "typedef enum My_Tag { MY_TAG_ALPHA, MY_TAG_BETA } My_Tag;"
+                , "typedef union My_Data { /* leading comment */ int alpha; int beta; } My_Data;"
+                , "struct My_Event { My_Tag tag; My_Data data; };"
+                , "void handle(const struct My_Event *ev) {"
+                , "    switch (ev->tag) {"
+                , "        case MY_TAG_ALPHA: { use(ev->data.alpha); break; }"
+                , "    }"
+                , "}"
+                ]
+            let (_, diags) = inferProgram prog
+            diags `shouldBe` []

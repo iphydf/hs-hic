@@ -10,11 +10,9 @@ import           Test.Hspec
 import           Test.Hspec.QuickCheck
 import           Test.QuickCheck
 
-import           Data.Fix                                      (Fix (..),
-                                                                foldFix)
+import           Data.Fix                                      (foldFix)
 import           Data.Maybe                                    (isJust,
                                                                 isNothing)
-import           Data.Set                                      (Set)
 import qualified Data.Set                                      as Set
 import qualified Language.Cimple                               as C
 import           Language.Hic.TypeSystem.Core.Base             (FlatType (..),
@@ -25,25 +23,19 @@ import           Language.Hic.TypeSystem.Core.Base             (FlatType (..),
                                                                 TemplateId (..),
                                                                 TypeInfo,
                                                                 TypeInfoF (..),
-                                                                TypeRef (..),
                                                                 fromFlat,
                                                                 normalizeType,
                                                                 pattern Array,
                                                                 pattern BuiltinType,
                                                                 pattern Conflict,
                                                                 pattern Const,
-                                                                pattern ExternalType,
                                                                 pattern Function,
-                                                                pattern IntLit,
                                                                 pattern Nonnull,
                                                                 pattern Nullable,
-                                                                pattern Owner,
                                                                 pattern Pointer,
-                                                                pattern Proxy,
                                                                 pattern Singleton,
                                                                 pattern Sized,
                                                                 pattern Template,
-                                                                pattern TypeRef,
                                                                 pattern Unconstrained,
                                                                 pattern Var,
                                                                 stripLexemes,
@@ -51,7 +43,6 @@ import           Language.Hic.TypeSystem.Core.Base             (FlatType (..),
 import qualified Language.Hic.TypeSystem.Core.Base             as TS
 import qualified Language.Hic.TypeSystem.Core.Canonicalization as Canonicalization
 import           Language.Hic.TypeSystem.Core.Lattice
-import           Language.Hic.TypeSystem.Core.Qualification    (QualState (..))
 import           Language.Hic.TypeSystem.Core.TypeGraph        (fromTypeInfo,
                                                                 toTypeInfo)
 
@@ -110,8 +101,11 @@ spec = do
         it "handles structural subtyping for pointers" $ do
             let p1 = Pointer (Singleton S32Ty 1)
             let p2 = Pointer (BuiltinType S32Ty)
-            -- Pointers are invariant in C.
-            subtypeOf p1 p2 `shouldBe` False
+            -- Pointer targets are invariant in C, but a Singleton is the same
+            -- C type as its base Builtin (just a refinement), so this holds.
+            subtypeOf p1 p2 `shouldBe` True
+            -- Different base types are truly invariant:
+            subtypeOf (Pointer (BuiltinType S16Ty)) (Pointer (BuiltinType S32Ty)) `shouldBe` False
 
         it "handles Var nodes by peeling them" $ do
             let l = C.L (C.AlexPn 0 0 0) C.IdVar (TS.TIdAnonymous 0 (Just "x"))
@@ -122,15 +116,62 @@ spec = do
             let t = BuiltinType S32Ty
             let tpp = Pointer (Pointer t)
             let ctpp = Pointer (Pointer (Const t))
-            -- T** to T** const is illegal because outer is mutable.
+            -- T** to const T** is illegal because the outer pointer is mutable.
             subtypeOf tpp ctpp `shouldBe` False
 
-        it "disallows algebraic T* to const T* conversion (Hic strict rule)" $ do
+        it "disallows pointer-to-array decay behind a const pointer" $ do
+            let t = BuiltinType S32Ty
+            let ptrToArr = Pointer (Array (Just t) [Singleton S32Ty 3])
+            let ptrToConstPtr = Pointer (Const (Pointer t))
+            subtypeOf ptrToArr ptrToConstPtr `shouldBe` False
+
+        it "preserves nullability on TypeRef nodes" $ do
+            let cb = TS.TypeRef TS.FuncRef (C.L (C.AlexPn 0 0 0) C.IdVar (TIdName "cb")) []
+            subtypeOf (Nullable cb) (Nonnull cb) `shouldBe` False
+            subtypeOf (Nonnull cb) (Nullable cb) `shouldBe` True
+
+        it "keeps concrete types when meeting an isVar template under invariance" $ do
+            let tId = TIdName "T"
+            let isT ft = ftId ft == tId
+            let g1 = fromTypeInfo (Pointer (Pointer (Template tId Nothing)))
+            let g2 = fromTypeInfo (Pointer (Pointer (BuiltinType S32Ty)))
+            toTypeInfo (meetGraph isT g1 g2) `shouldBe` Pointer (Pointer (BuiltinType S32Ty))
+
+        it "treats distinct isVar templates as identity so concrete types win in SCC joins" $ do
+            let tId = TIdName "T"
+            let uId = TIdName "U"
+            let isInternal ft = ftId ft `elem` [tId, uId]
+            let g1 = fromTypeInfo (Template tId Nothing)
+            let g2 = fromTypeInfo (Template uId Nothing)
+            let g3 = fromTypeInfo (BuiltinType S32Ty)
+            toTypeInfo (joinGraph isInternal (joinGraph isInternal g1 g2) g3) `shouldBe` BuiltinType S32Ty
+
+        it "allows T* to const T* conversion (C semantics)" $ do
             let t = BuiltinType S32Ty
             let tp = Pointer t
             let ctp = Pointer (Const t)
-            -- Hic is stricter than C; int* to const int* is invariant at level 1.
-            subtypeOf tp ctp `shouldBe` False
+            -- In C, int* <: const int* is valid (adding const to pointee is safe).
+            -- The const on the child enables covariant widening.
+            subtypeOf tp ctp `shouldBe` True
+
+        it "only lets a pointer to a pointer change behind const (C rule)" $ do
+            let short = BuiltinType S16Ty
+                int = BuiltinType S32Ty
+            subtypeOf (Pointer (Pointer int)) (Pointer (Const (Pointer (Const int)))) `shouldBe` True
+            -- The int behind the last pointer is still writable.
+            subtypeOf (Pointer (Pointer short)) (Pointer (Const (Pointer int))) `shouldBe` False
+
+        it "forgets the size of an array behind a writable pointer, but keeps it an array" $ do
+            let int = BuiltinType S32Ty
+                three = Array (Just int) [Singleton S32Ty 3]
+                unknown = Array (Just int) []
+            -- int (*)[3] to int (*)[]
+            subtypeOf (Pointer three) (Pointer unknown) `shouldBe` True
+            subtypeOf (Pointer unknown) (Pointer three) `shouldBe` False
+            -- int (*)[] to int **
+            subtypeOf (Pointer unknown) (Pointer (Nonnull (Pointer int))) `shouldBe` False
+            -- int[] to int *
+            subtypeOf unknown (Nonnull (Pointer int)) `shouldBe` True
 
     describe "Lattice Bounds (Rigorous Solver)" $ do
         it "treats Pointer Unconstrained as bottom of pointers" $ do
@@ -162,10 +203,10 @@ spec = do
             -- Pure algebraic lattice joins targets (1, 2) to S32.
             join a1 a2 `shouldBe` Array (Just (BuiltinType S32Ty)) [BuiltinType S32Ty]
 
-        it "joins Arrays with different dimensions to a Pointer" $ do
+        it "joins Arrays with different dimensions to an unsized Array" $ do
             let a1 = Array (Just (Singleton S32Ty 1)) [BuiltinType S32Ty]
             let a2 = Array (Just (Singleton S32Ty 2)) []
-            -- Targets join to S32, dimensions mismatch so it becomes a pointer (no dimensions).
+            -- Targets join to S32; mismatched dimensions drop the dimension list.
             join a1 a2 `shouldBe` Array (Just (BuiltinType S32Ty)) []
 
         it "joins identical Arrays with different dimensions" $ do
@@ -217,8 +258,17 @@ spec = do
         it "joins deeply nested qualified pointers" $ do
             let p1 = Pointer (Nonnull (Pointer (BuiltinType S32Ty)))
             let p2 = Pointer (Nullable (Pointer (BuiltinType S32Ty)))
-            -- Join(Nonnull, Nullable) -> Nullable. 
-            join p1 p2 `shouldBe` Pointer (Nullable (Pointer (BuiltinType S32Ty)))
+            -- Join(Nonnull, Nullable) -> Nullable. The inner pointers differ
+            -- behind a mutable pointer, so the join adds Const at that level.
+            join p1 p2 `shouldBe` Pointer (Const (Nullable (Pointer (BuiltinType S32Ty))))
+
+        it "keeps pointers to arrays of different sizes writable" $ do
+            let array n = Pointer (Array (Just (BuiltinType S32Ty)) [Singleton S32Ty n])
+            join (array 3) (Pointer (Array (Just (BuiltinType S32Ty)) [])) `shouldBe` Pointer (Array (Just (BuiltinType S32Ty)) [])
+
+        it "adds const on every level that has to change" $ do
+            let pp t = Pointer (Pointer (BuiltinType t))
+            join (pp S16Ty) (pp S32Ty) `shouldBe` Pointer (Const (Pointer (Const (BuiltinType S32Ty))))
 
         it "is symmetric for complex joins" $ do
             let p = Pointer (BuiltinType S32Ty)
@@ -228,7 +278,7 @@ spec = do
         it "is reflexive" $ do
             meet (BuiltinType S32Ty) (BuiltinType S32Ty) `shouldBe` (BuiltinType S32Ty)
 
-        it "narrows Template to concrete type" $ do
+        it "meets Template and concrete type to Unconstrained" $ do
             let t = TS.Template (TIdSolver 0 Nothing) Nothing
             let concrete = BuiltinType S32Ty
             -- Template is an incomparable atom, meet with concrete is Bottom.
@@ -247,9 +297,8 @@ spec = do
         it "meets pointers by meeting their target types (Const)" $ do
             let p1 = Pointer (Const (BuiltinType S32Ty))
             let p2 = Pointer (Singleton S32Ty 1)
-            -- p2 </: p1 strictly because p1's target is Const but p2 is mutable.
-            subtypeOf p2 p1 `shouldBe` False
-            -- But algebraically, meet is p2.
+            -- In C, int* <: const int*; const on the pointee allows covariant widening.
+            subtypeOf p2 p1 `shouldBe` True
             meet p1 p2 `shouldBe` p2
 
         it "meets Nonnull and base type to Nonnull" $ do
@@ -265,7 +314,7 @@ spec = do
         it "meets pointers by meeting their target types (Const) (repro)" $ do
             let p1 = Pointer (Const (BuiltinType S32Ty))
             let p2 = Pointer (Singleton S32Ty 1)
-            subtypeOf p2 p1 `shouldBe` False
+            subtypeOf p2 p1 `shouldBe` True
             meet p1 p2 `shouldBe` p2
 
     describe "repro" $ do
@@ -303,7 +352,6 @@ spec = do
             meet t1 (meet t2 t3) ~=~ meet (meet t1 t2) t3 `shouldBe` True
 
         it "satisfies absorption (repro 6)" $ do
-            pendingWith "Currently failing"
             let loc = C.L (C.AlexPn (-31) (-41) (-36)) C.CmtWord (TIdRec 37)
             let t1 = Sized (Array Nothing []) loc
             let t2 = Array Nothing [Singleton NullPtrTy (-16)]
@@ -321,14 +369,12 @@ spec = do
             Canonicalization.bisimilar (normalizeType j) (normalizeType t1) `shouldBe` True
 
         it "absorption join/meet (repro 10)" $ do
-            pendingWith "Hypothesis: join/meet with Array and Pointer to Nonnull/Const types fails absorption because normalized forms differ in unexpected qualifiers."
             let t1 = Array (Just (BuiltinType CharTy)) []
             let t2 = Pointer (Nonnull (Const (BuiltinType S16Ty)))
             let m = meet t1 t2
             join t1 m `shouldBeBisimilar` t1
 
         it "join vs subtypeOf (repro 11)" $ do
-            pendingWith "Currently failing"
             let loc = C.L (C.AlexPn 17 0 27) C.LitFloat (TIdPoly 29 (-14) (Just "A\1088300\178807~v\994159\ar") TS.TopLevel)
             let t1 = Pointer (Sized TS.VarArg loc)
             let t2 = Pointer TS.VarArg
@@ -357,8 +403,74 @@ spec = do
             t1 `shouldBeSubtypeOf` j
             t2 `shouldBeSubtypeOf` j
 
+        it "meet vs subtypeOf for arrays with different dimensions (repro 15)" $ do
+            let a = Array Nothing [TS.VarArg]
+            let b = Array Nothing [Singleton VoidTy (-73)]
+            let m = meet a b
+            (m ~=~ a) `shouldBe` subtypeOf a b
+
+        it "meet vs subtypeOf for nullptr_t and Array (repro 16)" $ do
+            let a = BuiltinType NullPtrTy
+            let b = Array Nothing []
+            let m = meet a b
+            (m ~=~ a) `shouldBe` subtypeOf a b
+
+        it "meet vs subtypeOf for a pointer to nullptr_t and a pointer to a pointer to a template (repro 18)" $ do
+            let a = Pointer (BuiltinType NullPtrTy)
+            let b = Pointer (Pointer (Template (TIdPoly 50 53 (Just "x") TS.Result) Nothing))
+            let m = meet a b
+            (m, m ~=~ a) `shouldBe` (m, subtypeOf a b)
+
+        it "join is an upper bound for arrays with different element types (repro 17)" $ do
+            let t1 = Array (Just (Singleton CharTy 10)) []
+            let t2 = Array (Just (BuiltinType S16Ty)) []
+            let j = join t1 t2
+            subtypeOf t1 j `shouldBe` True
+            subtypeOf t2 j `shouldBe` True
+
+        it "meet is a lower bound for arrays with different element types (repro 18)" $ do
+            let t1 = Array (Just (Singleton CharTy 10)) []
+            let t2 = Array (Just (BuiltinType S16Ty)) []
+            let m = meet t1 t2
+            subtypeOf m t1 `shouldBe` True
+            subtypeOf m t2 `shouldBe` True
+
+        it "join is an upper bound for Pointer(Array) vs Pointer(Const Array) (repro 19)" $ do
+            let t1 = Pointer (Array Nothing [])
+            let t2 = Pointer (Const (Array Nothing []))
+            let j = join t1 t2
+            subtypeOf t1 j `shouldBe` True
+            subtypeOf t2 j `shouldBe` True
+
+        it "meet is a lower bound for Function(Bool, Template) vs Function(VarArg, Unconstrained) (repro 20)" $ do
+            let t1 = Function (BuiltinType BoolTy) [Template (TIdAnonymous (-19) (Just "x")) Nothing]
+            let t2 = Function TS.VarArg [TS.Unconstrained]
+            let m = meet t1 t2
+            subtypeOf m t1 `shouldBe` True
+            subtypeOf m t2 `shouldBe` True
+
+        it "meet is a lower bound for Function(Unconstrained, [Unconstrained]) vs Function(Pointer(VarArg), [Template]) (repro 22)" $ do
+            let t1 = Function TS.Unconstrained [TS.Unconstrained]
+            let t2 = Function (Pointer TS.VarArg) [Template (TIdAnonymous (-5) (Just "q")) Nothing]
+            let m = meet t1 t2
+            subtypeOf m t1 `shouldBe` True
+            subtypeOf m t2 `shouldBe` True
+
+        it "meet is a lower bound for Nonnull(Pointer(Unconstrained)) vs Array (repro 23)" $ do
+            let t1 = Nonnull (Pointer TS.Unconstrained)
+            let t2 = Array Nothing []
+            let m = meet t1 t2
+            subtypeOf m t1 `shouldBe` True
+            subtypeOf m t2 `shouldBe` True
+
+        it "join is an upper bound for Pointer(U32Ty) vs Pointer(SizeTy) (repro 21)" $ do
+            let t1 = Pointer (BuiltinType U32Ty)
+            let t2 = Pointer (BuiltinType SizeTy)
+            let j = join t1 t2
+            subtypeOf t1 j `shouldBe` True
+            subtypeOf t2 j `shouldBe` True
+
         it "sized recursive function is not a subtype of unsized (repro 8)" $ do
-            pendingWith "Currently failing"
             let t1 = Function TS.VarArg [Template (TIdRec 0) Nothing]
             let loc = C.L (C.AlexPn 1 (-2) (-2)) C.PctPipePipe (TIdRec 0)
             let a = Sized t1 loc
@@ -374,6 +486,75 @@ spec = do
             let m = meet a c
             let expected_m = Sized (Function TS.VarArg [Function TS.VarArg [Template (TIdRec 1) Nothing]]) loc
             Canonicalization.bisimilar (TS.normalizeType m) (TS.normalizeType expected_m) `shouldBe` True
+
+        it "meet is a lower bound for Pointer(Function) vs Array(Void, [Template]) (repro 24)" $ do
+            let t1 = Pointer (Function TS.Conflict [])
+            let t2 = Array (Just (BuiltinType VoidTy)) [Template (TIdAnonymous (-6) Nothing) (Just (Pointer TS.Conflict))]
+            let m = meet t1 t2
+            subtypeOf m t1 `shouldBe` True
+            subtypeOf m t2 `shouldBe` True
+
+        it "absorption join/meet for Array and NullPtrTy Singleton (repro 25)" $ do
+            let t1 = Array Nothing []
+            let t2 = Singleton NullPtrTy (-12)
+            Canonicalization.bisimilar (normalizeType (join t1 (meet t1 t2))) (normalizeType t1) `shouldBe` True
+
+        it "subtypeOf is transitive for Sized(Pointer(Function)) (repro 26)" $ do
+            let inner = Pointer (Function (Template (TIdAnonymous (-30) Nothing) Nothing) [])
+            let loc = C.L (C.AlexPn (-39) 9 (-36)) C.CmtBlock (TIdAnonymous 0 Nothing)
+            let a = Sized inner loc
+            let c = inner
+            -- Sized(T) should be a subtype of T for non-recursive types
+            subtypeOf a c `shouldBe` True
+
+        -- Meet produces Array(Function(Conflict)); joining back with t1 recovers t1.
+        it "absorption join/meet for Pointer(Array(Conflict)) vs Pointer(Pointer(Function(Conflict))) (repro 27)" $ do
+            let t1 = Pointer (Array (Just TS.Conflict) [])
+            let t2 = Pointer (Pointer (Function TS.Conflict []))
+            let m = meet t1 t2
+            let j = join t1 m
+            stripLexemes j `shouldBe` stripLexemes t1
+
+        it "absorption meet/join for pointers to pointers to Conflict in a parameter (repro 28)" $ do
+            -- In the contravariant parameter position, meet joins
+            -- Pointer (Pointer Conflict) with Pointer (Pointer (Singleton ...));
+            -- the latter is already below the former, so no level needs Const.
+            let t1 = Array (Just (Function TS.VarArg [Pointer (Pointer TS.Conflict)])) []
+            let t2 = Pointer (Function TS.Conflict [Pointer (Pointer (Singleton S08Ty (-23)))])
+            stripLexemes (meet t1 (join t1 t2)) `shouldBe` stripLexemes t1
+
+        -- Joining nullptr with a non-null array must keep an
+        -- array (with unspecified nullability) rather than decaying to a
+        -- pointer, because a pointer and a nullable array are incomparable
+        -- upper bounds and decaying would break associativity.
+        it "join is associative for nullptr and arrays of both nullabilities (repro 29)" $ do
+            let t1 = BuiltinType NullPtrTy
+            let t2 = Array Nothing []
+            let t3 = Nullable (Array Nothing [])
+            stripLexemes (join t1 (join t2 t3)) `shouldBe` stripLexemes (join (join t1 t2) t3)
+
+        -- Found by "join is monotonic" (seed 1544565702): nullptr_t has only
+        -- one value, so any Singleton NullPtrTy behaves like NullPtrTy
+        -- regardless of its integer payload.
+        it "join is monotonic for non-null nullptr and a template (repro 30)" $ do
+            let a = Nonnull (Singleton NullPtrTy (-30))
+            let b = Nonnull (BuiltinType NullPtrTy)
+            let c = Template (TIdSolver 23 Nothing) Nothing
+            subtypeOf a b `shouldBe` True
+            subtypeOf (join a c) (join b c) `shouldBe` True
+
+        -- Found by "absorption join/meet" (seed 193971578).
+        it "absorption join/meet doesn't add const to an array of arrays (repro 31)" $ do
+            let t1 = Array (Just (Array (Just (Pointer (BuiltinType SizeTy))) [])) []
+                t2 = Pointer (Array (Just (Pointer (Template (TIdSolver 0 Nothing) Nothing))) [])
+            join t1 (meet t1 t2) `shouldBeBisimilar` t1
+
+        it "meet is monotonic for const at different levels (repro 32)" $ do
+            let a = Pointer (Pointer (BuiltinType S16Ty))
+                b = Pointer (Const (Pointer (Const (BuiltinType S32Ty))))
+                c = Pointer (Pointer (Const (BuiltinType S32Ty)))
+            a `shouldBeSubtypeOf` b
+            meet a c `shouldBeSubtypeOf` meet b c
 
     describe "properties" $ do
         prop "join is reflexive" $ \t ->
@@ -396,59 +577,42 @@ spec = do
             let m = meet (t1 :: TypeInfo 'Local) t2
             in subtypeOf m t1 && subtypeOf m t2
 
-        it "join is associative" $ property $ \t1 t2 t3 -> do
-            pendingWith "Hypothesis: join is not associative for Function types when VarArg is involved, likely due to how getTargetState handles terminal nodes (VarArg) during product construction."
+        prop "join is associative" $ \t1 t2 t3 ->
             let j1 = join (t1 :: TypeInfo 'Local) (join t2 t3)
                 j2 = join (join t1 t2) t3
-            j1 `shouldBeBisimilar` j2
+            in Canonicalization.bisimilar (TS.normalizeType j1) (TS.normalizeType j2)
 
-        it "meet is associative" $ do
-            pendingWith "Currently failing"
-            _ <- return $ property $ \t1 t2 t3 ->
-                let m1 = meet (t1 :: TypeInfo 'Local) (meet t2 t3)
-                    m2 = meet (meet t1 t2) t3
-                in m1 ==== m2
-            pure ()
+        prop "meet is associative" $ \t1 t2 t3 ->
+            let m1 = meet (t1 :: TypeInfo 'Local) (meet t2 t3)
+                m2 = meet (meet t1 t2) t3
+            in m1 ==== m2
 
-        it "absorption join/meet" $ do
-            pendingWith "Currently failing"
-            _ <- return $ property $ \(t1 :: TypeInfo 'Local) t2 ->
-                Canonicalization.bisimilar (TS.normalizeType (join t1 (meet t1 t2))) (TS.normalizeType t1)
-            pure ()
+        prop "absorption join/meet" $ \(t1 :: TypeInfo 'Local) t2 ->
+            Canonicalization.bisimilar (TS.normalizeType (join t1 (meet t1 t2))) (TS.normalizeType t1)
 
-        it "absorption meet/join" $ do
-            pendingWith "Currently failing"
-            _ <- return $ property $ \(t1 :: TypeInfo 'Local) t2 ->
-                Canonicalization.bisimilar (TS.normalizeType (meet t1 (join t1 t2))) (TS.normalizeType t1)
-            pure ()
+        prop "absorption meet/join" $ \(t1 :: TypeInfo 'Local) t2 ->
+            Canonicalization.bisimilar (TS.normalizeType (meet t1 (join t1 t2))) (TS.normalizeType t1)
 
-        it "subtypeOf is transitive" $ do
-            pendingWith "Currently failing"
-            _ <- return $ property $ \(b :: TypeInfo 'Local) ->
-                forAll (genSubtype b) $ \a ->
-                    forAll (genSupertype b) $ \c ->
-                        subtypeOf (a :: TypeInfo 'Local) (c :: TypeInfo 'Local)
-            pure ()
+        prop "subtypeOf is transitive" $ \(b :: TypeInfo 'Local) ->
+            forAll (genSubtype b) $ \a ->
+                forAll (genSupertype b) $ \c ->
+                    subtypeOf (a :: TypeInfo 'Local) (c :: TypeInfo 'Local)
 
---      prop "join vs subtypeOf" $ \t1 t2 ->
---          let (a, b) = (t1 :: TypeInfo 'Local, t2 :: TypeInfo 'Local)
---          in (join a b ==== b) == subtypeOf a b
+        prop "join vs subtypeOf" $ \t1 t2 ->
+            let (a, b) = (t1 :: TypeInfo 'Local, t2 :: TypeInfo 'Local)
+            in (join a b ==== b) == subtypeOf a b
 
         prop "meet vs subtypeOf" $ \t1 t2 ->
             let (a, b) = (t1 :: TypeInfo 'Local, t2 :: TypeInfo 'Local)
             in (meet a b ==== a) == subtypeOf a b
 
-        it "join is monotonic" $ do
-            pendingWith "Currently failing"
-            _ <- return $ property $ \(a :: TypeInfo 'Local) (c :: TypeInfo 'Local) ->
-                forAll (genSupertype a) $ \b ->
-                    subtypeOf (join a c) (join (b :: TypeInfo 'Local) c)
-            pure ()
+        prop "join is monotonic" $ \(a :: TypeInfo 'Local) (c :: TypeInfo 'Local) ->
+            forAll (genSupertype a) $ \b ->
+                subtypeOf (join a c) (join (b :: TypeInfo 'Local) c)
 
---      it "meet is monotonic" $
---          property $ \(b :: TypeInfo 'Local) (c :: TypeInfo 'Local) ->
---              forAll (genSubtype b) $ \a ->
---                  subtypeOf (meet (a :: TypeInfo 'Local) c) (meet b c)
+        prop "meet is monotonic" $ \(b :: TypeInfo 'Local) (c :: TypeInfo 'Local) ->
+            forAll (genSubtype b) $ \a ->
+                subtypeOf (meet (a :: TypeInfo 'Local) c) (meet b c)
 
     describe "Graph-based operations (Rigorous Solver)" $ do
         it "joinGraph(Nonnull P, P) == P" $ do
@@ -474,6 +638,29 @@ spec = do
             let g2 = fromTypeInfo p
             let res = meetGraph (const False) g1 g2
             toTypeInfo res `shouldBe` nnp
+
+    describe "subtypeOf order independence" $ do
+        it "does not let a covariant parameter check skip an invariant pointer check on the same pair" $ do
+            let s16 = BuiltinType S16Ty
+                s32 = BuiltinType S32Ty
+                f1 = Function (BuiltinType S32Ty) [s32, Pointer s32]
+                g1 = Function (BuiltinType S32Ty) [s16, Pointer s16]
+                f2 = Function (BuiltinType S32Ty) [Pointer s32, s32]
+                g2 = Function (BuiltinType S32Ty) [Pointer s16, s16]
+            subtypeOf f1 g1 `shouldBe` False
+            subtypeOf f2 g2 `shouldBe` False
+
+        it "checks nominal struct names and VTemplate qualifiers/indices in subtypeOf" $ do
+            let mkStruct name = TS.TypeRef TS.StructRef (C.L (C.AlexPn 0 0 0) C.IdSueType (TIdName name)) []
+                t = TIdSolver 0 Nothing
+            subtypeOf (mkStruct "Alpha") (mkStruct "Beta") `shouldBe` False
+            subtypeOf (Nullable (Template t Nothing)) (Nonnull (Template t Nothing)) `shouldBe` False
+            subtypeOf (TS.Owner (Template t Nothing)) (Template t Nothing) `shouldBe` False
+            subtypeOf (Template t (Just (BuiltinType S32Ty))) (Template t Nothing) `shouldBe` False
+
+        it "handles suffixed integer literals in compatible without crashing" $ do
+            let lit = TS.IntLit (C.L (C.AlexPn 0 0 0) C.LitInteger (TIdAnonymous 0 (Just "10U")))
+            compatible lit (Singleton S32Ty 10) `shouldBe` True
 
         it "meetGraph(P, Nonnull P) == Nonnull P" $ do
             let p = Pointer (BuiltinType S32Ty)

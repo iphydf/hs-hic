@@ -14,67 +14,57 @@ module Language.Hic.TypeSystem.Ordered.Invariants
     , runInvariantAnalysis
     ) where
 
-import           Control.Applicative                         ((<|>))
-import           Control.Monad                               (foldM, forM_,
-                                                              unless, void,
-                                                              when)
-import           Control.Monad.Identity                      (Identity (..))
-import           Control.Monad.State.Strict                  (State, StateT,
-                                                              execState, lift)
-import qualified Control.Monad.State.Strict                  as State
-import           Data.Aeson                                  (ToJSON)
-import           Data.Bifunctor                              (bimap)
-import           Data.Fix                                    (Fix (..), foldFix,
-                                                              foldFixM, unFix)
-import           Data.Foldable                               (fold, toList)
-import           Data.List                                   (find, foldl', nub)
+import           Control.Applicative                       ((<|>))
+import           Control.Monad                             (foldM, forM_,
+                                                            unless, void, when)
+import           Control.Monad.State.Strict                (State, StateT,
+                                                            execState, lift)
+import qualified Control.Monad.State.Strict                as State
+import           Data.Aeson                                (ToJSON)
+import           Data.Bifunctor                            (bimap)
+import           Data.Fix                                  (Fix (..), foldFix,
+                                                            foldFixM, unFix)
+import           Data.Foldable                             (toList)
+import           Data.List                                 (find, nub)
+import qualified Data.List                                 as List
 
-import           Data.Map.Strict                             (Map)
-import qualified Data.Map.Strict                             as Map
-import           Data.Maybe                                  (catMaybes,
-                                                              fromMaybe, isJust,
-                                                              listToMaybe,
-                                                              mapMaybe)
-import           Data.Set                                    (Set)
-import qualified Data.Set                                    as Set
-import           Data.Text                                   (Text)
-import qualified Data.Text                                   as T
-import qualified Debug.Trace                                 as Debug
-import           GHC.Generics                                (Generic)
-import           Language.Cimple                             (Lexeme (..), Node,
-                                                              NodeF (..))
-import qualified Language.Cimple                             as C
-import qualified Language.Cimple.Program                     as Program
-import           Language.Hic.Core.AstUtils                  (getParamName,
-                                                              parseInteger)
-import           Language.Hic.Core.DataFlow                  (CFG, CFGNode (..),
-                                                              DataFlow (..),
-                                                              buildCFG,
-                                                              fixpoint)
-import           Language.Hic.Core.Errors                    (MismatchReason (..))
-import           Language.Hic.Core.TypeSystem                (Invariant (..),
-                                                              Phase (..),
-                                                              StdType (..),
-                                                              TemplateId (..),
-                                                              TypeDescr (..),
-                                                              TypeSystem,
-                                                              pattern Array,
-                                                              pattern BuiltinType,
-                                                              pattern Const,
-                                                              pattern Pointer,
-                                                              pattern Singleton,
-                                                              pattern Template,
-                                                              pattern TypeRef)
-import           Language.Hic.TypeSystem.Core.Base           (stripAllWrappers)
+import           Data.Map.Strict                           (Map)
+import qualified Data.Map.Strict                           as Map
+import           Data.Maybe                                (catMaybes,
+                                                            fromMaybe, isJust,
+                                                            listToMaybe,
+                                                            mapMaybe)
+import           Data.Set                                  (Set)
+import qualified Data.Set                                  as Set
+import           Data.Text                                 (Text)
+import qualified Data.Text                                 as T
+import qualified Debug.Trace                               as Debug
+import           GHC.Generics                              (Generic)
+import           Language.Cimple                           (Lexeme (..), Node,
+                                                            NodeF (..))
+import qualified Language.Cimple                           as C
+import qualified Language.Cimple.Program                   as Program
+import           Language.Hic.Core.AstUtils                (parseInteger)
+import           Language.Hic.Core.DataFlow                (DataFlow (..),
+                                                            buildCFG, fixpoint)
+import           Language.Hic.Core.TypeSystem              (Invariant (..),
+                                                            Phase (..),
+                                                            StdType (..),
+                                                            TypeDescr (..),
+                                                            TypeSystem,
+                                                            pattern Array,
+                                                            pattern Const,
+                                                            pattern Pointer,
+                                                            pattern Singleton,
+                                                            pattern Template,
+                                                            pattern TypeRef)
+import           Language.Hic.TypeSystem.Core.Base         (stripAllWrappers)
 
-import qualified Language.Hic.TypeSystem.Core.Base           as TS
-import           Language.Hic.TypeSystem.Core.Constraints    (Constraint (..))
-import qualified Language.Hic.TypeSystem.Core.Constraints    as Constraints
-import qualified Language.Hic.TypeSystem.Ordered.Specializer as Spec
+import qualified Language.Hic.TypeSystem.Core.Base         as TS
 
-import           Language.Hic.TypeSystem.Ordered.CallGraph   (SccType (..),
-                                                              pattern Acyclic,
-                                                              pattern Cyclic)
+import           Language.Hic.TypeSystem.Ordered.CallGraph (SccType (..),
+                                                            pattern Acyclic,
+                                                            pattern Cyclic)
 
 debugging :: Bool
 debugging = False
@@ -172,7 +162,7 @@ transferStmt ctx facts n = do
                     let resolvedFt = TS.resolveRefLocal ts ft
                     case TS.getTypeParams ts resolvedFt of
                         Just formalParams -> do
-                            -- CASE A: ft is a callback being executed: cb(u)
+                            -- Direct callback call: cb(u)
                             let voidCbParams = [ (i, TS.stripAllWrappers p) | (i, p) <- zip [0..] formalParams, isVoidLike (TS.stripAllWrappers p) ]
                             forM_ voidCbParams $ \(i, dvp) -> do
                                 if i < length mArgsOrigins
@@ -180,7 +170,7 @@ transferStmt ctx facts n = do
                                         promoteInvariant ctx facts' [ft, a_data, dvp] (\finalize -> InvCoordinatedPair (finalize ft) (TS.getInnerType (finalize a_data)) (finalize dvp))
                                     else return ()
 
-                            -- CASE B: ft is a regular function taking callbacks as arguments: register(cb, u)
+                            -- Regular function taking callbacks as arguments: register(cb, u)
                             let interests = zip formalParams mArgsOrigins
                                 isCallback p = isJust (TS.getTypeParams ts p)
                                 isData p = TS.isPointerLike p && not (isCallback p)
@@ -273,7 +263,7 @@ runInvariantAnalysis ts sccs program =
         nodesMap = Map.fromList $ mapMaybe (\n -> (,n) <$> getFuncName n) functions
         initialState = dtrace ("runInvariantAnalysis: found functions: " ++ show (Map.keys nodesMap) ++ " sccs: " ++ show sccs) $
                        AnalysisState ts 0 Map.empty Map.empty Map.empty
-        finalState = foldl' (analyzeScc nodesMap) initialState sccs
+        finalState = List.foldl' (analyzeScc nodesMap) initialState sccs
 
         -- Integrate invariants into TypeSystem
         ts' = Map.foldlWithKey' (\acc name invs ->
@@ -331,7 +321,7 @@ analyzeFunc n@(Fix (C.FunctionDefn _ proto _)) = do
         C.FunctionPrototype _ (L _ _ name) params -> do
             dtraceM $ "Analyzing function: " ++ T.unpack name
             st <- State.get
-            let (paramResults, nextId') = foldl' (addParam (asTypeSystem st)) ([], asNextId st) (zip [0..] params)
+            let (paramResults, nextId') = List.foldl' (addParam (asTypeSystem st)) ([], asNextId st) (zip [0..] params)
                 (paramNames, paramTys) = unzip paramResults
                 initialFacts = InvariantFacts (Map.fromList $ zip paramNames (map Set.singleton paramTys)) Set.empty Set.empty
                 ctx = InvariantContext name paramTys
@@ -375,14 +365,14 @@ promoteInvariant ctx facts localTys finalize = do
                         _                         -> []
             else []
 
-    -- STAGE 1: Promote to Function Link
+    -- Promote to a function link.
     let baseInvF = finalize toFormalFunc
     when (isPurelyInternal baseInvF) $
         forM_ (wrap toFormalFunc baseInvF) $ \formalInv -> do
             dtraceM $ "    Promoting LINK for function " ++ T.unpack (icCurrentFunc ctx) ++ ": " ++ show formalInv
             State.modify $ \t -> t { asFunctionLinks = Map.insertWith Set.union (icCurrentFunc ctx) (Set.singleton formalInv) (asFunctionLinks t) }
 
-    -- STAGE 2: Promote to Struct Invariant (via Lineage)
+    -- Promote to a struct invariant via origin lineage.
     let allOrigins = nub $ mapMaybe getOriginFromTid allTids
         lineageNodes = nub $ concatMap TS.getOriginLineage allOrigins
     forM_ lineageNodes $ \base -> do
@@ -438,7 +428,7 @@ promoteInvariant ctx facts localTys finalize = do
                     _ -> return ()
             Nothing -> return ()
 
-    -- STAGE 3: Promote to Root Invariant (Fallback/Generic)
+    -- Fall back to promoting as a root invariant.
     forM_ roots $ \r -> do
         let peel ty = case stripAllWrappers (unwrap ty) of
                 TypeRef ref' (L _ _ t) _ -> Just (ref', TS.templateIdBaseName t)
@@ -653,7 +643,7 @@ trackInitialiser ctx facts varTy initVal = case unFix initVal of
 
                                     -- Map templates found in mty' to exprOrigins
                                     let vts = TS.getTemplateVars mty'
-                                        newAcc = foldl' (\a (TS.FT t _) -> Map.insertWith Set.union t exprOrigins a) acc vts
+                                        newAcc = List.foldl' (\a (TS.FT t _) -> Map.insertWith Set.union t exprOrigins a) acc vts
                                     return newAcc
                                 Nothing -> return acc
                             ) Map.empty (zip members exprs)

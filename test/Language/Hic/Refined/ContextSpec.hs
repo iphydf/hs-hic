@@ -3,8 +3,7 @@
 
 module Language.Hic.Refined.ContextSpec (spec) where
 
-import           Control.Exception              (evaluate)
-import           Data.Bits                      (shiftR, (.&.))
+import           Data.Bits                      ((.&.))
 import           Data.Word                      (Word32)
 import           Language.Hic.Refined.Arbitrary ()
 import           Language.Hic.Refined.Context
@@ -29,7 +28,7 @@ spec = do
             getMapping 1 ctx `shouldBe` Just 7
             getMapping 2 ctx `shouldBe` Nothing
 
-        it "supports up to 15 mappings (due to 60/4)" $ do
+        it "spills a 15th mapping into the second word" $ do
             let ctx = foldl (flip pushMapping) emptyContext [0..14]
             getMapping 0 ctx `shouldBe` Just 14
             getMapping 14 ctx `shouldBe` Just 0

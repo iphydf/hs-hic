@@ -24,13 +24,11 @@ import qualified Data.Set                                as Set
 import           Data.Text                               (Text)
 import qualified Data.Text                               as T
 import qualified Debug.Trace                             as Debug
-import           Language.Cimple                         (AssignOp (..),
-                                                          BinaryOp (..),
-                                                          Lexeme (..), Node,
-                                                          UnaryOp (..))
+import           Language.Cimple                         (Lexeme (..), Node)
 import qualified Language.Cimple                         as C
 import           Language.Hic.Core.AstUtils              (getLexeme,
-                                                          isExpression)
+                                                          isExpression,
+                                                          parseInteger)
 import           Language.Hic.Core.CFG                   (CFG, CFGNode (..),
                                                           buildCFG)
 import           Language.Hic.Core.Errors                (Context (..),
@@ -38,8 +36,7 @@ import           Language.Hic.Core.Errors                (Context (..),
                                                           MismatchReason (..),
                                                           TypeError (..))
 
-import           Language.Hic.Core.TypeSystem            (FullTemplate,
-                                                          Origin (..),
+import           Language.Hic.Core.TypeSystem            (Origin (..),
                                                           Phase (..),
                                                           StdType (..),
                                                           TemplateId (..),
@@ -51,7 +48,6 @@ import           Language.Hic.Core.TypeSystem            (FullTemplate,
                                                           pattern Array,
                                                           pattern BuiltinType,
                                                           pattern Const,
-                                                          pattern ExternalType,
                                                           pattern FullTemplate,
                                                           pattern Function,
                                                           pattern Nonnull,
@@ -67,9 +63,7 @@ import           Language.Hic.Core.TypeSystem            (FullTemplate,
                                                           pattern Var,
                                                           pattern VarArg,
                                                           templateIdBaseName)
-import           Language.Hic.TypeSystem.Core.Base       (builtin,
-                                                          isPointerLike,
-                                                          lookupType, unwrap)
+import           Language.Hic.TypeSystem.Core.Base       (isPointerLike, unwrap)
 import qualified Language.Hic.TypeSystem.Core.Base       as TS
 import qualified Language.Hic.TypeSystem.Core.Base       as TypeSystem
 import           Language.Hic.TypeSystem.Core.BuiltinMap (builtinMap)
@@ -84,7 +78,7 @@ dtraceM msg = if debugging then Debug.traceM msg else return ()
 data Constraint (p :: Phase)
     = Equality (TypeInfo p) (TypeInfo p) (Maybe (Lexeme Text)) [Context p] MismatchReason
     | Subtype (TypeInfo p) (TypeInfo p) (Maybe (Lexeme Text)) [Context p] MismatchReason
-    | Callable (TypeInfo p) [TypeInfo p] (Maybe (Lexeme Text)) [Context p] (Maybe Integer) Bool
+    | Callable (TypeInfo p) [TypeInfo p] (Maybe (TypeInfo p)) (Maybe (Lexeme Text)) [Context p] (Maybe Int) Bool
     | HasMember (TypeInfo p) Text (TypeInfo p) (Maybe (Lexeme Text)) [Context p] MismatchReason
     | CoordinatedPair (TypeInfo p) (TypeInfo p) (TypeInfo p) (Maybe (Lexeme Text)) [Context p]
     -- ^ If the first TypeInfo (the trigger) is Nonnull, then the second (actual) must be a subtype of the third (expected).
@@ -97,7 +91,7 @@ data ExtractionState = ExtractionState
     , esTypeSystem  :: TypeSystem
     , esContext     :: [Context 'Local]
     , esNextId      :: Int
-    , esCallSiteId  :: Integer
+    , esCallSiteId  :: Int
     , esCurrentCFG  :: Maybe (CFG Text)
     , esSeenNodes   :: Set Int
     , esReturnType  :: Maybe (TypeInfo 'Local)
@@ -136,7 +130,7 @@ nextTemplateIdx mHint idx = do
 nextTemplateQual :: Text -> Extract (TypeInfo 'Local)
 nextTemplateQual qual = nextTemplate (Just qual)
 
-extractConstraints :: TypeSystem -> FilePath -> Node (Lexeme Text) -> Int -> Integer -> ([Constraint 'Local], [ErrorInfo 'Local], Int, Integer)
+extractConstraints :: TypeSystem -> FilePath -> Node (Lexeme Text) -> Int -> Int -> ([Constraint 'Local], [ErrorInfo 'Local], Int, Int)
 extractConstraints ts path node startId startCallSiteId =
     let s = execState (collectDefs node >> withContext (InFile path) (checkNode node)) initialState
     in (esConstraints s, esErrors s, esNextId s, esCallSiteId s)
@@ -324,14 +318,14 @@ extractConstraints ts path node startId startCallSiteId =
                 vars <- State.gets esVars
                 case Map.lookup name vars of
                     Just (Function sigRet sigParams) -> do
-                        -- Unify return type
+                        -- Unify return type.
                         rt <- convertToTypeInfo Nothing ty
                         ctx <- State.gets esContext
                         addConstraint $ Subtype rt sigRet Nothing ctx GeneralMismatch
                         State.modify $ \s -> s { esReturnType = Just rt }
 
-                        -- Unify params
-                        checkNode proto -- This registers params in esVars
+                        -- Unify params.
+                        checkNode proto -- This registers params in esVars.
                         vars' <- State.gets esVars
                         let getParamType' (Fix (C.VarDecl _ (L _ _ pName) _)) = Map.lookup pName vars'
                             getParamType' (Fix (C.CallbackDecl _ (L _ _ pName))) = Map.lookup pName vars'
@@ -508,9 +502,8 @@ extractConstraints ts path node startId startCallSiteId =
                     case Map.lookup name vars of
                         Just ty -> return ty
                         Nothing -> nextTemplate Nothing
-        C.LiteralExpr C.Int lx -> do
-            let val = read (T.unpack (C.lexemeText lx))
-            return $ Singleton S32Ty val
+        C.LiteralExpr C.Int lx ->
+            return $ maybe (BuiltinType S32Ty) (Singleton S32Ty) (parseInteger (C.lexemeText lx))
         C.LiteralExpr C.Bool _ -> return $ BuiltinType BoolTy
         C.LiteralExpr C.Char _ -> return $ BuiltinType CharTy
         C.LiteralExpr C.Float _ -> return $ BuiltinType F32Ty
@@ -671,23 +664,6 @@ extractConstraints ts path node startId startCallSiteId =
                 C.VarExpr (L _ _ name) -> Set.member name globals
                 _                      -> False
 
-        -- dtraceM $ "inferFunctionCall: adding Callable constraint for " ++ show ft
-        let datys = map decay atys
-        addConstraint $ Callable ft datys (getLexeme fun) ctx (Just csId) shouldRefresh
-
-        -- CoordinatedPair for registration patterns
-        let isReg name = "registerhandler" `T.isInfixOf` name || "callback" `T.isInfixOf` name
-        case (unFix fun, datys) of
-            (C.VarExpr (L _ _ name), [ot, _, _, ct]) | name == "sort" -> do
-                addCoordinatedPair ct ot (args !! 3)
-            (C.VarExpr (L _ _ name), [_, _, ct, ot]) | isReg name -> do
-                addCoordinatedPair ct ot (args !! 2)
-            (C.VarExpr (L _ _ name), [ot, ct]) | isReg name -> do
-                addCoordinatedPair ct ot (args !! 1)
-            (C.VarExpr (L _ _ name), [ct, ot]) | isReg name -> do
-                addCoordinatedPair ct ot (args !! 0)
-            _ -> return ()
-
         -- Macro expansion
         let mName = case unFix fun of
                 C.VarExpr (L _ _ name)               -> Just name
@@ -712,20 +688,47 @@ extractConstraints ts path node startId startCallSiteId =
                     Nothing -> return Nothing
             Nothing -> return Nothing
 
-        case mMacroRes of
-            Just res -> return res
+        (retTy, mCallRet) <- case mMacroRes of
+            Just res -> return (res, Nothing)
             Nothing -> do
                 ts' <- State.gets esTypeSystem
-                let resolvedFt = case ft of
-                        TypeRef TS.FuncRef l _ ->
+                let unwrapFunc t = case unwrap t of
+                        Pointer inner -> unwrap inner
+                        t'            -> t'
+                let resolvedFt = case unwrapFunc ft of
+                        TypeRef TS.FuncRef l fargs ->
                             let name = templateIdBaseName (C.lexemeText l) in
                             case Map.lookup name ts' of
-                                Just (FuncDescr _ _ ret ps) -> Function (TS.toLocal 0 TopLevel ret) (map (TS.toLocal 0 TopLevel) ps)
-                                _                           -> ft
-                        _ -> ft
+                                Just descr@(FuncDescr _ _ _ _) ->
+                                    case TypeSystem.instantiateDescr 0 TopLevel (Map.fromList (zip (TypeSystem.getDescrTemplates descr) fargs)) descr of
+                                        FuncDescr _ _ ret ps -> Function ret ps
+                                        _                    -> ft
+                                _ -> ft
+                        t -> t
                 case resolvedFt of
-                    Function ret _params -> return ret
-                    _                    -> nextTemplate Nothing
+                    Function ret _params -> return (ret, Nothing)
+                    _ -> do
+                        r <- nextTemplate Nothing
+                        return (r, Just r)
+
+        -- dtraceM $ "inferFunctionCall: adding Callable constraint for " ++ show ft
+        let datys = map decay atys
+        addConstraint $ Callable ft datys mCallRet (getLexeme fun) ctx (Just csId) shouldRefresh
+
+        -- CoordinatedPair for registration patterns
+        let isReg name = "registerhandler" `T.isInfixOf` name || "callback" `T.isInfixOf` name
+        case (unFix fun, datys) of
+            (C.VarExpr (L _ _ name), [ot, _, _, ct]) | name == "sort" -> do
+                addCoordinatedPair ct ot (args !! 3)
+            (C.VarExpr (L _ _ name), [_, _, ct, ot]) | isReg name -> do
+                addCoordinatedPair ct ot (args !! 2)
+            (C.VarExpr (L _ _ name), [ot, ct]) | isReg name -> do
+                addCoordinatedPair ct ot (args !! 1)
+            (C.VarExpr (L _ _ name), [ct, ot]) | isReg name -> do
+                addCoordinatedPair ct ot (args !! 0)
+            _ -> return ()
+
+        return retTy
 
     convertToTypeInfo :: Maybe Text -> Node (Lexeme Text) -> Extract (TypeInfo 'Local)
     convertToTypeInfo mQual (Fix node') = case node' of
@@ -834,4 +837,4 @@ extractConstraints ts path node startId startCallSiteId =
         dtys <- forM arrs $ \case
             Fix (C.DeclSpecArray _ (Just s)) -> inferExpr s
             _ -> return Unconstrained
-        return $ Array (Just ty) dtys
+        return $ TS.declaredArray arrs (Array (Just ty) dtys)

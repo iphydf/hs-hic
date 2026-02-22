@@ -10,11 +10,8 @@ module Language.Hic.Inference.Passes.TaggedUnion
 import           Control.Applicative                  ((<|>))
 import           Control.Monad                        (guard)
 import           Control.Monad.State.Strict           (State, modify)
-import qualified Control.Monad.State.Strict           as State
 import           Data.Bifunctor                       (Bifunctor (..))
 import           Data.Fix                             (Fix (..), foldFix)
-import           Data.Foldable                        (fold)
-import           Data.List                            (isPrefixOf)
 import           Data.Map.Strict                      (Map)
 import qualified Data.Map.Strict                      as Map
 import           Data.Maybe                           (fromMaybe, mapMaybe)
@@ -54,7 +51,6 @@ feature = Feature
     , featureLower    = lower
     }
 
--- | Phase 1: Gather TaggedUnion definitions from the AST.
 gather :: Program (C.Lexeme Text) -> Context -> Context
 gather (prog :: Program (C.Lexeme Text)) ctx =
     let -- traverse all nodes to find TaggedUnions
@@ -66,7 +62,6 @@ gather (prog :: Program (C.Lexeme Text)) ctx =
     in dtrace ("gather TaggedUnions: " ++ show (Map.keys $ Map.fromList tus)) $
        ctx { ctxTaggedUnions = Map.union (ctxTaggedUnions ctx) (Map.fromList tus) }
 
--- | Phase 2: Infer TaggedUnion constructs.
 infer :: Context -> FilePath -> Node (C.Lexeme Text) -> State Bool (Node (C.Lexeme Text))
 infer ctx _file node = snd (foldFix alg node) Map.empty
   where
@@ -96,6 +91,11 @@ attemptTransform ctx env node =
             Fix . H.CimpleNode . C.Group <$> coalesceAssignments ctx env stmts
         _ -> Nothing
 
+stripLoc :: Node (C.Lexeme Text) -> Node (C.Lexeme Text)
+stripLoc = foldFix $ \case
+    H.CimpleNode n -> Fix $ H.CimpleNode (bimap (\(C.L _ c t) -> C.L (C.AlexPn 0 0 0) c t) id n)
+    H.HicNode n    -> Fix $ H.HicNode (bimap (\(C.L _ c t) -> C.L (C.AlexPn 0 0 0) c t) id n)
+
 coalesceAssignments :: Context -> Map Text Text -> [Node (C.Lexeme Text)] -> Maybe [Node (C.Lexeme Text)]
 coalesceAssignments ctx env stmts =
     case go env stmts of
@@ -113,21 +113,18 @@ coalesceAssignments ctx env stmts =
                     case getType ctx e obj1 of
                         Just tyName ->
                             case Map.lookup tyName (ctxTaggedUnions ctx) of
-                                Just tu | C.lexemeText (tuTagField tu) == tagField && C.lexemeText (tuUnionField tu) == uf ->
-                                    if isCorrectMember tu tagVal mem
-                                    then
-                                        let newStmt = Fix $ H.HicNode $
-                                                TaggedUnionConstruct obj1 isPtr1 (tuName tu) (tuTagField tu) tagVal (tuUnionField tu) (dummyLexeme mem) dataVal
-                                            (rest', _) = go e' ss
-                                        in (newStmt : rest', True)
-                                    else (s1 : rest, restChanged)
+                                Just (TaggedUnion name _ tField _ uField members)
+                                    | C.lexemeText tField == tagField && C.lexemeText uField == uf ->
+                                        if isCorrectMember members tagVal mem
+                                        then
+                                            let newStmt = Fix $ H.HicNode $
+                                                    TaggedUnionConstruct obj1 isPtr1 name tField tagVal uField (dummyLexeme mem) dataVal
+                                                (rest', _) = go e' ss
+                                            in (newStmt : rest', True)
+                                        else (s1 : rest, restChanged)
                                 _ -> (s1 : rest, restChanged)
                         Nothing -> (s1 : rest, restChanged)
             _ -> (s1 : rest, restChanged)
-
-    stripLoc = foldFix $ \case
-        H.CimpleNode n -> Fix $ H.CimpleNode (bimap (\(C.L _ c t) -> C.L (C.AlexPn 0 0 0) c t) id n)
-        H.HicNode n    -> Fix $ H.HicNode (bimap (\(C.L _ c t) -> C.L (C.AlexPn 0 0 0) c t) id n)
 
     matchTagAssign (Fix (H.CimpleNode (C.ExprStmt (Fix (H.CimpleNode (C.AssignExpr lhs C.AopEq val)))))) = do
         (obj, isPtr, field) <- matchAccess lhs
@@ -142,8 +139,8 @@ coalesceAssignments ctx env stmts =
             _ -> Nothing
     matchDataAssign _ = Nothing
 
-    isCorrectMember tu tagVal mem =
-        let bless' v = any (\m -> C.lexemeText (tumEnumVal m) == C.lexemeText v && C.lexemeText (tumMember m) == mem) (tuMembers tu)
+    isCorrectMember members tagVal mem =
+        let bless' v = any (\m -> C.lexemeText (tumEnumVal m) == C.lexemeText v && C.lexemeText (tumMember m) == mem) members
         in case tagVal of
             Fix (H.CimpleNode node) ->
                 case node of
@@ -206,24 +203,40 @@ inferMatch ctx env expr cases = do
     (obj, isPtr, tagField) <- matchTagAccess expr
     tyName <- getType ctx env obj
     tu <- Map.lookup tyName (ctxTaggedUnions ctx)
-    let (caseNodes, defaultNodes) = partitionCases cases
+    guard $ defaultLast cases
+    (caseNodes, defaultNodes) <- partitionCases cases
     hicCases <- mapM (matchCase tu obj isPtr) caseNodes
     defCase <- case defaultNodes of
         []  -> return Nothing
-        [d] -> findDefault d
-        _   -> return Nothing
+        [d] -> Just <$> findDefault d
+        _   -> Nothing
     return $ Fix $ H.HicNode $ Match obj isPtr tagField hicCases defCase
   where
-    partitionCases [] = ([], [])
-    partitionCases (c@(Fix (H.CimpleNode (C.Case _ _))):cs) =
-        let (cas, def) = partitionCases cs in (c:cas, def)
-    partitionCases (d@(Fix (H.CimpleNode (C.Default _))):cs) =
-        let (cas, def) = partitionCases cs in (cas, d:def)
-    partitionCases (Fix (H.CimpleNode (C.Group ss)):cs) =
-        let (cas, def) = partitionCases ss
-            (cas', def') = partitionCases cs
-        in (cas ++ cas', def ++ def')
-    partitionCases (_:cs) = partitionCases cs
+    -- Lowering puts the default last.
+    defaultLast cs = case dropWhile (not . isDefault) (concatMap ungroup cs) of
+        []       -> True
+        _ : rest -> not (any isCase rest)
+    ungroup = \case
+        Fix (H.CimpleNode (C.Group ss)) -> concatMap ungroup ss
+        s                               -> [s]
+    isDefault = \case
+        Fix (H.CimpleNode C.Default{}) -> True
+        _                              -> False
+    isCase = \case
+        Fix (H.CimpleNode C.Case{}) -> True
+        s                           -> isDefault s
+    partitionCases [] = Just ([], [])
+    partitionCases (c@(Fix (H.CimpleNode (C.Case _ _))):cs) = do
+        (cas, def) <- partitionCases cs
+        return (c:cas, def)
+    partitionCases (d@(Fix (H.CimpleNode (C.Default _))):cs) = do
+        (cas, def) <- partitionCases cs
+        return (cas, d:def)
+    partitionCases (Fix (H.CimpleNode (C.Group ss)):cs) = do
+        (cas, def) <- partitionCases ss
+        (cas', def') <- partitionCases cs
+        return (cas ++ cas', def ++ def')
+    partitionCases _ = Nothing
 
     matchTagAccess = matchAccess
 
@@ -235,12 +248,15 @@ inferMatch ctx env expr cases = do
 
     findDefault (Fix (H.CimpleNode (C.Default body))) = do
         guard $ isSupportedBody body
-        return $ Just $ removeTrailingBreak body
+        return $ removeTrailingBreak body
     findDefault _ = Nothing
 
 isSupportedBody :: Node lexeme -> Bool
 isSupportedBody (Fix (H.CimpleNode (C.CompoundStmt stmts))) =
     case reverse stmts of
+        -- Lowering doesn't add a break after one of these.
+        (Fix (H.CimpleNode C.Break):Fix (H.CimpleNode C.Return{}):_) -> False
+        (Fix (H.CimpleNode C.Break):Fix (H.CimpleNode C.Break):_) -> False
         (Fix (H.CimpleNode C.Break):_)      -> True
         (Fix (H.CimpleNode (C.Return _)):_) -> True
         _                                   -> False
@@ -255,31 +271,30 @@ removeTrailingBreak (Fix (H.CimpleNode (C.CompoundStmt stmts))) =
 removeTrailingBreak n = n
 
 liftMemberAccesses :: Context -> H.HicNode (C.Lexeme Text) (Node (C.Lexeme Text)) -> Node (C.Lexeme Text) -> Bool -> Node (C.Lexeme Text) -> Node (C.Lexeme Text)
-liftMemberAccesses _ tu obj isPtr = foldFix $ \f ->
+liftMemberAccesses _ (TaggedUnion _ _ _ _ unionField _) obj isPtr = foldFix $ \f ->
     case f of
         H.CimpleNode (C.MemberAccess base member) ->
-            case matchUnionField base of
-                Just (obj', isPtr', uf) | isPtr' == isPtr && stripLoc obj' == stripLoc obj && uf == C.lexemeText (tuUnionField tu) ->
-                    Fix $ H.HicNode $ TaggedUnionMemberAccess obj' (dummyLexeme uf) member
+            case matchAccess base of
+                Just (obj', isPtr', uf)
+                    | isPtr' == isPtr
+                    && stripLoc obj' == stripLoc obj
+                    && C.lexemeText uf == C.lexemeText unionField ->
+                        Fix $ H.HicNode $ TaggedUnionMemberAccess obj' isPtr' uf member
                 _ -> Fix f
         _ -> Fix f
-  where
-    matchUnionField base = do
-        (o, p, field) <- matchAccess base
-        return (o, p, C.lexemeText field)
-
-    stripLoc = foldFix $ \case
-        H.CimpleNode n -> Fix $ H.CimpleNode (bimap (\(C.L _ c t) -> C.L (C.AlexPn 0 0 0) c t) id n)
-        H.HicNode n    -> Fix $ H.HicNode (bimap (\(C.L _ c t) -> C.L (C.AlexPn 0 0 0) c t) id n)
+liftMemberAccesses _ _ _ _ = id
 
 inferGetter :: Context -> Map Text Text -> C.Scope -> Node (C.Lexeme Text) -> Node (C.Lexeme Text) -> Maybe (Node (C.Lexeme Text))
 inferGetter ctx env scope proto body =
     case body of
         Fix (H.CimpleNode (C.CompoundStmt [Fix (H.CimpleNode (C.Return (Just (Fix (H.CimpleNode (C.TernaryExpr cond thenExpr elseExpr))))))])) -> do
             (obj, isPtr, tagField, tagVal) <- matchTagCheck cond
-            (unionField, member) <- matchMemberAccess thenExpr
+            (obj', isPtr', unionField, member) <- matchMemberAccess thenExpr
+            guard $ isPtr' == isPtr && stripLoc obj' == stripLoc obj
             tyName <- getType ctx env obj
-            _ <- Map.lookup tyName (ctxTaggedUnions ctx)
+            TaggedUnion _ _ expectedTagField _ expectedUnionField _ <- Map.lookup tyName (ctxTaggedUnions ctx)
+            guard $ C.lexemeText tagField == C.lexemeText expectedTagField
+            guard $ C.lexemeText unionField == C.lexemeText expectedUnionField
             return $ Fix $ H.HicNode $ TaggedUnionGet scope proto obj isPtr tagField tagVal unionField member elseExpr
         _ -> Nothing
   where
@@ -289,11 +304,8 @@ inferGetter ctx env scope proto body =
     matchTagCheck _ = Nothing
 
     matchMemberAccess (Fix (H.CimpleNode (C.MemberAccess base member))) = do
-        (_, _, unionField) <- matchAccess base
-        return (unionField, member)
-    matchMemberAccess (Fix (H.CimpleNode (C.PointerAccess base member))) = do
-        (_, _, unionField) <- matchAccess base
-        return (unionField, member)
+        (obj, isPtr, unionField) <- matchAccess base
+        return (obj, isPtr, unionField, member)
     matchMemberAccess _ = Nothing
 
 
@@ -344,7 +356,6 @@ findCommonPrefix (x:xs) = foldl commonPrefix x xs
     commonPrefix a b = T.pack $ map fst $ takeWhile (uncurry (==)) $ zip (T.unpack a) (T.unpack b)
 
 
--- | Phase 3: Validate invariants.
 validate :: Context -> Program (C.Lexeme Text) -> [Text]
 validate ctx (prog :: Program (C.Lexeme Text)) =
     concatMap (validateFile ctx) (Map.toList (progAsts prog))
@@ -365,13 +376,14 @@ validateFile ctx (file, nodes) =
                         in snd body env func safe'
                 in diags ++ concatMap checkCase cases ++ maybe [] (\d -> snd d env func safe) def
 
-            H.HicNode (TaggedUnionGet _ _ obj _isPtr _tf _tagVal uf m elseExpr) ->
+            H.HicNode (TaggedUnionGet _ _ obj isPtr _tf _tagVal uf m elseExpr) ->
                 let safe' = maybe safe (\name -> Map.insertWith Set.union name (Set.singleton (C.lexemeText m)) safe) (matchObjName (fst obj))
+                    baseAccess = Fix (H.CimpleNode (if isPtr then C.PointerAccess (fst obj) uf else C.MemberAccess (fst obj) uf))
                 in snd obj env func safe ++
-                   checkAccess "low-level" ctx env file func safe' (Fix (H.CimpleNode (C.PointerAccess (fst obj) uf))) m ++
+                   checkAccess "low-level" ctx env file func safe' baseAccess m ++
                    snd elseExpr env func safe
 
-            H.HicNode (TaggedUnionMemberAccess obj _uf field) ->
+            H.HicNode (TaggedUnionMemberAccess obj _isPtr _uf field) ->
                 snd obj env func safe ++
                 checkAccess "high-level" ctx env file func safe (fst obj) field
 
@@ -434,13 +446,13 @@ bless ctx env expr val safe name =
         (Just t, Fix (H.CimpleNode node)) ->
             let bless' v =
                     case Map.lookup t (ctxTaggedUnions ctx) of
-                        Just tu ->
-                            case filter (\m -> C.lexemeText (tumEnumVal m) == C.lexemeText v) (tuMembers tu) of
+                        Just (TaggedUnion _ _ _ _ unionField members) ->
+                            case filter (\m -> C.lexemeText (tumEnumVal m) == C.lexemeText v) members of
                                 (m:_) ->
-                                    let safeFields = Set.fromList [C.lexemeText (tumMember m), C.lexemeText (tuUnionField tu)]
+                                    let safeFields = Set.fromList [C.lexemeText (tumMember m), C.lexemeText unionField]
                                     in Map.insertWith Set.union name safeFields safe
                                 []    -> safe
-                        Nothing -> safe
+                        _ -> safe
             in case node of
                 C.VarExpr v       -> bless' v
                 C.LiteralExpr _ v -> bless' v
@@ -486,7 +498,6 @@ isSafe safe obj field =
         Nothing   -> False
 
 
--- | Lowering logic.
 lower :: forall l. H.HicNode l (C.Node l) -> Maybe (C.Node l)
 lower (TaggedUnion name tagType tagField unionType unionField _members) =
     Just $ Fix $ C.Struct name
@@ -509,8 +520,9 @@ lower (Match obj isPtr tagField cases def) =
     lowerCase (MatchCase val body) = Fix $ C.Case val (addTrailingBreak body)
     lowerDefault body = Fix $ C.Default (addTrailingBreak body)
 
-lower (TaggedUnionMemberAccess obj unionField member) =
-    Just $ Fix $ C.MemberAccess (Fix $ C.PointerAccess obj unionField) member
+lower (TaggedUnionMemberAccess obj isPtr unionField member) =
+    let base = if isPtr then Fix (C.PointerAccess obj unionField) else Fix (C.MemberAccess obj unionField)
+    in Just $ Fix $ C.MemberAccess base member
 
 lower (TaggedUnionGetTag scope proto obj isPtr tagField) =
     Just $ Fix $ C.FunctionDefn scope proto $
