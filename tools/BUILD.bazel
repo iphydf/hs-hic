@@ -5,7 +5,9 @@ haskell_binary(
     srcs = ["hic-check.hs"],
     ghcopts = [
         "-rtsopts",
-        "-with-rtsopts=-A64m",
+        # The oldest generation is compacted in place rather than copied:
+        # a third less memory in use for a few percent more time.
+        "-with-rtsopts=-A64m -c",
     ],
     tags = [
         "haskell",

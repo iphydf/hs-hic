@@ -144,6 +144,11 @@ haskell_library(
         "src/Language/Hic/Refined/**/*.hs",
         "src/Language/Hic/Refined/*.hs",
     ]),
+    # The checks spend their time here: these take 3% off it.
+    ghcopts = [
+        "-fexpose-all-unfoldings",
+        "-fspecialise-aggressively",
+    ],
     src_strip_prefix = "src",
     tags = [
         "haskell",

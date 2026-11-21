@@ -124,7 +124,9 @@ When joining two `Var tid (Maybe (Index tid))`:
 If `psPolarity == PJoin` and we encounter mismatched pointers in an invariant
 context, we synthesize a `const` qualifier for the resulting pointer. This
 "shields" the target level, allowing the `Join` to remain a `Pointer`
-(covariant) instead of collapsing to `Top`.
+(covariant) instead of collapsing to `Top`. Where the level can't be
+shielded, the `Join` is a `Pointer` to `Top`, as a `Pointer` to `Top` joined
+with any `Pointer` is.
 
 ## 4. Formal Properties (Axioms)
 
@@ -132,7 +134,8 @@ The `stepTransition` function must satisfy:
 
 1.  **Symmetry**: `step(Pol, qL, qR, A, B) == swap(step(Pol, qR, qL, B, A))`
 2.  **Idempotence**: `step(Pol, q, q, A, A)` must return `A`.
-3.  **Associativity**: `Join(A, Join(B, C)) == Join(Join(A, B), C)`.
+3.  **Associativity**: `Join(A, Join(B, C)) == Join(Join(A, B), C)`, where
+    none of them is `const` (see below).
 4.  **Attribute Monotonicity**:
     -   **Quals, Nullability, Ownership**:
         -   `Join`: LUB of nullability ($Nonnull < Unspecified < Nullable$),
@@ -140,6 +143,18 @@ The `stepTransition` function must satisfy:
             `Ownership` (Unowned wins).
         -   `Meet`: GLB of nullability, `Set.intersection` for `Quals`, and
             `Set.union` for `Ownership` (Owned wins).
+
+A join with a `const` side is `const`, which shields the level as Synthesis
+does. Joined first, a `const` side keeps a mismatch below it from making the
+join `Top`; joined last, it comes too late. Inside a pointer,
+`Array[] ⊔ Array[Conflict]` is `Top`, but `Array[] ⊔ (Array[Conflict] ⊔ const
+Array[])` is a `const Array[]`. So the order of joins matters across `const`,
+and the property tests associativity only where no type is `const`.
+
+We considered modelling `const` so that the order doesn't matter: a join would
+keep which levels a later `const` side could still shield, and be `Top` only
+where nothing can. That's a larger change to the transition rules, and may
+change what hic infers, so it waits until something needs it.
 
 --------------------------------------------------------------------------------
 
