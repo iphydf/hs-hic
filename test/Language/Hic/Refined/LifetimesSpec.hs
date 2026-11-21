@@ -1,0 +1,2222 @@
+{-# LANGUAGE LambdaCase        #-}
+{-# LANGUAGE OverloadedStrings #-}
+module Language.Hic.Refined.LifetimesSpec (spec) where
+
+import           Data.Text                        (Text)
+import qualified Data.Text                        as T
+import           GHC.Stack                        (HasCallStack)
+import           Language.Hic.Core.Errors         (ErrorInfo (..), NullUse (..),
+                                                   TypeError (..))
+import           Language.Hic.Refined.BufferSize  (analyseBufferSizes)
+import           Language.Hic.Refined.Lifetimes   (checkLifetimes)
+import           Language.Hic.Refined.Nullability (analyseNullability)
+import           Language.Hic.TestUtils           (mustParseNodes)
+import           Test.Hspec
+
+-- | The pointers that may point to freed memory where they're used, as
+-- "use what".
+freedErrors :: HasCallStack => [Text] -> IO [Text]
+freedErrors code = do
+    nodes <- mustParseNodes code
+    let files = [("test.c", nodes)]
+        sizes = analyseBufferSizes files
+    return [ describe' (errType ei) | ei <- checkLifetimes sizes (analyseNullability sizes files) files ]
+
+describe' :: TypeError p -> Text
+describe' (MayBeFreed what use) = useOf use <> " " <> what
+  where
+    useOf = \case
+        Dereferenced   -> "deref"
+        Called         -> "call"
+        ArgumentOf f i -> f <> "#" <> T.pack (show i)
+        StoredIn place -> "store " <> place
+        ReturnedFrom f -> "return " <> f
+        UsedBy f       -> "use " <> f
+describe' (LeftFreed what f) = "left " <> f <> " " <> what
+describe' (FreedOnList what _) = "on list " <> what
+describe' (BreaksList what _ _) = "breaks " <> what
+describe' e = T.pack (show e)
+
+shouldReport :: HasCallStack => [Text] -> [Text] -> Expectation
+shouldReport code expected = freedErrors code >>= (`shouldMatchList` expected)
+
+spec :: Spec
+spec = describe "Lifetimes" $ do
+    describe "within a function" $ do
+        it "reports a pointer used after it's freed" $
+            [ "void free(void *_Nullable p);"
+            , "void f(int *_Nonnull p) { free(p); *p = 1; }"
+            ] `shouldReport` ["deref p"]
+
+        it "reports freeing it twice" $
+            [ "void free(void *_Nullable p);"
+            , "void f(int *_Nonnull p) { free(p); free(p); }"
+            ] `shouldReport` ["free#1 p"]
+
+        it "reports a copy used after the original is freed" $
+            [ "void free(void *_Nullable p);"
+            , "int f(int *_Nonnull p) { int *q = p; free(p); return *q; }"
+            ] `shouldReport` ["deref q"]
+
+        it "reports a use after a branch that may have freed it" $
+            [ "void free(void *_Nullable p);"
+            , "int f(int *_Nonnull p, int c) { if (c) { free(p); } return *p; }"
+            ] `shouldReport` ["deref p"]
+
+        it "accepts a field given a new value after it's freed" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "int f(Store *_Nonnull s, int *_Nullable other) { free(s->buf); s->buf = other; return s->buf == nullptr ? 0 : *s->buf; }"
+            ] `shouldReport` []
+
+        it "takes different fields to point to different objects" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable a; int *_Nullable b; } Store;"
+            , "void f(Store *_Nonnull s) { free(s->a); free(s->b); s->a = nullptr; s->b = nullptr; }"
+            ] `shouldReport` []
+
+        it "reports a pointer into an element freed at an index that may be the same" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Peer { int *_Nullable keys; bool pending; } Peer;"
+            , "typedef struct Chat { Peer *_Nullable peers; uint32_t num_peers; } Chat;"
+            , "typedef struct Top { Chat *_Nonnull chats; uint32_t n; } Top;"
+            , "void f(Top *_Nonnull t, uint32_t i, uint32_t j) {"
+            , "  if (i >= t->n || j >= t->n || t->chats[i].peers == nullptr) { return; }"
+            , "  Peer *p = t->chats[i].peers;"
+            , "  free(t->chats[j].peers);"
+            , "  t->chats[j].peers = nullptr;"
+            , "  p->pending = true;"
+            , "}"
+            ] `shouldReport` ["deref p", "left f t->chats[i].peers"]
+
+        it "takes elements at two constant indices to be two elements" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Peer { int *_Nullable keys; bool pending; } Peer;"
+            , "typedef struct Chat { Peer *_Nullable peers; uint32_t num_peers; } Chat;"
+            , "typedef struct Top { Chat *_Nonnull chats; uint32_t n; } Top;"
+            , "void f(Top *_Nonnull t) {"
+            , "  if (t->n < 2 || t->chats[0].peers == nullptr) { return; }"
+            , "  Peer *p = t->chats[0].peers;"
+            , "  free(t->chats[1].peers);"
+            , "  t->chats[1].peers = nullptr;"
+            , "  p->pending = true;"
+            , "}"
+            ] `shouldReport` []
+
+    describe "reallocation" $ do
+        let list use =
+                [ "void *_Nullable realloc(void *_Nullable p, size_t n);"
+                , "typedef struct List { int *_Nullable items; uint32_t n; } List;"
+                , "static int grow(List *_Nonnull l) {"
+                , "  int *items = (int *)realloc(l->items, (l->n + 1) * sizeof(int));"
+                , "  if (items == nullptr) { return -1; }"
+                , "  l->items = items;"
+                , "  ++l->n;"
+                , "  return 0;"
+                , "}"
+                , "int f(List *_Nonnull l) {"
+                , "  if (l->items == nullptr || l->n == 0) { return 0; }"
+                , "  int *first = &l->items[0];"
+                , "  if (grow(l) != 0) { return -1; }"
+                , use
+                , "}"
+                ]
+        it "reports a pointer into an array used after a call may have moved it" $
+            list "  return *first;" `shouldReport` ["deref first"]
+
+        it "accepts the array read again after the call" $
+            list "  return l->items == nullptr ? 0 : l->items[0];" `shouldReport` []
+
+        it "accepts the array reallocated in a loop and read after it" $
+            list "  for (uint32_t i = 0; i < 4; ++i) { if (grow(l) != 0) { return -1; } }\n  return l->items == nullptr ? 0 : l->items[0];" `shouldReport` []
+
+        it "reports a pointer into the array used after a loop that may move it" $
+            list "  for (uint32_t i = 0; i < 4; ++i) { if (grow(l) != 0) { return -1; } }\n  return *first;" `shouldReport` ["deref first"]
+
+        it "takes an array a reallocation moved to be the same array" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "typedef struct Peer { int *_Nullable keys; bool pending; } Peer;"
+            , "typedef struct Chat { Peer *_Nullable peers; uint32_t num_peers; } Chat;"
+            , "void f(Chat *_Nonnull chat) {"
+            , "  if (chat->peers == nullptr) { return; }"
+            , "  for (uint32_t i = 0; i < chat->num_peers; ++i) {"
+            , "    if (!chat->peers[i].pending) { continue; }"
+            , "    free(chat->peers[i].keys);"
+            , "    chat->peers[i] = (Peer) {0};"
+            , "    Peer *tmp = (Peer *)realloc(chat->peers, chat->num_peers * sizeof(Peer));"
+            , "    if (tmp != nullptr) { chat->peers = tmp; }"
+            , "  }"
+            , "}"
+            ] `shouldReport` []
+
+        it "takes an array a callee moved to be the same array" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "void use(const int *_Nullable p);"
+            , "typedef struct Peer { int *_Nullable keys; bool pending; } Peer;"
+            , "typedef struct Chat { Peer *_Nullable peers; uint32_t num_peers; } Chat;"
+            , "static void del(Chat *_Nonnull chat, uint32_t k) {"
+            , "  free(chat->peers[k].keys);"
+            , "  chat->peers[k] = (Peer) {0};"
+            , "  Peer *tmp = (Peer *)realloc(chat->peers, chat->num_peers * sizeof(Peer));"
+            , "  if (tmp != nullptr) { chat->peers = tmp; }"
+            , "}"
+            , "static void del_all(Chat *_Nonnull chat) {"
+            , "  if (chat->peers == nullptr) { return; }"
+            , "  for (uint32_t i = 0; i < chat->num_peers; ++i) { if (chat->peers[i].pending) { del(chat, i); } }"
+            , "}"
+            , "void f(Chat *_Nonnull chat) {"
+            , "  del_all(chat);"
+            , "  if (chat->peers == nullptr) { return; }"
+            , "  for (uint32_t i = 0; i < chat->num_peers; ++i) { use(chat->peers[i].keys); }"
+            , "}"
+            ] `shouldReport` []
+
+        it "reports a pointer into an array a callee moved at an index that may be the same" $
+            [ "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "typedef struct Peer { int *_Nullable keys; bool pending; } Peer;"
+            , "typedef struct Chat { Peer *_Nullable peers; uint32_t num_peers; } Chat;"
+            , "typedef struct Top { Chat *_Nonnull chats; uint32_t n; } Top;"
+            , "static void grow(Chat *_Nonnull chat) {"
+            , "  Peer *tmp = (Peer *)realloc(chat->peers, 8);"
+            , "  if (tmp != nullptr) { chat->peers = tmp; }"
+            , "}"
+            , "void f(Top *_Nonnull t, uint32_t i, uint32_t j) {"
+            , "  if (i >= t->n || j >= t->n || t->chats[i].peers == nullptr) { return; }"
+            , "  Peer *p = t->chats[i].peers;"
+            , "  grow(&t->chats[j]);"
+            , "  p->pending = true;"
+            , "}"
+            ] `shouldReport` ["deref p"]
+
+        it "accepts memory made and freed in a loop" $
+            [ "void *_Nullable malloc(size_t n);"
+            , "void free(void *_Nullable p);"
+            , "int f(void) { int sum = 0; for (int i = 0; i < 4; ++i) { int *q = (int *)malloc(sizeof(int)); if (q == nullptr) { return -1; } *q = i; sum += *q; free(q); } return sum; }"
+            ] `shouldReport` []
+
+        it "keeps the old memory where a reallocation through the memory callbacks fails" $
+            [ "typedef void *_Nullable memory_realloc_cb(void *_Nullable self, void *_Nullable ptr, uint32_t new_size);"
+            , "typedef struct Memory_Funcs { memory_realloc_cb *_Nonnull realloc_callback; } Memory_Funcs;"
+            , "typedef struct Memory { const Memory_Funcs *_Nonnull funcs; void *_Nullable user_data; } Memory;"
+            , "void *_Nullable mem_brealloc(const Memory *_Nonnull mem, void *_Nullable ptr, uint32_t new_size) { void *const new_ptr = mem->funcs->realloc_callback(mem->user_data, ptr, new_size); return new_ptr; }"
+            , "void *_Nullable mem_vrealloc(const Memory *_Nonnull mem, void *_Nullable ptr, uint32_t nmemb, uint32_t size) { const uint32_t bytes = nmemb * size; if (size != 0 && bytes / size != nmemb) { return nullptr; } void *const new_ptr = mem_brealloc(mem, ptr, bytes); return new_ptr; }"
+            , "void use(const int *_Nullable p);"
+            , "typedef struct Mods { const Memory *_Nonnull mem; int *_Nullable mods; uint16_t num; } Mods;"
+            , "void f(Mods *_Nonnull m) { int *tmp = (int *)mem_vrealloc(m->mem, m->mods, m->num, sizeof(int)); if (tmp != nullptr) { m->mods = tmp; } use(m->mods); }"
+            ] `shouldReport` []
+
+        it "keeps what a wrapper of the reallocation says, from each way it returns" $
+            [ "typedef void *_Nullable memory_realloc_cb(void *_Nullable self, void *_Nullable ptr, uint32_t new_size);"
+            , "typedef void memory_dealloc_cb(void *_Nullable self, void *_Nullable ptr);"
+            , "typedef struct Memory_Funcs { memory_realloc_cb *_Nonnull realloc_callback; memory_dealloc_cb *_Nonnull dealloc_callback; } Memory_Funcs;"
+            , "typedef struct Memory { const Memory_Funcs *_Nonnull funcs; void *_Nullable user_data; } Memory;"
+            , "void *_Nullable mem_vrealloc(const Memory *_Nonnull mem, void *_Nullable ptr, uint32_t nmemb, uint32_t size) { const uint32_t bytes = nmemb * size; if (size != 0 && bytes / size != nmemb) { return nullptr; } void *const new_ptr = mem->funcs->realloc_callback(mem->user_data, ptr, bytes); return new_ptr; }"
+            , "void mem_delete(const Memory *_Nonnull mem, void *_Nullable ptr) { mem->funcs->dealloc_callback(mem->user_data, ptr); }"
+            , "int g(const Memory *_Nonnull mem, int *_Nullable copy, uint32_t n) { int *list = (int *)mem_vrealloc(mem, copy, n, sizeof(int)); if (list == nullptr) { mem_delete(mem, copy); return -1; } mem_delete(mem, list); return 0; }"
+            ] `shouldReport` []
+
+        it "keeps the old memory where the reallocation fails" $
+            [ "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "int f(int *_Nonnull p) { int *n = (int *)realloc(p, 8); if (n == nullptr) { return *p; } return *n; }"
+            ] `shouldReport` []
+
+    describe "joins" $ do
+        it "keeps apart a field moved on one way and not on the other" $
+            [ "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "typedef struct List { int *_Nullable items; uint32_t n; } List;"
+            , "int f(List *_Nonnull l, int c) {"
+            , "  if (c) { int *items = (int *)realloc(l->items, 8); if (items == nullptr) { return -1; } l->items = items; }"
+            , "  return l->items == nullptr ? 0 : l->items[0];"
+            , "}"
+            ] `shouldReport` []
+
+        it "keeps an element freed and wiped on one way apart from the way that skips it" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Peer { int *_Nullable recv; bool pending; } Peer;"
+            , "typedef struct Chat { Peer *_Nullable peers; uint32_t num_peers; } Chat;"
+            , "void f(Chat *_Nonnull chat) {"
+            , "  if (chat->peers == nullptr) { return; }"
+            , "  for (uint32_t i = 0; i < chat->num_peers; ++i) {"
+            , "    if (!chat->peers[i].pending) { continue; }"
+            , "    free(chat->peers[i].recv);"
+            , "    chat->peers[i] = (Peer) {0};"
+            , "  }"
+            , "}"
+            ] `shouldReport` []
+
+    describe "what functions make" $ do
+        it "takes what a function making memory returns as new, not as what its arguments lead to" $
+            [ "void *_Nullable malloc(size_t n);"
+            , "void free(void *_Nullable p);"
+            , "typedef struct Box { int x; } Box;"
+            , "typedef struct Pool { int y; } Pool;"
+            , "static Box *_Nullable box_new(Pool *_Nonnull pool) { Box *b = (Box *)malloc(sizeof(Box)); if (b == nullptr) { return nullptr; } b->x = pool->y; return b; }"
+            , "int f(Pool *_Nonnull pool) { Box *a = box_new(pool); Box *b = box_new(pool); if (a == nullptr || b == nullptr) { return 0; } free(a); return b->x; }"
+            ] `shouldReport` []
+
+    describe "lists and lookups" $ do
+        it "accepts freeing a list node by node" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable next; int x; } Node;"
+            , "typedef struct Holder { Node *_Nullable first; } Holder;"
+            , "void f(Holder *_Nonnull h) { Node *n = h->first; while (n != nullptr) { Node *next = n->next; free(n); n = next; } h->first = nullptr; }"
+            ] `shouldReport` []
+
+        it "accepts freeing a list through a copy of the pointer moving on" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable next; uint8_t *_Nullable data; } Node;"
+            , "void wipe(Node *_Nullable p) { while (p != nullptr) { Node *pp = p; p = p->next; free(pp->data); free(pp); } }"
+            ] `shouldReport` []
+
+        it "accepts freeing a list through a copy, by a function of the program" $
+            [ "typedef struct Node { struct Node *_Nullable next; uint8_t *_Nullable data; } Node;"
+            , "static void del(void *_Nullable ptr) { free(ptr); }"
+            , "void wipe(Node *_Nullable p) { while (p != nullptr) { Node *pp = p; p = p->next; del(pp->data); del(pp); } }"
+            ] `shouldReport` []
+
+        it "reports data freed twice through a copy of the pointer moving on" $
+            [ "typedef struct Node { struct Node *_Nullable next; uint8_t *_Nullable data; } Node;"
+            , "void wipe(Node *_Nullable p) { while (p != nullptr) { Node *pp = p; p = p->next; free(pp->data); free(pp->data); free(pp); } }"
+            ] `shouldReport` ["free#1 pp->data"]
+
+        it "accepts freeing a list through a place moving on" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable next; int x; } Node;"
+            , "typedef struct Loop { Node *_Nullable deleted; } Loop;"
+            , "void drain(Loop *_Nonnull ev) { while (ev->deleted != nullptr) { Node *next = ev->deleted->next; free(ev->deleted); ev->deleted = next; } }"
+            ] `shouldReport` []
+
+        it "reports a node kept from before the list is freed" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable next; int x; } Node;"
+            , "typedef struct Holder { Node *_Nullable first; } Holder;"
+            , "int f(Holder *_Nonnull h) { Node *first = h->first; Node *n = h->first; while (n != nullptr) { Node *next = n->next; free(n); n = next; } h->first = nullptr; return first == nullptr ? 0 : first->x; }"
+            ] `shouldReport` ["deref first"]
+
+        it "reports the next node freed through another pointer" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable next; int x; } Node;"
+            , "void f(Node *_Nonnull n) { Node *next = n->next; free(next); free(n->next); n->next = nullptr; }"
+            ] `shouldReport` ["free#1 n->next"]
+
+        it "takes a node out of a list linked both ways before it's freed" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable prev; struct Node *_Nullable next; int dead; } Node;"
+            , "typedef struct List { Node *_Nullable root; } List;"
+            , "Node *_Nullable add(List *_Nonnull l) { Node *n = (Node *)calloc(1, sizeof(Node)); if (n == nullptr) { return nullptr; } n->prev = nullptr; if (l->root != nullptr) { l->root->prev = n; } n->next = l->root; l->root = n; return n; }"
+            , "static void take(List *_Nonnull l, Node *_Nonnull n)"
+            , "{"
+            , "    if (n->prev != nullptr) { n->prev->next = n->next; } else { l->root = n->next; }"
+            , "    if (n->next != nullptr) { n->next->prev = n->prev; }"
+            , "    free(n);"
+            , "}"
+            , "void sweep(List *_Nonnull l) { Node *n = l->root; while (n != nullptr) { if (n->dead != 0) { Node *gone = n; n = n->next; take(l, gone); continue; } n = n->next; } }"
+            ] `shouldReport` []
+
+        it "keeps the marks on a list linked both ways where a store doesn't keep it" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable prev; struct Node *_Nullable next; int dead; } Node;"
+            , "typedef struct List { Node *_Nullable root; } List;"
+            , "Node *_Nullable add(List *_Nonnull l) { Node *n = (Node *)calloc(1, sizeof(Node)); if (n == nullptr) { return nullptr; } n->prev = nullptr; if (l->root != nullptr) { l->root->prev = n; } n->next = l->root; l->root = n; return n; }"
+            , "static void take(List *_Nonnull l, Node *_Nonnull n)"
+            , "{"
+            , "    if (n->prev != nullptr) { n->prev->next = n->next; } else { l->root = n->next; }"
+            , "    if (n->next != nullptr) { n->next->prev = n->prev; }"
+            , "    free(n);"
+            , "}"
+            , "void cut(List *_Nonnull l) { if (l->root != nullptr) { l->root->next = nullptr; } }"
+            , "void sweep(List *_Nonnull l) { Node *n = l->root; while (n != nullptr) { if (n->dead != 0) { Node *gone = n; n = n->next; take(l, gone); continue; } n = n->next; } }"
+            ] `shouldReport` ["use take (*l->root->next)->next", "use take l->root->next", "use take l->root->next->next", "left sweep l->root"]
+
+        it "keeps the marks on a list linked both ways where a node has its bytes cleared" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable prev; struct Node *_Nullable next; int dead; } Node;"
+            , "typedef struct List { Node *_Nullable root; } List;"
+            , "Node *_Nullable add(List *_Nonnull l) { Node *n = (Node *)calloc(1, sizeof(Node)); if (n == nullptr) { return nullptr; } n->prev = nullptr; if (l->root != nullptr) { l->root->prev = n; } n->next = l->root; l->root = n; return n; }"
+            , "static void take(List *_Nonnull l, Node *_Nonnull n)"
+            , "{"
+            , "    if (n->prev != nullptr) { n->prev->next = n->next; } else { l->root = n->next; }"
+            , "    if (n->next != nullptr) { n->next->prev = n->prev; }"
+            , "    free(n);"
+            , "}"
+            , "void sweep(List *_Nonnull l) { Node *n = l->root; while (n != nullptr) { if (n->dead != 0) { Node *gone = n; n = n->next; take(l, gone); continue; } n = n->next; } }"
+            , "void wipe(Node *_Nonnull n) { memset(n, 0, sizeof(Node)); }"
+            ] `shouldReport` ["use take (*l->root->next)->next", "use take l->root->next", "use take l->root->next->next", "left sweep l->root"]
+
+        it "reports a node taken out of a list that a variable still points to" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable prev; struct Node *_Nullable next; int dead; } Node;"
+            , "typedef struct List { Node *_Nullable root; } List;"
+            , "Node *_Nullable add(List *_Nonnull l) { Node *n = (Node *)calloc(1, sizeof(Node)); if (n == nullptr) { return nullptr; } n->prev = nullptr; if (l->root != nullptr) { l->root->prev = n; } n->next = l->root; l->root = n; return n; }"
+            , "static void take(List *_Nonnull l, Node *_Nonnull n)"
+            , "{"
+            , "    if (n->prev != nullptr) { n->prev->next = n->next; } else { l->root = n->next; }"
+            , "    if (n->next != nullptr) { n->next->prev = n->prev; }"
+            , "    free(n);"
+            , "}"
+            , "int f(List *_Nonnull l) { Node *n = l->root; if (n == nullptr) { return 0; } take(l, n); return n->dead; }"
+            ] `shouldReport` ["deref n"]
+
+        it "takes the last node of a queue to have no next" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+            , "typedef struct Server { Conn *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Conn *cons = (Conn *)realloc(sv->cons, (sv->n + 1) * sizeof(Conn)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "int handle(Server *_Nonnull sv, uint32_t i) { grow(sv); if (sv->cons == nullptr || i >= sv->n) { return -1; } return write(&sv->cons[i]); }"
+            ] `shouldReport` []
+
+        it "takes no queue where a node may be added without becoming the last" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->next = nullptr; if (p != nullptr) { p->next = n; if (n->sent == 3) { return false; } } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+            , "typedef struct Server { Conn *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Conn *cons = (Conn *)realloc(sv->cons, (sv->n + 1) * sizeof(Conn)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "int handle(Server *_Nonnull sv, uint32_t i) { grow(sv); if (sv->cons == nullptr || i >= sv->n) { return -1; } return write(&sv->cons[i]); }"
+            ] `shouldReport` ["left handle sv->cons[i].last->next", "left handle (*sv->cons)->next"]
+
+        it "takes no queue where the pointer to what holds the last node changes on the way" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull a, Conn *_Nonnull b) { Conn *c = a; Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; c = b; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c, Conn *_Nonnull d) { if (send(c) == -1) { return add(c, d) ? 1 : 0; } return 1; }"
+            , "typedef struct Server { Conn *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Conn *cons = (Conn *)realloc(sv->cons, (sv->n + 1) * sizeof(Conn)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "int handle(Server *_Nonnull sv, uint32_t i, uint32_t k) { grow(sv); if (sv->cons == nullptr || i >= sv->n || k >= sv->n) { return -1; } return write(&sv->cons[i], &sv->cons[k]); }"
+            ] `shouldReport` ["left handle sv->cons[i].last->next", "left handle (*sv->cons)->next"]
+
+        it "takes no queue where what holds the last node is copied" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+            , "typedef struct Server { Conn *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Conn *cons = (Conn *)realloc(sv->cons, (sv->n + 1) * sizeof(Conn)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "int handle(Server *_Nonnull sv, uint32_t i) { grow(sv); if (sv->cons == nullptr || i >= sv->n) { return -1; } return write(&sv->cons[i]); }"
+            , "void dup(Conn *_Nonnull a, const Conn *_Nonnull b) { *a = *b; }"
+            ] `shouldReport` ["left handle sv->cons[i].last->next", "left handle (*sv->cons)->next"]
+
+        it "takes a queue where what holds the last node is only moved" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+            , "typedef struct Server { Conn *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Conn *cons = (Conn *)realloc(sv->cons, (sv->n + 1) * sizeof(Conn)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "int handle(Server *_Nonnull sv, uint32_t i) { grow(sv); if (sv->cons == nullptr || i >= sv->n) { return -1; } return write(&sv->cons[i]); }"
+            , "void move(Conn *_Nonnull a, Conn *_Nonnull b) { *a = *b; memset(b, 0, sizeof(Conn)); }"
+            ] `shouldReport` []
+
+        it "takes nodes freed from the front of a queue to be in none of the queues" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+            , "typedef struct Chat { Conn *_Nullable con; int state; } Chat;"
+            , "typedef struct Top { Chat *_Nullable chats; uint32_t n; } Top;"
+            , "static void regrow(Top *_Nonnull t) { Chat *chats = (Chat *)realloc(t->chats, (t->n + 1) * sizeof(Chat)); if (chats == nullptr) { return; } t->chats = chats; ++t->n; }"
+            , "void two(Top *_Nonnull t, uint32_t i, uint32_t j) { regrow(t); if (t->chats == nullptr || i >= t->n || j >= t->n) { return; } if (t->chats[i].con != nullptr) { write(t->chats[i].con); } if (t->chats[j].con != nullptr) { write(t->chats[j].con); } }"
+            ] `shouldReport` []
+
+        it "takes no queue where a walk doesn't reset the last node" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+            , "typedef struct Server { Conn *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Conn *cons = (Conn *)realloc(sv->cons, (sv->n + 1) * sizeof(Conn)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "int handle(Server *_Nonnull sv, uint32_t i) { grow(sv); if (sv->cons == nullptr || i >= sv->n) { return -1; } return write(&sv->cons[i]); }"
+            ] `shouldReport` ["left handle sv->cons[i].last->next", "left handle (*sv->cons)->next"]
+
+        it "takes no queue where another field holds a node" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+            , "typedef struct Chat { Conn *_Nullable con; int state; } Chat;"
+            , "typedef struct Top { Chat *_Nullable chats; uint32_t n; } Top;"
+            , "static void regrow(Top *_Nonnull t) { Chat *chats = (Chat *)realloc(t->chats, (t->n + 1) * sizeof(Chat)); if (chats == nullptr) { return; } t->chats = chats; ++t->n; }"
+            , "typedef struct Keep { Node *_Nullable kept; } Keep;"
+            , "void keep(Keep *_Nonnull k, const Conn *_Nonnull c) { k->kept = c->first; }"
+            , "void two(Top *_Nonnull t, uint32_t i, uint32_t j) { regrow(t); if (t->chats == nullptr || i >= t->n || j >= t->n) { return; } if (t->chats[i].con != nullptr) { write(t->chats[i].con); } if (t->chats[j].con != nullptr) { write(t->chats[j].con); } }"
+            ] `shouldReport` ["left two t->chats[i].con->last->next", "left two (*t->chats)->next", "left two (*t->chats[i].con)->next", "left two t->chats[i].con->first", "left two t->chats[j].con->last->next", "left two (*t->chats)->first", "left two (*t->chats[j].con)->next"]
+
+        it "reports a node of a queue kept in a variable across a call that frees it" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+            , "typedef struct Chat { Conn *_Nullable con; int state; } Chat;"
+            , "typedef struct Top { Chat *_Nullable chats; uint32_t n; } Top;"
+            , "static void regrow(Top *_Nonnull t) { Chat *chats = (Chat *)realloc(t->chats, (t->n + 1) * sizeof(Chat)); if (chats == nullptr) { return; } t->chats = chats; ++t->n; }"
+            , "int two(Top *_Nonnull t, uint32_t i) { regrow(t); if (t->chats == nullptr || i >= t->n || t->chats[i].con == nullptr) { return 0; } const Node *n = t->chats[i].con->first; if (n == nullptr) { return 0; } write(t->chats[i].con); return n->sent; }"
+            ] `shouldReport` ["deref n"]
+
+        it "takes a node freed with its flag clear to be on no list with flags" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            ] `shouldReport` []
+
+        it "reports a node of a list with flags freed where its flag isn't known to be clear" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            ] `shouldReport` ["on list watch"]
+
+        it "takes a new node to be on no list with flags" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "Ev_Watch *_Nullable ev_add(Ev *_Nonnull ev, int sock) { Ev_Watch *watch = (Ev_Watch *)calloc(1, sizeof(Ev_Watch)); if (watch == nullptr) { return nullptr; } watch->sock = sock; if (sock < 0) { free(watch); return nullptr; } ++ev->watches_count; return watch; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            ] `shouldReport` []
+
+        it "reports a new node freed after a call that may have put it on the list" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "typedef bool ev_add_cb(void *_Nullable self, Ev_Watch *_Nonnull watch, int sock);"
+            , "static bool os_add(void *_Nullable self, Ev_Watch *_Nonnull watch, int sock) { Ev *ev = (Ev *)self; if (ev != nullptr && sock == 7) { ev_del(ev, watch); return false; } return true; }"
+            , "typedef struct Ev_Funcs { ev_add_cb *_Nonnull add_callback; } Ev_Funcs;"
+            , "static const Ev_Funcs os_funcs = { os_add };"
+            , "const Ev_Funcs *_Nonnull os_ev_funcs(void) { return &os_funcs; }"
+            , "Ev_Watch *_Nullable ev_add(Ev *_Nonnull ev, const Ev_Funcs *_Nonnull funcs, int sock) { Ev_Watch *watch = (Ev_Watch *)calloc(1, sizeof(Ev_Watch)); if (watch == nullptr) { return nullptr; } watch->sock = sock; if (!funcs->add_callback(ev, watch, sock)) { free(watch); return nullptr; } ++ev->watches_count; return watch; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            ] `shouldReport` ["on list watch"]
+
+        it "reports a store that clears the flag of a list with flags" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "void ev_reuse(Ev_Watch *_Nonnull watch) { watch->deleted = false; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            ] `shouldReport` ["breaks watch->deleted"]
+
+        it "reports the flag of a list with flags flipped in place" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "void ev_flip(Ev_Watch *_Nonnull watch) { watch->deleted ^= true; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            ] `shouldReport` ["breaks watch->deleted"]
+
+        it "reports a store to a link of a list with flags that isn't a push" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "void ev_put(Ev *_Nonnull ev, Ev_Watch *_Nonnull w) { ev->deleted = w; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            ] `shouldReport` ["breaks ev->deleted"]
+
+        it "reports a node of a list with flags stored to whole, also with zeros" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            , "static const Ev_Watch empty_watch = {0};"
+            , "void ev_reset(Ev_Watch *_Nonnull watch) { *watch = empty_watch; }"
+            ] `shouldReport` ["breaks *watch"]
+
+        it "reports a struct with a node of a list with flags in it cleared" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            , "typedef struct Box { int id; Ev_Watch w; } Box;"
+            , "void box_wipe(Box *_Nonnull b) { memset(b, 0, sizeof(Box)); }"
+            ] `shouldReport` ["breaks b"]
+
+        it "reports the address of a field of a list with flags" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            , "void ev_peek(Ev_Watch *_Nonnull watch, bool *_Nonnull *_Nonnull out) { *out = &watch->deleted; }"
+            ] `shouldReport` ["breaks &watch->deleted"]
+
+        it "lets any function set the flag of a list with flags" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
+            , "void ev_mark(Ev_Watch *_Nonnull watch) { watch->deleted = true; }"
+            ] `shouldReport` []
+
+        it "reports a node of a list with flags used after the call that frees it" $
+            [ "typedef struct Ev_Watch Ev_Watch;"
+            , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+            , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+            , "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            , "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+            , "typedef struct Con { Ev *_Nonnull ev; Ev_Watch *_Nullable watch; int id; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void grow(Server *_Nonnull sv) { Con *cons = (Con *)realloc(sv->cons, (sv->n + 1) * sizeof(Con)); if (cons == nullptr) { return; } sv->cons = cons; ++sv->n; }"
+            , "static void kill_con(Con *_Nonnull con) { if (con->watch == nullptr) { return; } ev_del(con->ev, con->watch); con->watch = nullptr; }"
+            , "int one(Server *_Nonnull sv, uint32_t i) { grow(sv); if (sv->cons == nullptr || i >= sv->n) { return 0; } Con *con = &sv->cons[i]; if (con->watch == nullptr) { return 0; } ev_del(con->ev, con->watch); return con->watch->sock; }"
+            ] `shouldReport` ["deref con->watch", "left one sv->cons[i].watch"]
+
+        it "knows what a lookup returns a pointer into" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Conn { int x; } Conn;"
+            , "typedef struct Table { Conn *_Nullable conns; uint32_t n; int *_Nullable other; } Table;"
+            , "static Conn *_Nullable get(Table *_Nonnull t, uint32_t i) { if (i >= t->n || t->conns == nullptr) { return nullptr; } return &t->conns[i]; }"
+            , "static void drop_other(Table *_Nonnull t) { free(t->other); t->other = nullptr; }"
+            , "int f(Table *_Nonnull t, uint32_t i) { Conn *c = get(t, i); if (c == nullptr) { return 0; } drop_other(t); return c->x; }"
+            ] `shouldReport` []
+
+        it "reports a pointer from a lookup used after what it points into is freed" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Conn { int x; } Conn;"
+            , "typedef struct Table { Conn *_Nullable conns; uint32_t n; } Table;"
+            , "static Conn *_Nullable get(Table *_Nonnull t, uint32_t i) { if (i >= t->n || t->conns == nullptr) { return nullptr; } return &t->conns[i]; }"
+            , "static void drop(Table *_Nonnull t) { free(t->conns); t->conns = nullptr; t->n = 0; }"
+            , "int f(Table *_Nonnull t, uint32_t i) { Conn *c = get(t, i); if (c == nullptr) { return 0; } drop(t); return c->x; }"
+            ] `shouldReport` ["deref c"]
+
+        it "keeps the element a lookup returns a pointer to" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Conn { int *_Nullable buf; } Conn;"
+            , "typedef struct Table { Conn *_Nullable conns; uint32_t n; } Table;"
+            , "static Conn *_Nullable get(Table *_Nonnull t, uint32_t i) { if (i >= t->n || t->conns == nullptr) { return nullptr; } return &t->conns[i]; }"
+            , "int f(Table *_Nonnull t) { Conn *a = get(t, 0); Conn *b = get(t, 1); if (a == nullptr || b == nullptr) { return 0; } int *keep = b->buf; free(a->buf); a->buf = nullptr; return keep == nullptr ? 0 : *keep; }"
+            ] `shouldReport` []
+
+        it "takes an element at an index as another once the index changes" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Entry { int *_Nullable data; } Entry;"
+            , "typedef struct Table { Entry entries[4]; } Table;"
+            , "void f(Table *_Nonnull t) { for (uint32_t i = 0; i < 4; ++i) { free(t->entries[i].data); t->entries[i].data = nullptr; } }"
+            ] `shouldReport` []
+
+    describe "what calls hic knows nothing of return" $ do
+        it "takes it to be in an object of the type it's returned as" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Log { int level; } Log;"
+            , "typedef struct Loop { int fd; } Loop;"
+            , "typedef Loop *_Nullable loop_new_cb(void *_Nullable data, const Log *_Nonnull log);"
+            , "void loop_kill(Loop *_Nullable loop);"
+            , "void log_kill(Log *_Nullable log);"
+            , "void f(loop_new_cb *_Nonnull make, Log *_Nonnull log) { Loop *loop = make(nullptr, log); loop_kill(loop); log_kill(log); }"
+            , "void loop_kill(Loop *_Nullable loop) { free(loop); }"
+            ] `shouldReport` []
+
+        it "knows the type of memory a function makes" $
+            [ "void *_Nullable malloc(size_t n);"
+            , "void free(void *_Nullable p);"
+            , "typedef struct Log { int level; } Log;"
+            , "typedef struct Loop { int fd; } Loop;"
+            , "typedef Loop *_Nullable loop_new_cb(void *_Nullable data, const Log *_Nonnull log);"
+            , "static Log *_Nullable log_new(void) { return (Log *)malloc(sizeof(Log)); }"
+            , "void f(loop_new_cb *_Nonnull make) { Log *log = log_new(); if (log == nullptr) { return; } Loop *loop = make(nullptr, log); free(loop); free(log); }"
+            ] `shouldReport` []
+
+        it "knows the type of a place a function it calls frees" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Conn { int x; } Conn;"
+            , "typedef struct Bag { int *_Nullable items; } Bag;"
+            , "typedef struct Table { Bag bag; Conn *_Nullable conns; } Table;"
+            , "Conn *_Nullable lookup(Table *_Nonnull t, uint32_t i);"
+            , "static void empty(Bag *_Nonnull bag) { free(bag->items); bag->items = nullptr; }"
+            , "int f(Table *_Nonnull t, uint32_t i) { Conn *c = lookup(t, i); if (c == nullptr) { return 0; } empty(&t->bag); return c->x; }"
+            ] `shouldReport` []
+
+        it "takes it to be the object it's given where the types allow" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Log { int level; } Log;"
+            , "typedef Log *_Nullable pass_cb(Log *_Nonnull log);"
+            , "int f(pass_cb *_Nonnull pass, Log *_Nonnull log) { Log *same = pass(log); free(same); return log->level; }"
+            ] `shouldReport` ["deref log"]
+
+    describe "what functions free" $ do
+        it "knows what a function frees through its parameter" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; int x; } Store;"
+            , "static void kill(Store *_Nonnull s) { free(s->buf); free(s); }"
+            , "void f(Store *_Nonnull s) { kill(s); s->x = 1; }"
+            ] `shouldReport` ["deref s"]
+
+        it "knows the type of an object a function frees as one it's given" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Peer { int x; } Peer;"
+            , "typedef struct Chats { int n; } Chats;"
+            , "void *_Nullable peer_object(const Chats *_Nonnull c, int i);"
+            , "static void peer_kill(Peer *_Nullable peer) { free(peer); }"
+            , "int f(Chats *_Nonnull c) { peer_kill(peer_object(c, 0)); return c->n; }"
+            ] `shouldReport` []
+
+        it "knows the type of an object a function frees through a void pointer" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Peer { int x; } Peer;"
+            , "typedef struct Chats { int n; } Chats;"
+            , "void *_Nullable peer_object(const Chats *_Nonnull c, int i);"
+            , "static void peer_delete(void *_Nullable object) { Peer *peer = (Peer *)object; if (peer == nullptr) { return; } free(object); }"
+            , "int f(Chats *_Nonnull c) { peer_delete(peer_object(c, 0)); return c->n; }"
+            ] `shouldReport` []
+
+        it "takes an object freed through a void pointer to be anything given" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Chats { int n; } Chats;"
+            , "void *_Nullable peer_object(const Chats *_Nonnull c, int i);"
+            , "static void drop(void *_Nullable object) { free(object); }"
+            , "int f(Chats *_Nonnull c) { drop(peer_object(c, 0)); return c->n; }"
+            ] `shouldReport` ["deref c"]
+
+        it "knows a call through the memory callback frees its argument" $
+            [ "typedef void memory_dealloc_cb(void *_Nullable self, void *_Nullable ptr);"
+            , "typedef struct Memory_Funcs { memory_dealloc_cb *_Nonnull dealloc_callback; } Memory_Funcs;"
+            , "typedef struct Memory { const Memory_Funcs *_Nonnull funcs; void *_Nullable user_data; } Memory;"
+            , "void mem_delete(const Memory *_Nonnull mem, void *_Nullable ptr) { mem->funcs->dealloc_callback(mem->user_data, ptr); }"
+            , "void f(const Memory *_Nonnull mem, int *_Nonnull p) { mem_delete(mem, p); *p = 1; }"
+            ] `shouldReport` ["deref p"]
+
+        it "knows a function frees what it reaches from an array it's given" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Secrets { int k; } Secrets;"
+            , "typedef struct Chat { Secrets *_Nullable secrets; } Chat;"
+            , "typedef struct Session { Chat *_Nullable chats; uint32_t num_chats; } Session;"
+            , "static void free_secrets(Session *_Nonnull c, uint32_t first) { for (uint32_t i = first; i < c->num_chats; ++i) { free(c->chats[i].secrets); } }"
+            , "int f(Session *_Nonnull c) { free_secrets(c, 0); int k = c->chats[0].secrets->k; free(c->chats); c->chats = nullptr; return k; }"
+            ] `shouldReport` ["deref c->chats[0].secrets"]
+
+    describe "what functions leave" $ do
+        it "reports a field left pointing to freed memory" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "void drop(Store *_Nonnull s) { free(s->buf); }"
+            ] `shouldReport` ["left drop s->buf"]
+
+        it "accepts a field given a new value after it's freed" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "void drop(Store *_Nonnull s) { free(s->buf); s->buf = nullptr; }"
+            ] `shouldReport` []
+
+        it "takes a field of a freed object to be gone with it" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "void kill(Store *_Nonnull s) { free(s->buf); free(s); }"
+            ] `shouldReport` []
+
+        it "keeps a reset on one way apart from another way that frees nothing" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Opts { int *_Nullable owned; int x; } Opts;"
+            , "void reset(Opts *_Nullable o) { if (o != nullptr) { free(o->owned); const Opts empty = {nullptr}; *o = empty; } }"
+            ] `shouldReport` []
+
+        it "takes clearing all of an object as a new value for each place in it" $
+            [ "void free(void *_Nullable p);"
+            , "void crypto_memzero(void *_Nonnull data, size_t length);"
+            , "typedef struct Con { int *_Nullable buf; int status; } Con;"
+            , "typedef struct Server { Con *_Nullable cons; uint32_t n; } Server;"
+            , "static void wipe_con(Con *_Nonnull con) { free(con->buf); crypto_memzero(con, sizeof(Con)); }"
+            , "void kill_con(Server *_Nonnull s, uint32_t i) { if (i >= s->n || s->cons == nullptr) { return; } wipe_con(&s->cons[i]); }"
+            ] `shouldReport` []
+
+        it "doesn't take clearing a part of an object as clearing all of it" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nonnull memset(void *_Nonnull s, int c, size_t n);"
+            , "typedef struct Con { int status; int *_Nullable buf; } Con;"
+            , "void wipe_con(Con *_Nonnull con) { free(con->buf); memset(con, 0, sizeof(int)); }"
+            ] `shouldReport` ["left wipe_con con->buf"]
+
+        it "takes a place a call changes as what the call gave it, not as freed" $
+            [ "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "typedef struct Peer { int x; } Peer;"
+            , "typedef struct Chat { Peer *_Nullable peers; uint32_t n; } Chat;"
+            , "typedef struct Chats { Chat *_Nullable chats; uint32_t n; } Chats;"
+            , "static int grow_chats(Chats *_Nonnull g) { Chat *c = (Chat *)realloc(g->chats, (g->n + 1) * sizeof(Chat)); if (c == nullptr) { return -1; } g->chats = c; ++g->n; return 0; }"
+            , "static Chat *_Nullable get(Chats *_Nonnull g, uint32_t i) { if (i >= g->n || g->chats == nullptr) { return nullptr; } return &g->chats[i]; }"
+            , "static int add_peer(Chats *_Nonnull g, uint32_t i) { Chat *chat = get(g, i); if (chat == nullptr) { return -1; } Peer *p = (Peer *)realloc(chat->peers, (chat->n + 1) * sizeof(Peer)); if (p == nullptr) { return -1; } chat->peers = p; ++chat->n; return 0; }"
+            , "int add(Chats *_Nonnull g, uint32_t i) { if (grow_chats(g) != 0) { return -1; } return add_peer(g, i); }"
+            ] `shouldReport` []
+
+        it "reports a pointer freed in an array and read from the array it was reallocated to" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "typedef struct Item { int *_Nullable data; } Item;"
+            , "int f(Item *_Nonnull items) {"
+            , "    free(items[0].data);"
+            , "    Item *bigger = (Item *)realloc(items, 4 * sizeof(Item));"
+            , "    if (bigger == nullptr) { return 0; }"
+            , "    int *d = bigger[0].data;"
+            , "    if (d == nullptr) { return 0; }"
+            , "    return *d;"
+            , "}"
+            ] `shouldReport` ["deref d", "left f items[0].data"]
+
+        it "knows a function returns the array it reallocates" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "typedef struct Item { int *_Nullable data; } Item;"
+            , "static Item *_Nullable grow(Item *_Nonnull items) { return (Item *)realloc(items, 4 * sizeof(Item)); }"
+            , "int f(Item *_Nonnull items) {"
+            , "    free(items[0].data);"
+            , "    Item *bigger = grow(items);"
+            , "    if (bigger == nullptr) { return 0; }"
+            , "    int *d = bigger[0].data;"
+            , "    if (d == nullptr) { return 0; }"
+            , "    return *d;"
+            , "}"
+            ] `shouldReport` ["deref d", "left f items[0].data"]
+
+        it "knows a function moves the array a place holds" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "void abort(void);"
+            , "typedef struct Item { int *_Nullable data; } Item;"
+            , "typedef struct Session { Item *_Nonnull items; } Session;"
+            , "static void grow(Session *_Nonnull s) {"
+            , "    Item *t = (Item *)realloc(s->items, 4 * sizeof(Item));"
+            , "    if (t == nullptr) { abort(); }"
+            , "    s->items = t;"
+            , "}"
+            , "int f(Session *_Nonnull s) {"
+            , "    free(s->items[0].data);"
+            , "    grow(s);"
+            , "    int *d = s->items[0].data;"
+            , "    if (d == nullptr) { return 0; }"
+            , "    return *d;"
+            , "}"
+            ] `shouldReport` ["deref d", "left f s->items[0].data"]
+
+        it "takes a local pointer into an object as a place in it" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Conn { int *_Nullable buf; } Conn;"
+            , "typedef struct Table { Conn *_Nullable conns; } Table;"
+            , "void drop(Table *_Nonnull t, uint32_t i) { Conn *c = &t->conns[i]; free(c->buf); }"
+            ] `shouldReport` ["left drop t->conns[i].buf"]
+
+        it "leaves what a function leaves to its caller" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "static void drop(Store *_Nonnull s) { free(s->buf); }"
+            , "void reset(Store *_Nonnull s) { drop(s); s->buf = nullptr; }"
+            , "void leave(Store *_Nonnull s) { drop(s); }"
+            , "int read(Store *_Nonnull s) { drop(s); int x = *s->buf; s->buf = nullptr; return x; }"
+            ] `shouldReport` ["left leave s->buf", "deref s->buf"]
+
+        it "reports what a function leaves in the memory it returns" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable malloc(size_t n);"
+            , "typedef struct Box { int *_Nullable buf; } Box;"
+            , "static Box *_Nullable make(void) {"
+            , "    Box *b = (Box *)malloc(sizeof(Box));"
+            , "    if (b == nullptr) { return nullptr; }"
+            , "    b->buf = (int *)malloc(sizeof(int));"
+            , "    free(b->buf);"
+            , "    return b;"
+            , "}"
+            , "int f(void) { Box *b = make(); if (b == nullptr || b->buf == nullptr) { return 0; } return *b->buf; }"
+            ] `shouldReport` ["left make (memory from malloc, line 5)->buf"]
+
+        it "reports what a callback leaves" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "typedef void drop_cb(Store *_Nonnull s);"
+            , "void set_drop(drop_cb *_Nonnull cb);"
+            , "static void drop(Store *_Nonnull s) { free(s->buf); }"
+            , "void f(void) { set_drop(drop); }"
+            ] `shouldReport` ["left drop s->buf"]
+
+        it "leaves the elements a walk of an array frees" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Secrets { int k; } Secrets;"
+            , "typedef struct Chat { Secrets *_Nullable secrets; } Chat;"
+            , "typedef struct Session { Chat *_Nullable chats; uint32_t num_chats; } Session;"
+            , "void free_secrets(Session *_Nonnull c) { for (uint32_t i = 0; i < c->num_chats; ++i) { free(c->chats[i].secrets); } }"
+            , "void kill(Session *_Nonnull c) { for (uint32_t i = 0; i < c->num_chats; ++i) { free(c->chats[i].secrets); } free(c->chats); free(c); }"
+            ] `shouldReport` ["left free_secrets c->chats[*].secrets"]
+
+        it "takes fields with the same name in different structs apart" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "typedef struct Events { int *_Nullable events; uint32_t size; } Events;"
+            , "typedef struct State { Events *_Nullable events; } State;"
+            , "static bool grow(Events *_Nonnull events) { int *more = (int *)realloc(events->events, (events->size + 1) * sizeof(int)); if (more == nullptr) { return false; } events->events = more; ++events->size; return true; }"
+            , "static void add(State *_Nonnull state) { if (state->events == nullptr) { return; } if (!grow(state->events)) { return; } }"
+            , "void handle(State *_Nonnull state) { add(state); }"
+            ] `shouldReport` []
+
+    describe "copies" $ do
+        it "takes a struct given a global of zeros to hold none of the global's pointers" $
+            [ "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "void use(const int *_Nullable p);"
+            , "typedef struct Item { int *_Nullable data; } Item;"
+            , "static const Item empty_item = {nullptr};"
+            , "void f(Item *_Nonnull a, Item *_Nonnull b)"
+            , "{"
+            , "    *a = empty_item;"
+            , "    *b = empty_item;"
+            , "    int *t = (int *)realloc(a->data, 8);"
+            , "    if (t == nullptr) { return; }"
+            , "    a->data = t;"
+            , "    use(b->data);"
+            , "}"
+            ] `shouldReport` []
+
+        it "reports a pointer stored through the address of a global that starts as zeros" $
+            [ "void free(void *_Nullable p);"
+            , "void use(const int *_Nullable p);"
+            , "typedef struct Item { int *_Nullable data; } Item;"
+            , "static Item spare = {nullptr};"
+            , "static void fill(Item *_Nonnull it, int *_Nullable d) { it->data = d; }"
+            , "void f(Item *_Nonnull a, int *_Nonnull d)"
+            , "{"
+            , "    fill(&spare, d);"
+            , "    free(d);"
+            , "    *a = spare;"
+            , "    use(a->data);"
+            , "}"
+            ] `shouldReport` ["use#1 a->data", "left f spare.data", "left f a->data"]
+
+        it "reports a pointer a struct got from its initialiser list" $
+            [ "void free(void *_Nullable p);"
+            , "void use(const int *_Nullable p);"
+            , "typedef struct Item { int count; int *_Nullable data; } Item;"
+            , "void f(Item *_Nonnull a, int *_Nonnull d)"
+            , "{"
+            , "    Item other = {1, d};"
+            , "    free(d);"
+            , "    *a = other;"
+            , "    use(a->data);"
+            , "}"
+            ] `shouldReport` ["use#1 a->data", "left f a->data"]
+
+        it "reports a field freed through a copy of the pointer" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "int f(Store *_Nonnull s) { Store *t = s; free(t->buf); return *s->buf; }"
+            ] `shouldReport` ["deref s->buf", "left f s->buf"]
+
+        it "reports a field freed before a struct is given its value" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "void f(Store *_Nonnull a, Store *_Nonnull b) { free(b->buf); *a = *b; b->buf = nullptr; }"
+            ] `shouldReport` ["left f a->buf"]
+
+        it "reports a field freed after a struct is given its value" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "void f(Store *_Nonnull a, Store *_Nonnull b) { *a = *b; free(b->buf); b->buf = nullptr; }"
+            ] `shouldReport` ["left f a->buf"]
+
+        it "accepts both structs given new values after the free" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "void f(Store *_Nonnull a, Store *_Nonnull b) { *a = *b; free(b->buf); b->buf = nullptr; a->buf = nullptr; }"
+            ] `shouldReport` []
+
+    describe "what calls use" $ do
+        it "reports a field freed before a call that follows it" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "static int get(const Store *_Nonnull s) { return s->buf == nullptr ? 0 : *s->buf; }"
+            , "int f(Store *_Nonnull s) { free(s->buf); const int r = get(s); s->buf = nullptr; return r; }"
+            ] `shouldReport` ["use get s->buf"]
+
+        it "accepts a field given a new value before the call" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "static int get(const Store *_Nonnull s) { return s->buf == nullptr ? 0 : *s->buf; }"
+            , "int f(Store *_Nonnull s) { free(s->buf); s->buf = nullptr; return get(s); }"
+            ] `shouldReport` []
+
+        it "passes on what a callee uses to its callers" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "static int get(const Store *_Nonnull s) { return s->buf == nullptr ? 0 : *s->buf; }"
+            , "static int twice(const Store *_Nonnull s) { return get(s) * 2; }"
+            , "int f(Store *_Nonnull s) { free(s->buf); const int r = twice(s); s->buf = nullptr; return r; }"
+            ] `shouldReport` ["use twice s->buf"]
+
+        it "reports a global freed before a call that follows it" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable buf; } Store;"
+            , "static Store g = {nullptr};"
+            , "static int get(void) { return g.buf == nullptr ? 0 : *g.buf; }"
+            , "int f(void) { free(g.buf); const int r = get(); g.buf = nullptr; return r; }"
+            ] `shouldReport` ["use get g.buf"]
+
+        it "reports a node's data freed before a call walks the list" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable next; int *_Nonnull data; } Node;"
+            , "static int sum(const Node *_Nullable n) { int t = 0; while (n != nullptr) { t += *n->data; n = n->next; } return t; }"
+            , "int f(Node *_Nonnull head, int *_Nonnull other) { if (head->next == nullptr) { return 0; } free(head->next->data); const int r = sum(head); head->next->data = other; return r; }"
+            ] `shouldReport` ["use sum head->next->data"]
+
+    describe "what calls give" $ do
+        it "takes what a callee gives a place from another" $
+            [ "void free(void *_Nullable p);"
+            , "void *memset(void *_Nonnull p, int c, size_t n);"
+            , "typedef struct Conn { int *_Nullable buf; } Conn;"
+            , "static void move(Conn *_Nonnull to, Conn *_Nonnull from) { *to = *from; memset(from, 0, sizeof(Conn)); }"
+            , "int f(Conn *_Nonnull a, Conn *_Nonnull b) { free(a->buf); move(a, b); return a->buf == nullptr ? 0 : *a->buf; }"
+            ] `shouldReport` []
+
+        it "reports a place a callee may not give a value" $
+            [ "void free(void *_Nullable p);"
+            , "void *memset(void *_Nonnull p, int c, size_t n);"
+            , "typedef struct Conn { int *_Nullable buf; } Conn;"
+            , "static void move(Conn *_Nonnull to, Conn *_Nonnull from, bool c) { if (c) { *to = *from; } memset(from, 0, sizeof(Conn)); }"
+            , "int f(Conn *_Nonnull a, Conn *_Nonnull b, bool c) { free(a->buf); move(a, b, c); const int r = a->buf == nullptr ? 0 : *a->buf; a->buf = nullptr; return r; }"
+            ] `shouldReport` ["deref a->buf"]
+
+        it "reports a pointer the caller knows into what a callee frees" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Store { int *_Nullable a; int *_Nullable b; } Store;"
+            , "static void drop_a(Store *_Nonnull s) { free(s->a); s->a = nullptr; }"
+            , "int f(Store *_Nonnull s) { s->b = s->a; drop_a(s); const int r = s->b == nullptr ? 0 : *s->b; s->b = nullptr; return r; }"
+            ] `shouldReport` ["deref s->b"]
+
+        it "passes on what a callee gives a place to the callers further up" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "typedef struct Chat { int *_Nullable buf; int state; } Chat;"
+            , "typedef struct Session { Chat *_Nullable chats; uint32_t num; } Session;"
+            , "static bool realloc_chats(Session *_Nonnull c, uint32_t n) { if (n == 0) { free(c->chats); c->chats = nullptr; return true; } Chat *t = (Chat *)realloc(c->chats, n * sizeof(Chat)); if (t == nullptr) { return false; } c->chats = t; return true; }"
+            , "static void del(Session *_Nonnull c, Chat *_Nonnull chat) { chat->state = 0; uint32_t i; for (i = c->num; i > 0; --i) { if (c->chats[i - 1].state != 0) { break; } } if (c->num != i) { c->num = i; if (!realloc_chats(c, c->num)) { return; } } }"
+            , "void loop(Session *_Nonnull c) { for (uint32_t i = 0; i < c->num; ++i) { Chat *chat = &c->chats[i]; if (chat->state == 2) { del(c, chat); } } }"
+            ] `shouldReport` []
+
+        it "knows what a callee gives a place through a pointer to it" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable realloc(void *_Nullable p, size_t n);"
+            , "typedef struct Conn { int *_Nullable buf; int status; } Conn;"
+            , "typedef struct Conns { Conn *_Nullable connections; uint32_t count; } Conns;"
+            , "static int grow(Conn *_Nullable *_Nonnull array, size_t num) { if (num == 0) { free(*array); *array = nullptr; return 0; } Conn *t = (Conn *)realloc(*array, num * sizeof(Conn)); if (t == nullptr) { return -1; } *array = t; return 0; }"
+            , "static int create(Conns *_Nonnull c) { int id = -1; if (grow(&c->connections, c->count + 1) == 0) { id = c->count; ++c->count; } return id; }"
+            , "static void mark(Conn *_Nonnull x, Conns *_Nonnull c) { if (c->connections != nullptr) { c->connections[0].status = x->status; } }"
+            , "int add(Conns *_Nonnull c, Conn *_Nonnull x) { for (int i = 0; i < 4; ++i) { if (create(c) == -1) { continue; } } mark(x, c); return 0; }"
+            ] `shouldReport` []
+
+        it "takes a place a callee frees through and sets to null on one way as the callee says" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Conn { int *_Nullable buf; int status; } Conn;"
+            , "typedef struct Server { Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
+            , "static void free_all(Server *_Nonnull s) { free(s->conns); s->conns = nullptr; s->count = 0; }"
+            , "static void del(Server *_Nonnull s, uint32_t i) { if (s->conns == nullptr) { return; } s->conns[i].status = 0; --s->num; if (s->num == 0) { free_all(s); } }"
+            , "static void use(Server *_Nonnull s) { if (s->conns != nullptr) { s->conns[0].status = 1; } }"
+            , "void run(Server *_Nonnull s) { del(s, 0); use(s); }"
+            ] `shouldReport` []
+
+        it "takes an element a callee frees and gives a value as the callee says" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable malloc(size_t n);"
+            , "typedef struct Entry { uint8_t *_Nullable data; uint32_t length; uint64_t ping_time; } Entry;"
+            , "typedef struct Ping_Array { Entry *_Nonnull entries; uint32_t last_deleted; uint32_t last_added; uint32_t entries_count; } Ping_Array;"
+            , "typedef struct Dht { Ping_Array *_Nonnull arr; int x; } Dht;"
+            , "static void clear_entry(Ping_Array *_Nonnull array, uint32_t index) { const Entry empty = {nullptr}; free(array->entries[index].data); array->entries[index] = empty; }"
+            , "static void clear_old(Ping_Array *_Nonnull array, uint64_t now) { while (array->last_deleted != array->last_added) { const uint32_t index = array->last_deleted % array->entries_count; if (array->entries[index].ping_time > now) { break; } clear_entry(array, index); ++array->last_deleted; } }"
+            , "uint64_t ping_array_add(Ping_Array *_Nonnull array, uint64_t now, uint32_t length) {"
+            , "clear_old(array, now);"
+            , "const uint32_t index = array->last_added % array->entries_count;"
+            , "if (array->entries[index].data != nullptr) { array->last_deleted = array->last_added - array->entries_count; clear_entry(array, index); }"
+            , "uint8_t *entry_data = (uint8_t *)malloc(length);"
+            , "if (entry_data == nullptr) { return 0; }"
+            , "array->entries[index].data = entry_data;"
+            , "++array->last_added;"
+            , "return index + 1;"
+            , "}"
+            , "static int send_req(Dht *_Nonnull dht) { return ping_array_add(dht->arr, 5, 3) == 0 ? -1 : 0; }"
+            , "int bootstrap(Dht *_Nonnull dht) { if (send_req(dht) != 0) { return -1; } return send_req(dht); }"
+            ] `shouldReport` []
+
+        it "takes a free answered at an element to be answered at an element that may be it" $
+            [ "typedef void *_Nullable memory_malloc_cb(void *_Nullable self, uint32_t size);"
+            , "typedef void memory_dealloc_cb(void *_Nullable self, void *_Nullable ptr);"
+            , "typedef struct Memory_Funcs { memory_malloc_cb *_Nonnull malloc_callback; memory_dealloc_cb *_Nonnull dealloc_callback; } Memory_Funcs;"
+            , "typedef struct Memory { const Memory_Funcs *_Nonnull funcs; void *_Nullable user_data; } Memory;"
+            , "static void *_Nullable os_malloc(void *_Nullable self, uint32_t size) { return malloc(size); }"
+            , "static void os_dealloc(void *_Nullable self, void *_Nullable ptr) { free(ptr); }"
+            , "static const Memory_Funcs os_memory_funcs = { os_malloc, os_dealloc };"
+            , "const Memory os_memory_obj = {&os_memory_funcs};"
+            , "void *_Nullable mem_alloc(const Memory *_Nonnull mem, uint32_t size) { return mem->funcs->malloc_callback(mem->user_data, size); }"
+            , "void mem_delete(const Memory *_Nonnull mem, void *_Nullable ptr) { mem->funcs->dealloc_callback(mem->user_data, ptr); }"
+            , "typedef struct TCP_Priority_List TCP_Priority_List;"
+            , "struct TCP_Priority_List { TCP_Priority_List *_Nullable next; uint16_t size; uint16_t sent; uint8_t *_Nonnull data; };"
+            , "typedef struct TCP_Connection { const Memory *_Nonnull mem; uint16_t last_packet_length; TCP_Priority_List *_Nullable priority_queue_start; TCP_Priority_List *_Nullable priority_queue_end; uint32_t priority_queue_length; } TCP_Connection;"
+            , "static int send_pending_data_nonpriority(TCP_Connection *_Nonnull con) { if (con->last_packet_length == 0) { return 0; } return -1; }"
+            , "int send_pending_data(TCP_Connection *_Nonnull con) { if (send_pending_data_nonpriority(con) == -1) { return -1; } TCP_Priority_List *p = con->priority_queue_start; while (p != nullptr) { TCP_Priority_List *pp = p; p = p->next; mem_delete(con->mem, pp->data); mem_delete(con->mem, pp); --con->priority_queue_length; } con->priority_queue_start = p; if (p == nullptr) { con->priority_queue_end = nullptr; return 0; } return -1; }"
+            , "static bool add_priority(TCP_Connection *_Nonnull con, uint16_t size) { TCP_Priority_List *p = con->priority_queue_end; TCP_Priority_List *new_list = (TCP_Priority_List *)mem_alloc(con->mem, sizeof(TCP_Priority_List)); if (new_list == nullptr) { return false; } uint8_t *data = (uint8_t *)mem_alloc(con->mem, size); if (data == nullptr) { mem_delete(con->mem, new_list); return false; } new_list->data = data; new_list->next = nullptr; if (p != nullptr) { p->next = new_list; } else { con->priority_queue_start = new_list; } con->priority_queue_end = new_list; ++con->priority_queue_length; return true; }"
+            , "int write_packet(TCP_Connection *_Nonnull con, uint16_t length, bool priority) { if (send_pending_data(con) == -1) { if (priority) { if (con->priority_queue_length >= 1024) { return 0; } } else { return 0; } } if (priority) { return add_priority(con, length) ? 1 : 0; } return 1; }"
+            , "typedef struct Sec { TCP_Connection con; int status; } Sec;"
+            , "typedef struct Server { Sec *_Nullable acc; uint32_t count; } Server;"
+            , "static int notify(Server *_Nonnull s, uint32_t other) { if (other >= s->count || s->acc == nullptr) { return -1; } return write_packet(&s->acc[other].con, 4, true); }"
+            , "int handle(Server *_Nonnull s, uint32_t con_id, uint32_t other) { if (con_id >= s->count || s->acc == nullptr) { return -1; } Sec *con = &s->acc[con_id]; write_packet(&con->con, 4, true); return notify(s, other); }"
+            ] `shouldReport` []
+
+        it "answers for frees in memory a call in a loop gave the turn before" $
+            [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+            , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+            , "typedef struct Item { Conn *_Nullable connection; } Item;"
+            , "typedef struct Holder { Item *_Nullable items; uint32_t count; } Holder;"
+            , "static void grow(Holder *_Nonnull h) { Item *items = (Item *)calloc(h->count + 1, sizeof(Item)); if (items == nullptr) { return; } if (h->items != nullptr) { memcpy(items, h->items, h->count * sizeof(Item)); } free(h->items); h->items = items; ++h->count; }"
+            , "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            , "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+            , "static void drop(Holder *_Nonnull h, uint32_t k) { if (k >= h->count || h->items == nullptr) { return; } if (h->items[k].connection == nullptr) { return; } write(h->items[k].connection); }"
+            , "static void step(Holder *_Nonnull h, uint32_t k) { if (k >= h->count) { grow(h); return; } drop(h, k); }"
+            , "void loop(Holder *_Nonnull h) { for (uint32_t i = 0; i < 4; ++i) { step(h, i * 7); } }"
+            ] `shouldReport` []
+
+    -- The C library's free is left undeclared, as the buffer size check
+    -- knows it then.
+    describe "ways out" $ do
+        it "takes only the ways out a call can take" $
+            [ "void *memset(void *_Nonnull p, int c, size_t n);"
+            , "typedef struct Conn { int *_Nullable watch; uint8_t status; } Conn;"
+            , "static void wipe(Conn *_Nonnull con) { if (con->status != 0) { memset(con, 0, sizeof(Conn)); } }"
+            , "static void kill(Conn *_Nonnull con) { if (con->status == 0) { return; } free(con->watch); wipe(con); }"
+            , "void drop(Conn *_Nonnull con) { kill(con); }"
+            ] `shouldReport` []
+
+        it "takes every way out a call may take" $
+            [ "void *memset(void *_Nonnull p, int c, size_t n);"
+            , "typedef struct Conn { int *_Nullable watch; uint8_t status; } Conn;"
+            , "static void wipe(Conn *_Nonnull con) { if (con->status != 0) { memset(con, 0, sizeof(Conn)); } }"
+            , "static void kill(Conn *_Nonnull con) { free(con->watch); wipe(con); }"
+            , "void drop(Conn *_Nonnull con) { kill(con); }"
+            ] `shouldReport` ["left drop con->watch"]
+
+        it "doesn't take a comparison of a number changed before it" $
+            [ "void *memset(void *_Nonnull p, int c, size_t n);"
+            , "typedef struct Conn { int *_Nullable watch; uint8_t status; } Conn;"
+            , "static void wipe(Conn *_Nonnull con) { con->status = 0; if (con->status != 0) { memset(con, 0, sizeof(Conn)); } }"
+            , "static void kill(Conn *_Nonnull con) { if (con->status == 0) { return; } free(con->watch); wipe(con); }"
+            , "void drop(Conn *_Nonnull con) { kill(con); }"
+            ] `shouldReport` ["left drop con->watch"]
+
+        it "takes each way a call may take on its own" $
+            [ "typedef struct Watch { int x; } Watch;"
+            , "typedef struct Ev { Watch *_Nullable deleted; } Ev;"
+            , "static void put_or_free(Ev *_Nonnull ev, Watch *_Nullable w, bool keep) { if (keep) { ev->deleted = w; return; } free(w); }"
+            , "void f(Ev *_Nonnull ev, bool keep) { Watch *w = ev->deleted; put_or_free(ev, w, keep); if (ev->deleted != nullptr) { ev->deleted->x = 1; } }"
+            ] `shouldReport` ["deref ev->deleted", "left f ev->deleted"]
+
+        it "doesn't take a way out where a pointer it's given is null, if it isn't" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable peek(const void *_Nonnull chat);"
+            , "typedef struct Client { int x; } Client;"
+            , "typedef struct Conns { Client *_Nullable connection; } Conns;"
+            , "typedef struct Chat { Conns *_Nullable tcp_conn; int flag_exit; } Chat;"
+            , "typedef struct Session { Chat *_Nonnull chats; uint32_t num_chats; } Session;"
+            , "static const Chat empty_chat = {nullptr};"
+            , "static void do_conns(Chat *_Nonnull chat) { Client *cl = (Client *)peek(chat); if (cl != nullptr) { cl->x = 1; } }"
+            , "static void clear(Session *_Nullable c, Chat *_Nullable chat) { if (c == nullptr || chat == nullptr) { return; } *chat = empty_chat; }"
+            , "void do_gc(Session *_Nonnull c) {"
+            , "    for (uint32_t i = 0; i < c->num_chats; ++i) {"
+            , "        Chat *chat = &c->chats[i];"
+            , "        do_conns(chat);"
+            , "        if (chat->flag_exit != 0 && chat->tcp_conn != nullptr) { free(chat->tcp_conn->connection); free(chat->tcp_conn); clear(c, chat); }"
+            , "    }"
+            , "}"
+            ] `shouldReport` []
+
+        it "takes a way out where a pointer it's given is null, if it may be" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable peek(const void *_Nonnull chat);"
+            , "typedef struct Client { int x; } Client;"
+            , "typedef struct Conns { Client *_Nullable connection; } Conns;"
+            , "typedef struct Chat { Conns *_Nullable tcp_conn; int flag_exit; } Chat;"
+            , "typedef struct Session { Chat *_Nonnull chats; uint32_t num_chats; } Session;"
+            , "static const Chat empty_chat = {nullptr};"
+            , "static void do_conns(Chat *_Nonnull chat) { Client *cl = (Client *)peek(chat); if (cl != nullptr) { cl->x = 1; } }"
+            , "static void clear(Session *_Nullable c, Chat *_Nullable chat) { if (c == nullptr || chat == nullptr) { return; } *chat = empty_chat; }"
+            , "void do_gc(Session *_Nonnull c) {"
+            , "    for (uint32_t i = 0; i < c->num_chats; ++i) {"
+            , "        Chat *chat = &c->chats[i];"
+            , "        do_conns(chat);"
+            , "        if (chat->flag_exit != 0 && chat->tcp_conn != nullptr) { free(chat->tcp_conn->connection); free(chat->tcp_conn); clear(nullptr, chat); }"
+            , "    }"
+            , "}"
+            ] `shouldReport` ["left do_gc c->chats[*].tcp_conn"]
+
+        it "takes the ways a call returns a value on where a branch tests it" $
+            [ "typedef struct Box { int *_Nullable data; bool full; } Box;"
+            , "static bool put(Box *_Nonnull b, int *_Nonnull d) { if (b->full) { return false; } b->data = d; return true; }"
+            , "void f(Box *_Nonnull b, int *_Nonnull d) { if (!put(b, d)) { free(d); } }"
+            ] `shouldReport` []
+
+        it "takes each way where the test lets them through" $
+            [ "typedef struct Box { int *_Nullable data; bool full; } Box;"
+            , "static bool put(Box *_Nonnull b, int *_Nonnull d) { if (b->full) { return false; } b->data = d; return true; }"
+            , "void f(Box *_Nonnull b, int *_Nonnull d) { if (put(b, d)) { free(d); } }"
+            ] `shouldReport` ["left f b->data"]
+
+        it "keeps the ways of a callee apart while the comparison they took holds" $
+            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
+            , "typedef struct Conn { Watch *_Nullable watch; int status; } Conn;"
+            , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
+            , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
+            , "{"
+            , "    if (watch == nullptr) { return; }"
+            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    free(watch);"
+            , "}"
+            , "static void kill_con(Server *_Nonnull s, Conn *_Nonnull con)"
+            , "{"
+            , "    if (con->status == 0) { return; }"
+            , "    ev_del(s->ev, con->watch);"
+            , "    con->watch = nullptr;"
+            , "    con->status = 0;"
+            , "}"
+            , "static void free_accepted(Server *_Nonnull s)"
+            , "{"
+            , "    if (s->conns == nullptr) { return; }"
+            , "    for (uint32_t i = 0; i < s->count; ++i) { kill_con(s, &s->conns[i]); }"
+            , "    free(s->conns);"
+            , "    s->conns = nullptr;"
+            , "    s->count = 0;"
+            , "}"
+            , "static int del_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    if (s->conns[index].status == 0) { return -1; }"
+            , "    s->conns[index].watch = nullptr;"
+            , "    s->conns[index].status = 0;"
+            , "    --s->num;"
+            , "    if (s->num == 0) { free_accepted(s); }"
+            , "    return 0;"
+            , "}"
+            , "static int kill_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    Watch *watch = s->conns[index].watch;"
+            , "    if (del_accepted(s, index) != 0) { return -1; }"
+            , "    ev_del(s->ev, watch);"
+            , "    return 0;"
+            , "}"
+            , "void loop(Server *_Nonnull s)"
+            , "{"
+            , "    for (uint32_t i = 0; i < s->count; ++i) {"
+            , "        if (s->conns != nullptr && s->conns[i].status != 0) { kill_accepted(s, i); }"
+            , "    }"
+            , "}"
+            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+
+        it "keeps a number apart from a store into an array of the function's own" $
+            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
+            , "typedef struct Conn { Watch *_Nullable watch; int status; } Conn;"
+            , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
+            , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
+            , "{"
+            , "    if (watch == nullptr) { return; }"
+            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    free(watch);"
+            , "}"
+            , "static void kill_con(Server *_Nonnull s, Conn *_Nonnull con)"
+            , "{"
+            , "    if (con->status == 0) { return; }"
+            , "    ev_del(s->ev, con->watch);"
+            , "    con->watch = nullptr;"
+            , "    con->status = 0;"
+            , "}"
+            , "static void free_accepted(Server *_Nonnull s)"
+            , "{"
+            , "    if (s->conns == nullptr) { return; }"
+            , "    for (uint32_t i = 0; i < s->count; ++i) { kill_con(s, &s->conns[i]); }"
+            , "    free(s->conns);"
+            , "    s->conns = nullptr;"
+            , "    s->count = 0;"
+            , "}"
+            , "static int del_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    if (s->conns[index].status == 0) { return -1; }"
+            , "    s->conns[index].watch = nullptr;"
+            , "    s->conns[index].status = 0;"
+            , "    --s->num;"
+            , "    if (s->num == 0) { free_accepted(s); }"
+            , "    return 0;"
+            , "}"
+            , "static int kill_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    Watch *watch = s->conns[index].watch;"
+            , "    if (del_accepted(s, index) != 0) { return -1; }"
+            , "    ev_del(s->ev, watch);"
+            , "    return 0;"
+            , "}"
+            , "void loop(Server *_Nonnull s)"
+            , "{"
+            , "    for (uint32_t i = 0; i < s->count; ++i) {"
+            , "        uint8_t ping[2];"
+            , "        ping[0] = 1;"
+            , "        if (s->conns != nullptr && s->conns[i].status != 0) { kill_accepted(s, i); }"
+            , "    }"
+            , "}"
+            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+
+        it "takes the field each connection keeps of its server's to be the server's" $
+            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
+            , "typedef struct Conn { Ev *_Nullable ev; Watch *_Nullable watch; int status; } Conn;"
+            , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
+            , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
+            , "{"
+            , "    if (watch == nullptr) { return; }"
+            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    free(watch);"
+            , "}"
+            , "Server *_Nullable new_server(Ev *_Nonnull ev)"
+            , "{"
+            , "    Server *s = (Server *)calloc(1, sizeof(Server));"
+            , "    if (s == nullptr) { return nullptr; }"
+            , "    s->ev = ev;"
+            , "    return s;"
+            , "}"
+            , "void add_con(Server *_Nonnull s, uint32_t i)"
+            , "{"
+            , "    if (s->conns == nullptr || i >= s->count) { return; }"
+            , "    s->conns[i].ev = s->ev;"
+            , "}"
+            , "static void kill_con(Server *_Nonnull s, Conn *_Nonnull con)"
+            , "{"
+            , "    if (con->status == 0 || con->ev == nullptr) { return; }"
+            , "    ev_del(con->ev, con->watch);"
+            , "    con->watch = nullptr;"
+            , "    con->status = 0;"
+            , "}"
+            , "static void free_accepted(Server *_Nonnull s)"
+            , "{"
+            , "    if (s->conns == nullptr) { return; }"
+            , "    for (uint32_t i = 0; i < s->count; ++i) { kill_con(s, &s->conns[i]); }"
+            , "    free(s->conns);"
+            , "    s->conns = nullptr;"
+            , "    s->count = 0;"
+            , "}"
+            , "static int del_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    if (s->conns[index].status == 0) { return -1; }"
+            , "    s->conns[index].watch = nullptr;"
+            , "    s->conns[index].status = 0;"
+            , "    --s->num;"
+            , "    if (s->num == 0) { free_accepted(s); }"
+            , "    return 0;"
+            , "}"
+            , "static int kill_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    Watch *watch = s->conns[index].watch;"
+            , "    if (del_accepted(s, index) != 0) { return -1; }"
+            , "    ev_del(s->ev, watch);"
+            , "    return 0;"
+            , "}"
+            , "void loop(Server *_Nonnull s)"
+            , "{"
+            , "    for (uint32_t i = 0; i < s->count; ++i) {"
+            , "        if (s->conns != nullptr && s->conns[i].status != 0) { kill_accepted(s, i); }"
+            , "    }"
+            , "}"
+            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+
+        it "reports a pointer read through one path where the object is freed through another path to it" $
+            [ "typedef struct DHT { int *_Nullable friends; uint32_t num; } DHT;"
+            , "typedef struct Onion { DHT *_Nonnull dht; } Onion;"
+            , "typedef struct Mess { DHT *_Nullable dht; Onion *_Nullable onion; } Mess;"
+            , "Onion *_Nullable new_onion(DHT *_Nonnull dht) { Onion *onion = (Onion *)calloc(1, sizeof(Onion)); if (onion == nullptr) { return nullptr; } onion->dht = dht; return onion; }"
+            , "Mess *_Nullable new_mess(DHT *_Nonnull dht, DHT *_Nonnull dht2) { Mess *m = (Mess *)calloc(1, sizeof(Mess)); if (m == nullptr) { return nullptr; } m->dht = dht; m->onion = new_onion(m->dht); return m; }"
+            , "static void shrink(DHT *_Nonnull dht) { int *temp = (int *)realloc(dht->friends, dht->num * sizeof(int)); if (temp != nullptr) { dht->friends = temp; } }"
+            , "int first(Mess *_Nonnull m) { if (m->onion == nullptr || m->dht == nullptr) { return 0; } int *p = m->dht->friends; if (p == nullptr) { return 0; } shrink(m->onion->dht); return p[0]; }"
+            ] `shouldReport` ["deref p"]
+
+        it "takes a field stored twice while its object is made for two objects" $
+            [ "typedef struct DHT { int *_Nullable friends; uint32_t num; } DHT;"
+            , "typedef struct Onion { DHT *_Nonnull dht; } Onion;"
+            , "typedef struct Mess { DHT *_Nullable dht; Onion *_Nullable onion; } Mess;"
+            , "Onion *_Nullable new_onion(DHT *_Nonnull dht) { Onion *onion = (Onion *)calloc(1, sizeof(Onion)); if (onion == nullptr) { return nullptr; } onion->dht = dht; return onion; }"
+            , "Mess *_Nullable new_mess(DHT *_Nonnull dht, DHT *_Nonnull dht2) { Mess *m = (Mess *)calloc(1, sizeof(Mess)); if (m == nullptr) { return nullptr; } m->dht = dht; m->onion = new_onion(m->dht); m->dht = dht2; return m; }"
+            , "static void shrink(DHT *_Nonnull dht) { int *temp = (int *)realloc(dht->friends, dht->num * sizeof(int)); if (temp != nullptr) { dht->friends = temp; } }"
+            , "int first(Mess *_Nonnull m) { if (m->onion == nullptr || m->dht == nullptr) { return 0; } int *p = m->dht->friends; if (p == nullptr) { return 0; } shrink(m->onion->dht); return p[0]; }"
+            ] `shouldReport` []
+
+        it "takes two fields of a new object for one object where every call of the constructor gives it one" $
+            [ "typedef struct DHT { int *_Nullable friends; uint32_t num; } DHT;"
+            , "typedef struct Onion { DHT *_Nonnull dht; } Onion;"
+            , "typedef struct Conns { DHT *_Nonnull dht; Onion *_Nonnull onion; } Conns;"
+            , "typedef struct Mess { DHT *_Nullable dht; Onion *_Nullable onion; Conns *_Nullable conns; } Mess;"
+            , "Onion *_Nullable new_onion(DHT *_Nonnull dht) { Onion *onion = (Onion *)calloc(1, sizeof(Onion)); if (onion == nullptr) { return nullptr; } onion->dht = dht; return onion; }"
+            , "Conns *_Nullable new_conns(Onion *_Nonnull onion, DHT *_Nonnull dht) { Conns *temp = (Conns *)calloc(1, sizeof(Conns)); if (temp == nullptr) { return nullptr; } temp->dht = dht; temp->onion = onion; return temp; }"
+            , "Mess *_Nullable new_mess(DHT *_Nonnull dht) { Mess *m = (Mess *)calloc(1, sizeof(Mess)); if (m == nullptr) { return nullptr; } m->dht = dht; Onion *onion = new_onion(m->dht); Conns *conns = nullptr; if (onion != nullptr) { conns = new_conns(onion, m->dht); } m->onion = onion; m->conns = conns; return m; }"
+            , "static void shrink(DHT *_Nonnull dht) { int *temp = (int *)realloc(dht->friends, dht->num * sizeof(int)); if (temp != nullptr) { dht->friends = temp; } }"
+            , "int first(Conns *_Nonnull c) { int *p = c->dht->friends; if (p == nullptr) { return 0; } shrink(c->onion->dht); return p[0]; }"
+            ] `shouldReport` ["deref p"]
+
+        it "takes two fields of a new object for two objects where a call of the constructor gives it two" $
+            [ "typedef struct DHT { int *_Nullable friends; uint32_t num; } DHT;"
+            , "typedef struct Onion { DHT *_Nonnull dht; } Onion;"
+            , "typedef struct Conns { DHT *_Nonnull dht; Onion *_Nonnull onion; } Conns;"
+            , "typedef struct Mess { DHT *_Nullable dht; Onion *_Nullable onion; Conns *_Nullable conns; } Mess;"
+            , "Onion *_Nullable new_onion(DHT *_Nonnull dht) { Onion *onion = (Onion *)calloc(1, sizeof(Onion)); if (onion == nullptr) { return nullptr; } onion->dht = dht; return onion; }"
+            , "Conns *_Nullable new_conns(Onion *_Nonnull onion, DHT *_Nonnull dht) { Conns *temp = (Conns *)calloc(1, sizeof(Conns)); if (temp == nullptr) { return nullptr; } temp->dht = dht; temp->onion = onion; return temp; }"
+            , "Mess *_Nullable new_mess(DHT *_Nonnull dht, DHT *_Nonnull dht2) { Mess *m = (Mess *)calloc(1, sizeof(Mess)); if (m == nullptr) { return nullptr; } m->dht = dht; Onion *onion = new_onion(m->dht); Conns *conns = nullptr; if (onion != nullptr) { conns = new_conns(onion, dht2); } m->onion = onion; m->conns = conns; return m; }"
+            , "static void shrink(DHT *_Nonnull dht) { int *temp = (int *)realloc(dht->friends, dht->num * sizeof(int)); if (temp != nullptr) { dht->friends = temp; } }"
+            , "int first(Conns *_Nonnull c) { int *p = c->dht->friends; if (p == nullptr) { return 0; } shrink(c->onion->dht); return p[0]; }"
+            ] `shouldReport` []
+
+        it "takes the branch of an #ifdef on a macro the file defines before it" $
+            [ "#define CHECK_ANNOUNCE_NODE"
+            , "typedef int handler_cb(void *_Nullable object);"
+            , "typedef struct Handler { handler_cb *_Nullable function; void *_Nullable object; } Handler;"
+            , "typedef struct Net { Handler handlers[8]; } Net;"
+            , "void net_register(Net *_Nonnull net, uint8_t byte, handler_cb *_Nullable cb, void *_Nullable object) { if (byte >= 8) { return; } net->handlers[byte].function = cb; net->handlers[byte].object = object; }"
+            , "typedef struct DHT { Net *_Nonnull net; int *_Nullable keys; } DHT;"
+            , "static int on_search(void *_Nullable object) { return 0; }"
+            , "void kill_dht(DHT *_Nullable dht)"
+            , "{"
+            , "    if (dht == nullptr) {"
+            , "        return;"
+            , "    }"
+            , "#ifdef CHECK_ANNOUNCE_NODE"
+            , "    net_register(dht->net, 2, nullptr, nullptr);"
+            , "#endif /* CHECK_ANNOUNCE_NODE */"
+            , "    free(dht->keys);"
+            , "    free(dht);"
+            , "}"
+            , "DHT *_Nullable new_dht(Net *_Nonnull net)"
+            , "{"
+            , "    DHT *dht = (DHT *)calloc(1, sizeof(DHT));"
+            , "    if (dht == nullptr) {"
+            , "        return nullptr;"
+            , "    }"
+            , "    dht->net = net;"
+            , "#ifdef CHECK_ANNOUNCE_NODE"
+            , "    net_register(dht->net, 2, &on_search, dht);"
+            , "#endif /* CHECK_ANNOUNCE_NODE */"
+            , "    int *keys = (int *)calloc(4, sizeof(int));"
+            , "    if (keys == nullptr) {"
+            , "        kill_dht(dht);"
+            , "        return nullptr;"
+            , "    }"
+            , "    dht->keys = keys;"
+            , "    return dht;"
+            , "}"
+            ] `shouldReport` []
+
+        it "leaves out the code under #if 0" $
+            [ "void free(void *_Nullable p);"
+            , "void f(int *_Nonnull p)"
+            , "{"
+            , "    free(p);"
+            , "#if 0"
+            , "    *p = 1;"
+            , "#endif /* 0 */"
+            , "}"
+            ] `shouldReport` []
+
+        it "keeps the code under #if 1" $
+            [ "void free(void *_Nullable p);"
+            , "void f(int *_Nonnull p)"
+            , "{"
+            , "    free(p);"
+            , "#if 1"
+            , "    *p = 1;"
+            , "#endif /* 1 */"
+            , "}"
+            ] `shouldReport` ["deref p"]
+
+        it "keeps the code under the #else of #if 0" $
+            [ "void free(void *_Nullable p);"
+            , "void f(int *_Nonnull p)"
+            , "{"
+            , "    free(p);"
+            , "#if 0"
+            , "    free(p);"
+            , "#else"
+            , "    *p = 1;"
+            , "#endif /* 0 */"
+            , "}"
+            ] `shouldReport` ["deref p"]
+
+        it "takes an #ifdef on a macro nothing defines either way" $
+            [ "typedef int handler_cb(void *_Nullable object);"
+            , "typedef struct Handler { handler_cb *_Nullable function; void *_Nullable object; } Handler;"
+            , "typedef struct Net { Handler handlers[8]; } Net;"
+            , "void net_register(Net *_Nonnull net, uint8_t byte, handler_cb *_Nullable cb, void *_Nullable object) { if (byte >= 8) { return; } net->handlers[byte].function = cb; net->handlers[byte].object = object; }"
+            , "typedef struct DHT { Net *_Nonnull net; int *_Nullable keys; } DHT;"
+            , "static int on_search(void *_Nullable object) { return 0; }"
+            , "void kill_dht(DHT *_Nullable dht)"
+            , "{"
+            , "    if (dht == nullptr) {"
+            , "        return;"
+            , "    }"
+            , "#ifdef CHECK_ANNOUNCE_NODE"
+            , "    net_register(dht->net, 2, nullptr, nullptr);"
+            , "#endif /* CHECK_ANNOUNCE_NODE */"
+            , "    free(dht->keys);"
+            , "    free(dht);"
+            , "}"
+            , "DHT *_Nullable new_dht(Net *_Nonnull net)"
+            , "{"
+            , "    DHT *dht = (DHT *)calloc(1, sizeof(DHT));"
+            , "    if (dht == nullptr) {"
+            , "        return nullptr;"
+            , "    }"
+            , "    dht->net = net;"
+            , "#ifdef CHECK_ANNOUNCE_NODE"
+            , "    net_register(dht->net, 2, &on_search, dht);"
+            , "#endif /* CHECK_ANNOUNCE_NODE */"
+            , "    int *keys = (int *)calloc(4, sizeof(int));"
+            , "    if (keys == nullptr) {"
+            , "        kill_dht(dht);"
+            , "        return nullptr;"
+            , "    }"
+            , "    dht->keys = keys;"
+            , "    return dht;"
+            , "}"
+            ] `shouldReport` ["left new_dht net->handlers[2].object"]
+
+        it "takes an #ifdef on a macro only defined after it either way" $
+            [ "typedef int handler_cb(void *_Nullable object);"
+            , "typedef struct Handler { handler_cb *_Nullable function; void *_Nullable object; } Handler;"
+            , "typedef struct Net { Handler handlers[8]; } Net;"
+            , "void net_register(Net *_Nonnull net, uint8_t byte, handler_cb *_Nullable cb, void *_Nullable object) { if (byte >= 8) { return; } net->handlers[byte].function = cb; net->handlers[byte].object = object; }"
+            , "typedef struct DHT { Net *_Nonnull net; int *_Nullable keys; } DHT;"
+            , "static int on_search(void *_Nullable object) { return 0; }"
+            , "void kill_dht(DHT *_Nullable dht)"
+            , "{"
+            , "    if (dht == nullptr) {"
+            , "        return;"
+            , "    }"
+            , "#ifdef CHECK_ANNOUNCE_NODE"
+            , "    net_register(dht->net, 2, nullptr, nullptr);"
+            , "#endif /* CHECK_ANNOUNCE_NODE */"
+            , "    free(dht->keys);"
+            , "    free(dht);"
+            , "}"
+            , "DHT *_Nullable new_dht(Net *_Nonnull net)"
+            , "{"
+            , "    DHT *dht = (DHT *)calloc(1, sizeof(DHT));"
+            , "    if (dht == nullptr) {"
+            , "        return nullptr;"
+            , "    }"
+            , "    dht->net = net;"
+            , "#ifdef CHECK_ANNOUNCE_NODE"
+            , "    net_register(dht->net, 2, &on_search, dht);"
+            , "#endif /* CHECK_ANNOUNCE_NODE */"
+            , "    int *keys = (int *)calloc(4, sizeof(int));"
+            , "    if (keys == nullptr) {"
+            , "        kill_dht(dht);"
+            , "        return nullptr;"
+            , "    }"
+            , "    dht->keys = keys;"
+            , "    return dht;"
+            , "}"
+            , "#define CHECK_ANNOUNCE_NODE"
+            ] `shouldReport` ["left new_dht net->handlers[2].object"]
+
+        it "rules out the way a constructor registers its object on where it returned null" $
+            [ "typedef int handler_cb(void *_Nullable object);"
+            , "typedef struct Handler { handler_cb *_Nullable function; void *_Nullable object; } Handler;"
+            , "typedef struct Net { Handler handlers[8]; } Net;"
+            , "void net_register(Net *_Nonnull net, uint8_t byte, handler_cb *_Nullable cb, void *_Nullable object) { if (byte >= 8) { return; } net->handlers[byte].function = cb; net->handlers[byte].object = object; }"
+            , "typedef struct Ping { Net *_Nonnull net; int x; } Ping;"
+            , "typedef struct DHT { Net *_Nonnull net; Ping *_Nullable ping; } DHT;"
+            , "static int on_ping(void *_Nullable object) { return 0; }"
+            , "Ping *_Nullable ping_new(DHT *_Nonnull dht, Net *_Nonnull net) { Ping *ping = (Ping *)calloc(1, sizeof(Ping)); if (ping == nullptr) { return nullptr; } ping->net = net; net_register(ping->net, 1, &on_ping, dht); return ping; }"
+            , "DHT *_Nullable new_dht(Net *_Nonnull net) { DHT *dht = (DHT *)calloc(1, sizeof(DHT)); if (dht == nullptr) { return nullptr; } dht->net = net; Ping *temp_ping = ping_new(dht, net); if (temp_ping == nullptr) { free(dht); return nullptr; } dht->ping = temp_ping; return dht; }"
+            ] `shouldReport` []
+
+        it "reports an object registered before the constructor may return null" $
+            [ "typedef int handler_cb(void *_Nullable object);"
+            , "typedef struct Handler { handler_cb *_Nullable function; void *_Nullable object; } Handler;"
+            , "typedef struct Net { Handler handlers[8]; } Net;"
+            , "void net_register(Net *_Nonnull net, uint8_t byte, handler_cb *_Nullable cb, void *_Nullable object) { if (byte >= 8) { return; } net->handlers[byte].function = cb; net->handlers[byte].object = object; }"
+            , "typedef struct Ping { Net *_Nonnull net; int x; } Ping;"
+            , "typedef struct DHT { Net *_Nonnull net; Ping *_Nullable ping; } DHT;"
+            , "static int on_ping(void *_Nullable object) { return 0; }"
+            , "Ping *_Nullable ping_new(DHT *_Nonnull dht, Net *_Nonnull net) { Ping *ping = (Ping *)calloc(1, sizeof(Ping)); net_register(net, 1, &on_ping, dht); if (ping == nullptr) { return nullptr; } ping->net = net; return ping; }"
+            , "DHT *_Nullable new_dht(Net *_Nonnull net) { DHT *dht = (DHT *)calloc(1, sizeof(DHT)); if (dht == nullptr) { return nullptr; } dht->net = net; Ping *temp_ping = ping_new(dht, net); if (temp_ping == nullptr) { free(dht); return nullptr; } dht->ping = temp_ping; return dht; }"
+            ] `shouldReport` ["left new_dht net->handlers[1].object"]
+
+        it "takes a new object to hold what its constructor was given for the fields it keeps" $
+            [ "typedef int handler_cb(void *_Nullable object);"
+            , "typedef struct Handler { handler_cb *_Nullable function; void *_Nullable object; } Handler;"
+            , "typedef struct Net { Handler handlers[8]; } Net;"
+            , "void net_register(Net *_Nonnull net, uint8_t byte, handler_cb *_Nullable cb, void *_Nullable object) { if (byte >= 8) { return; } net->handlers[byte].function = cb; net->handlers[byte].object = object; }"
+            , "typedef struct Ping { Net *_Nonnull net; int x; } Ping;"
+            , "typedef struct DHT { Net *_Nonnull net; Ping *_Nullable ping; int *_Nullable keys; } DHT;"
+            , "static int on_ping(void *_Nullable object) { return 0; }"
+            , "static int on_search(void *_Nullable object) { return 0; }"
+            , "Ping *_Nullable ping_new(DHT *_Nonnull dht, Net *_Nonnull net) { Ping *ping = (Ping *)calloc(1, sizeof(Ping)); if (ping == nullptr) { return nullptr; } ping->net = net; net_register(ping->net, 1, &on_ping, dht); return ping; }"
+            , "void ping_kill(Ping *_Nullable ping) { if (ping == nullptr) { return; } net_register(ping->net, 1, nullptr, nullptr); free(ping); }"
+            , "void kill_dht(DHT *_Nullable dht) { if (dht == nullptr) { return; } ping_kill(dht->ping); free(dht->keys); free(dht); }"
+            , "DHT *_Nullable new_dht(Net *_Nonnull net) { DHT *dht = (DHT *)calloc(1, sizeof(DHT)); if (dht == nullptr) { return nullptr; } dht->net = net; Ping *temp_ping = ping_new(dht, net); if (temp_ping == nullptr) { kill_dht(dht); return nullptr; } dht->ping = temp_ping; ping_kill(dht->ping); free(dht); return nullptr; }"
+            ] `shouldReport` []
+
+        it "reports an object left registered where its constructor keeps another object" $
+            [ "typedef int handler_cb(void *_Nullable object);"
+            , "typedef struct Handler { handler_cb *_Nullable function; void *_Nullable object; } Handler;"
+            , "typedef struct Net { Handler handlers[8]; } Net;"
+            , "void net_register(Net *_Nonnull net, uint8_t byte, handler_cb *_Nullable cb, void *_Nullable object) { if (byte >= 8) { return; } net->handlers[byte].function = cb; net->handlers[byte].object = object; }"
+            , "typedef struct Ping { Net *_Nonnull net; int x; } Ping;"
+            , "typedef struct DHT { Net *_Nonnull net; Ping *_Nullable ping; int *_Nullable keys; } DHT;"
+            , "static int on_ping(void *_Nullable object) { return 0; }"
+            , "static int on_search(void *_Nullable object) { return 0; }"
+            , "Ping *_Nullable ping_new(DHT *_Nonnull dht, Net *_Nonnull net, Net *_Nonnull other) { Ping *ping = (Ping *)calloc(1, sizeof(Ping)); if (ping == nullptr) { return nullptr; } ping->net = other; net_register(net, 1, &on_ping, dht); return ping; }"
+            , "void ping_kill(Ping *_Nullable ping) { if (ping == nullptr) { return; } net_register(ping->net, 1, nullptr, nullptr); free(ping); }"
+            , "void kill_dht(DHT *_Nullable dht) { if (dht == nullptr) { return; } ping_kill(dht->ping); free(dht->keys); free(dht); }"
+            , "DHT *_Nullable new_dht(Net *_Nonnull net, Net *_Nonnull other) { DHT *dht = (DHT *)calloc(1, sizeof(DHT)); if (dht == nullptr) { return nullptr; } dht->net = net; Ping *temp_ping = ping_new(dht, net, other); if (temp_ping == nullptr) { kill_dht(dht); return nullptr; } dht->ping = temp_ping; int *keys = (int *)calloc(4, sizeof(int)); if (keys == nullptr) { kill_dht(dht); return nullptr; } dht->keys = keys; return dht; }"
+            ] `shouldReport` ["left new_dht net->handlers[1].object"]
+
+        it "takes a number a call returns to hold no pointer" $
+            [ "typedef struct Info { uint32_t version; uint16_t checksum; uint16_t length; uint8_t topic[16]; } Info;"
+            , "typedef struct Chat { Info info; int *_Nullable peers; uint32_t num; } Chat;"
+            , "uint16_t info_sum(const Info *_Nonnull info);"
+            , "void set_topic(Chat *_Nonnull chat) { chat->info.checksum = info_sum(&chat->info); free(chat->peers); chat->peers = nullptr; chat->num = 0; }"
+            ] `shouldReport` []
+
+        it "takes a place behind a pointer that was null from the start to have what the other way gave it" $
+            [ "typedef int recv_cb(void *_Nullable object);"
+            , "typedef struct Onion { recv_cb *_Nullable callback; void *_Nullable callback_object; } Onion;"
+            , "void set_callback(Onion *_Nonnull onion, recv_cb *_Nullable function, void *_Nullable object) { onion->callback = function; onion->callback_object = object; }"
+            , "typedef struct Server { Onion *_Nullable onion; int *_Nullable socks; } Server;"
+            , "static int on_recv(void *_Nullable object) { return 0; }"
+            , "void kill_server(Server *_Nullable s) { if (s == nullptr) { return; } if (s->onion != nullptr) { set_callback(s->onion, nullptr, nullptr); } free(s->socks); free(s); }"
+            , "Server *_Nullable new_server(Onion *_Nullable onion) { Server *temp = (Server *)calloc(1, sizeof(Server)); if (temp == nullptr) { return nullptr; } if (onion != nullptr) { temp->onion = onion; set_callback(onion, &on_recv, temp); } int *socks = (int *)calloc(4, sizeof(int)); if (socks == nullptr) { kill_server(temp); return nullptr; } temp->socks = socks; return temp; }"
+            ] `shouldReport` []
+
+        it "reports the place where the pointer was set to null before it's tested" $
+            [ "typedef int recv_cb(void *_Nullable object);"
+            , "typedef struct Onion { recv_cb *_Nullable callback; void *_Nullable callback_object; } Onion;"
+            , "void set_callback(Onion *_Nonnull onion, recv_cb *_Nullable function, void *_Nullable object) { onion->callback = function; onion->callback_object = object; }"
+            , "typedef struct Server { Onion *_Nullable onion; int *_Nullable socks; } Server;"
+            , "static int on_recv(void *_Nullable object) { return 0; }"
+            , "void kill_server(Server *_Nullable s) { if (s == nullptr) { return; } s->onion = nullptr; if (s->onion != nullptr) { set_callback(s->onion, nullptr, nullptr); } free(s->socks); free(s); }"
+            , "Server *_Nullable new_server(Onion *_Nullable onion) { Server *temp = (Server *)calloc(1, sizeof(Server)); if (temp == nullptr) { return nullptr; } if (onion != nullptr) { temp->onion = onion; set_callback(onion, &on_recv, temp); } int *socks = (int *)calloc(4, sizeof(int)); if (socks == nullptr) { kill_server(temp); return nullptr; } temp->socks = socks; return temp; }"
+            ] `shouldReport` ["left new_server onion->callback_object"]
+
+        it "reports the place where the pointer tested was never set" $
+            [ "typedef int recv_cb(void *_Nullable object);"
+            , "typedef struct Onion { recv_cb *_Nullable callback; void *_Nullable callback_object; } Onion;"
+            , "void set_callback(Onion *_Nonnull onion, recv_cb *_Nullable function, void *_Nullable object) { onion->callback = function; onion->callback_object = object; }"
+            , "typedef struct Server { Onion *_Nullable onion; int *_Nullable socks; } Server;"
+            , "static int on_recv(void *_Nullable object) { return 0; }"
+            , "void kill_server(Server *_Nullable s) { if (s == nullptr) { return; } if (s->onion != nullptr) { set_callback(s->onion, nullptr, nullptr); } free(s->socks); free(s); }"
+            , "Server *_Nullable new_server(Onion *_Nullable onion) { Server *temp = (Server *)calloc(1, sizeof(Server)); if (temp == nullptr) { return nullptr; } if (onion != nullptr) { set_callback(onion, &on_recv, temp); } int *socks = (int *)calloc(4, sizeof(int)); if (socks == nullptr) { kill_server(temp); return nullptr; } temp->socks = socks; return temp; }"
+            ] `shouldReport` ["left new_server onion->callback_object"]
+
+        it "takes the entries leaving an array with a count to be out of it" $
+            [ "typedef struct Item { int *_Nullable data; int used; } Item;"
+            , "typedef struct Box { Item *_Nullable items; uint32_t num_items; } Box;"
+            , "static const Item empty_item = {nullptr};"
+            , "static void free_items(const Box *_Nonnull b, uint32_t first) { for (uint32_t i = first; i < b->num_items; ++i) { free(b->items[i].data); } }"
+            , "static bool resize(Box *_Nonnull b, uint32_t n) { if (n == 0) { free(b->items); b->items = nullptr; return true; } Item *temp = (Item *)realloc(b->items, n * sizeof(Item)); if (temp == nullptr) { return false; } b->items = temp; return true; }"
+            , "int box_add(Box *_Nonnull b) { int *data = (int *)calloc(1, sizeof(int)); if (data == nullptr) { return -1; } if (!resize(b, b->num_items + 1)) { free(data); return -1; } const uint32_t k = b->num_items; b->items[k] = empty_item; b->items[k].data = data; b->items[k].used = 1; ++b->num_items; return (int)k; }"
+            , "void box_del(Box *_Nonnull b, uint32_t k) { if (k >= b->num_items) { return; } b->items[k].used = 0; uint32_t i; for (i = b->num_items; i > 0; --i) { if (b->items[i - 1].used != 0) { break; } } if (b->num_items != i) { free_items(b, i); b->num_items = i; resize(b, b->num_items); } }"
+            , "int box_get(const Box *_Nonnull b, uint32_t k) { if (k >= b->num_items || b->items[k].used == 0 || b->items[k].data == nullptr) { return 0; } return *b->items[k].data; }"
+            ] `shouldReport` []
+
+        it "reports what the entries own where the count gets another number than the call freed from" $
+            [ "typedef struct Item { int *_Nullable data; int used; } Item;"
+            , "typedef struct Box { Item *_Nullable items; uint32_t num_items; } Box;"
+            , "static const Item empty_item = {nullptr};"
+            , "static void free_items(const Box *_Nonnull b, uint32_t first) { for (uint32_t i = first; i < b->num_items; ++i) { free(b->items[i].data); } }"
+            , "static bool resize(Box *_Nonnull b, uint32_t n) { if (n == 0) { free(b->items); b->items = nullptr; return true; } Item *temp = (Item *)realloc(b->items, n * sizeof(Item)); if (temp == nullptr) { return false; } b->items = temp; return true; }"
+            , "int box_add(Box *_Nonnull b) { int *data = (int *)calloc(1, sizeof(int)); if (data == nullptr) { return -1; } if (!resize(b, b->num_items + 1)) { free(data); return -1; } const uint32_t k = b->num_items; b->items[k] = empty_item; b->items[k].data = data; b->items[k].used = 1; ++b->num_items; return (int)k; }"
+            , "void box_del(Box *_Nonnull b, uint32_t k) { if (k >= b->num_items) { return; } b->items[k].used = 0; uint32_t i; for (i = b->num_items; i > 0; --i) { if (b->items[i - 1].used != 0) { break; } } if (b->num_items != i) { free_items(b, i); b->num_items = i + 1; resize(b, b->num_items); } }"
+            , "int box_get(const Box *_Nonnull b, uint32_t k) { if (k >= b->num_items || b->items[k].used == 0 || b->items[k].data == nullptr) { return 0; } return *b->items[k].data; }"
+            ] `shouldReport` ["left box_del b->items[*].data"]
+
+        it "reports it where an entry comes in without a value as a whole" $
+            [ "typedef struct Item { int *_Nullable data; int used; } Item;"
+            , "typedef struct Box { Item *_Nullable items; uint32_t num_items; } Box;"
+            , "static const Item empty_item = {nullptr};"
+            , "static void free_items(const Box *_Nonnull b, uint32_t first) { for (uint32_t i = first; i < b->num_items; ++i) { free(b->items[i].data); } }"
+            , "static bool resize(Box *_Nonnull b, uint32_t n) { if (n == 0) { free(b->items); b->items = nullptr; return true; } Item *temp = (Item *)realloc(b->items, n * sizeof(Item)); if (temp == nullptr) { return false; } b->items = temp; return true; }"
+            , "int box_add(Box *_Nonnull b) { int *data = (int *)calloc(1, sizeof(int)); if (data == nullptr) { return -1; } if (!resize(b, b->num_items + 1)) { free(data); return -1; } const uint32_t k = b->num_items; b->items[k].data = data; b->items[k].used = 1; ++b->num_items; return (int)k; }"
+            , "void box_del(Box *_Nonnull b, uint32_t k) { if (k >= b->num_items) { return; } b->items[k].used = 0; uint32_t i; for (i = b->num_items; i > 0; --i) { if (b->items[i - 1].used != 0) { break; } } if (b->num_items != i) { free_items(b, i); b->num_items = i; resize(b, b->num_items); } }"
+            , "int box_get(const Box *_Nonnull b, uint32_t k) { if (k >= b->num_items || b->items[k].used == 0 || b->items[k].data == nullptr) { return 0; } return *b->items[k].data; }"
+            ] `shouldReport` ["left box_del b->items[*].data"]
+
+        it "reports it where a struct with the holder in it is stored whole" $
+            [ "typedef struct Item { int *_Nullable data; int used; } Item;"
+            , "typedef struct Box { Item *_Nullable items; uint32_t num_items; } Box;"
+            , "static const Item empty_item = {nullptr};"
+            , "static void free_items(const Box *_Nonnull b, uint32_t first) { for (uint32_t i = first; i < b->num_items; ++i) { free(b->items[i].data); } }"
+            , "static bool resize(Box *_Nonnull b, uint32_t n) { if (n == 0) { free(b->items); b->items = nullptr; return true; } Item *temp = (Item *)realloc(b->items, n * sizeof(Item)); if (temp == nullptr) { return false; } b->items = temp; return true; }"
+            , "int box_add(Box *_Nonnull b) { int *data = (int *)calloc(1, sizeof(int)); if (data == nullptr) { return -1; } if (!resize(b, b->num_items + 1)) { free(data); return -1; } const uint32_t k = b->num_items; b->items[k] = empty_item; b->items[k].data = data; b->items[k].used = 1; ++b->num_items; return (int)k; }"
+            , "void box_del(Box *_Nonnull b, uint32_t k) { if (k >= b->num_items) { return; } b->items[k].used = 0; uint32_t i; for (i = b->num_items; i > 0; --i) { if (b->items[i - 1].used != 0) { break; } } if (b->num_items != i) { free_items(b, i); b->num_items = i; resize(b, b->num_items); } }"
+            , "int box_get(const Box *_Nonnull b, uint32_t k) { if (k >= b->num_items || b->items[k].used == 0 || b->items[k].data == nullptr) { return 0; } return *b->items[k].data; }"
+            , "typedef struct Pair { Box box; int tag; } Pair;"
+            , "void pair_copy(Pair *_Nonnull p, const Pair *_Nonnull other) { *p = *other; }"
+            , "void pair_del(Pair *_Nonnull p, uint32_t k) { box_del(&p->box, k); }"
+            ] `shouldReport` ["left box_del b->items[*].data"]
+
+        it "reports a pointer into the array from before the entries left" $
+            [ "typedef struct Item { int *_Nullable data; int used; } Item;"
+            , "typedef struct Box { Item *_Nullable items; uint32_t num_items; } Box;"
+            , "static const Item empty_item = {nullptr};"
+            , "static void free_items(const Box *_Nonnull b, uint32_t first) { for (uint32_t i = first; i < b->num_items; ++i) { free(b->items[i].data); } }"
+            , "static bool resize(Box *_Nonnull b, uint32_t n) { if (n == 0) { free(b->items); b->items = nullptr; return true; } Item *temp = (Item *)realloc(b->items, n * sizeof(Item)); if (temp == nullptr) { return false; } b->items = temp; return true; }"
+            , "int box_add(Box *_Nonnull b) { int *data = (int *)calloc(1, sizeof(int)); if (data == nullptr) { return -1; } if (!resize(b, b->num_items + 1)) { free(data); return -1; } const uint32_t k = b->num_items; b->items[k] = empty_item; b->items[k].data = data; b->items[k].used = 1; ++b->num_items; return (int)k; }"
+            , "void box_del(Box *_Nonnull b, uint32_t k) { if (k >= b->num_items) { return; } Item *it = &b->items[k]; it->used = 0; uint32_t i; for (i = b->num_items; i > 0; --i) { if (b->items[i - 1].used != 0) { break; } } if (b->num_items != i) { free_items(b, i); b->num_items = i; resize(b, b->num_items); } if (it->data != nullptr) { *it->data = 0; } }"
+            , "int box_get(const Box *_Nonnull b, uint32_t k) { if (k >= b->num_items || b->items[k].used == 0 || b->items[k].data == nullptr) { return 0; } return *b->items[k].data; }"
+            ] `shouldReport` ["deref it", "deref it"]
+
+        it "takes a node a function finds along a list to be reached from the list, not from its other arguments" $
+            [ "typedef struct Node { struct Node *_Nullable next; int *_Nullable data; uint8_t id[4]; } Node;"
+            , "typedef struct List { Node *_Nullable first; } List;"
+            , "static Node *_Nullable find(const List *_Nonnull l, const uint8_t *_Nonnull id) { Node *n = l->first; while (n != nullptr) { if (memcmp(n->id, id, 4) == 0) { return n; } n = n->next; } return nullptr; }"
+            , "void drop_data(List *_Nonnull l, const uint8_t *_Nonnull id) { Node *n = find(l, id); if (n != nullptr) { free(n->data); } }"
+            ] `shouldReport` ["left drop_data l->first->data", "left drop_data l->first->next->data", "left drop_data (*l->first->next)->data"]
+
+        it "takes the result to be reached from another argument where the function may return from it" $
+            [ "typedef struct Node { struct Node *_Nullable next; int *_Nullable data; uint8_t id[4]; } Node;"
+            , "typedef struct List { Node *_Nullable first; } List;"
+            , "static Node *_Nullable find(const List *_Nonnull l, Node *_Nonnull other) { Node *n = l->first; while (n != nullptr) { if (n->data == other->data) { return n; } n = n->next; } return other->next; }"
+            , "void drop_data(List *_Nonnull l, Node *_Nonnull other) { Node *n = find(l, other); if (n != nullptr) { free(n->data); } }"
+            ] `shouldReport` ["left drop_data l->first->data", "left drop_data other->next->data", "left drop_data l->first->next->data", "left drop_data (*l->first->next)->data"]
+
+        it "knows a lookup a callee repeats gives what it gave the caller" $
+            [ "typedef struct Con { int status; int *_Nullable data; } Con;"
+            , "typedef struct Box { Con *_Nullable cons; uint32_t num_cons; uint32_t hits; } Box;"
+            , "static bool valid(const Box *_Nonnull b, uint32_t n) { return n < b->num_cons && b->cons != nullptr && b->cons[n].status != 0; }"
+            , "static Con *_Nullable get(const Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return nullptr; } return &b->cons[n]; }"
+            , "static int wipe(Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return -1; } b->cons[n].data = nullptr; b->cons[n].status = 0; return 0; }"
+            , "int box_kill(Box *_Nonnull b, uint32_t n) { Con *c = get(b, n); if (c == nullptr) { return -1; } free(c->data); return wipe(b, n); }"
+            ] `shouldReport` []
+
+        it "takes the lookup to give something else once a place it reads is stored to" $
+            [ "typedef struct Con { int status; int *_Nullable data; } Con;"
+            , "typedef struct Box { Con *_Nullable cons; uint32_t num_cons; uint32_t hits; } Box;"
+            , "static bool valid(const Box *_Nonnull b, uint32_t n) { return n < b->num_cons && b->cons != nullptr && b->cons[n].status != 0; }"
+            , "static Con *_Nullable get(const Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return nullptr; } return &b->cons[n]; }"
+            , "static int wipe(Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return -1; } b->cons[n].data = nullptr; b->cons[n].status = 0; return 0; }"
+            , "int box_kill(Box *_Nonnull b, uint32_t n) { Con *c = get(b, n); if (c == nullptr) { return -1; } free(c->data); c->status = 0; return wipe(b, n); }"
+            ] `shouldReport` ["left box_kill b->cons[n].data"]
+
+        it "takes it so after a call that may store to one" $
+            [ "typedef struct Con { int status; int *_Nullable data; } Con;"
+            , "typedef struct Box { Con *_Nullable cons; uint32_t num_cons; uint32_t hits; } Box;"
+            , "static void reset(Box *_Nonnull b) { b->num_cons = 0; }"
+            , "static bool valid(const Box *_Nonnull b, uint32_t n) { return n < b->num_cons && b->cons != nullptr && b->cons[n].status != 0; }"
+            , "static Con *_Nullable get(const Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return nullptr; } return &b->cons[n]; }"
+            , "static int wipe(Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return -1; } b->cons[n].data = nullptr; b->cons[n].status = 0; return 0; }"
+            , "int box_kill(Box *_Nonnull b, uint32_t n) { Con *c = get(b, n); if (c == nullptr) { return -1; } free(c->data); reset(b); return wipe(b, n); }"
+            ] `shouldReport` ["left box_kill b->cons[n].data"]
+
+        it "keeps a function that stores something apart from the lookups" $
+            [ "typedef struct Con { int status; int *_Nullable data; } Con;"
+            , "typedef struct Box { Con *_Nullable cons; uint32_t num_cons; uint32_t hits; } Box;"
+            , "static bool valid(Box *_Nonnull b, uint32_t n) { ++b->hits; return n < b->num_cons && b->cons != nullptr && b->cons[n].status != 0; }"
+            , "static Con *_Nullable get(Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return nullptr; } return &b->cons[n]; }"
+            , "static int wipe(Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return -1; } b->cons[n].data = nullptr; b->cons[n].status = 0; return 0; }"
+            , "int box_kill(Box *_Nonnull b, uint32_t n) { Con *c = get(b, n); if (c == nullptr) { return -1; } free(c->data); return wipe(b, n); }"
+            ] `shouldReport` ["left box_kill b->cons[n].data"]
+
+        it "keeps a lookup for other arguments apart" $
+            [ "typedef struct Con { int status; int *_Nullable data; } Con;"
+            , "typedef struct Box { Con *_Nullable cons; uint32_t num_cons; uint32_t hits; } Box;"
+            , "static bool valid(const Box *_Nonnull b, uint32_t n) { return n < b->num_cons && b->cons != nullptr && b->cons[n].status != 0; }"
+            , "static Con *_Nullable get(const Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return nullptr; } return &b->cons[n]; }"
+            , "static int wipe(Box *_Nonnull b, uint32_t n) { if (!valid(b, n)) { return -1; } b->cons[n].data = nullptr; b->cons[n].status = 0; return 0; }"
+            , "int box_kill(Box *_Nonnull b, Box *_Nonnull other, uint32_t n) { Con *c = get(b, n); if (c == nullptr) { return -1; } free(c->data); return wipe(other, n); }"
+            ] `shouldReport` ["left box_kill b->cons[n].data"]
+
+        it "takes a wipe to change the field a constructor keeps" $
+            [ "typedef struct Conn { int id; } Conn;"
+            , "Conn *_Nullable new_conn(int id)"
+            , "{"
+            , "    Conn *c = (Conn *)calloc(1, sizeof(Conn));"
+            , "    if (c == nullptr) { return nullptr; }"
+            , "    c->id = id;"
+            , "    return c;"
+            , "}"
+            , "void f(Conn *_Nonnull c, int *_Nonnull p)"
+            , "{"
+            , "    if (c->id != 0) { free(p); }"
+            , "    memset(c, 0, sizeof(Conn));"
+            , "    if (c->id == 0) { *p = 1; }"
+            , "}"
+            ] `shouldReport` ["deref p"]
+
+        it "takes a store of zeros over a chat to change only the numbers in the chat" $
+            [ "void *_Nullable calloc(size_t n, size_t size);"
+            , "typedef void memory_dealloc_cb(void *_Nullable self, void *_Nullable ptr);"
+            , "typedef struct Memory_Funcs { memory_dealloc_cb *_Nonnull dealloc_callback; } Memory_Funcs;"
+            , "typedef struct Memory { const Memory_Funcs *_Nonnull funcs; void *_Nullable user_data; } Memory;"
+            , "void mem_delete(const Memory *_Nonnull mem, void *_Nullable ptr) { mem->funcs->dealloc_callback(mem->user_data, ptr); }"
+            , "static void sys_dealloc(void *_Nullable self, void *_Nullable ptr) { return; }"
+            , "static const Memory_Funcs os_memory_funcs = {sys_dealloc};"
+            , "typedef struct Watch { int fd; } Watch;"
+            , "typedef struct Ev { const Memory *_Nonnull mem; Watch *_Nullable deleted; bool running; } Ev;"
+            , "typedef struct Client { Ev *_Nonnull ev; Watch *_Nullable watch; } Client;"
+            , "typedef struct Con { Client *_Nullable connection; } Con;"
+            , "typedef struct Conns { Ev *_Nonnull ev; Con *_Nullable list; uint32_t count; } Conns;"
+            , "typedef struct Messenger { Ev *_Nonnull ev; } Messenger;"
+            , "typedef struct Chat { Conns *_Nullable conns; bool flag_exit; } Chat;"
+            , "typedef struct Session { Messenger *_Nonnull m; Chat *_Nullable chats; uint32_t num_chats; } Session;"
+            , "static const Chat empty_chat = {nullptr};"
+            , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
+            , "{"
+            , "    if (ev->running) { ev->deleted = watch; return; }"
+            , "    mem_delete(ev->mem, watch);"
+            , "}"
+            , "Client *_Nullable new_client(Ev *_Nonnull ev)"
+            , "{"
+            , "    Client *cl = (Client *)calloc(1, sizeof(Client));"
+            , "    if (cl == nullptr) { return nullptr; }"
+            , "    cl->ev = ev;"
+            , "    return cl;"
+            , "}"
+            , "void kill_client(Client *_Nonnull cl)"
+            , "{"
+            , "    ev_del(cl->ev, cl->watch);"
+            , "    cl->watch = nullptr;"
+            , "}"
+            , "Conns *_Nullable new_conns(Ev *_Nonnull ev)"
+            , "{"
+            , "    Conns *c = (Conns *)calloc(1, sizeof(Conns));"
+            , "    if (c == nullptr) { return nullptr; }"
+            , "    c->ev = ev;"
+            , "    return c;"
+            , "}"
+            , "void add_relay(Conns *_Nonnull c, uint32_t n)"
+            , "{"
+            , "    if (c->list == nullptr || n >= c->count) { return; }"
+            , "    Con *con = &c->list[n];"
+            , "    con->connection = new_client(c->ev);"
+            , "}"
+            , "void kill_conns(Conns *_Nullable c)"
+            , "{"
+            , "    if (c == nullptr || c->list == nullptr) { return; }"
+            , "    for (uint32_t j = 0; j < c->count; ++j) { if (c->list[j].connection != nullptr) { kill_client(c->list[j].connection); } }"
+            , "}"
+            , "Session *_Nullable new_session(Messenger *_Nonnull m)"
+            , "{"
+            , "    Session *s = (Session *)calloc(1, sizeof(Session));"
+            , "    if (s == nullptr) { return nullptr; }"
+            , "    s->m = m;"
+            , "    return s;"
+            , "}"
+            , "Messenger *_Nullable new_messenger(Ev *_Nonnull ev)"
+            , "{"
+            , "    Messenger *m = (Messenger *)calloc(1, sizeof(Messenger));"
+            , "    if (m == nullptr) { return nullptr; }"
+            , "    m->ev = ev;"
+            , "    return m;"
+            , "}"
+            , "static bool init_chat_conns(Session *_Nonnull s, Chat *_Nonnull chat)"
+            , "{"
+            , "    Conns *conns = new_conns(s->m->ev);"
+            , "    if (conns == nullptr) { return false; }"
+            , "    chat->conns = conns;"
+            , "    return true;"
+            , "}"
+            , "static void realloc_chats(Session *_Nonnull s, uint32_t n)"
+            , "{"
+            , "    if (n == 0) { s->chats = nullptr; }"
+            , "}"
+            , "static void group_delete(Session *_Nonnull s, Chat *_Nonnull chat, uint32_t i)"
+            , "{"
+            , "    kill_conns(chat->conns);"
+            , "    *chat = empty_chat;"
+            , "    if (s->num_chats != i) { s->num_chats = i; realloc_chats(s, s->num_chats); }"
+            , "}"
+            , "int load_chat(Session *_Nonnull s, uint32_t k)"
+            , "{"
+            , "    if (s->chats == nullptr || k >= s->num_chats) { return -1; }"
+            , "    Chat *chat = &s->chats[k];"
+            , "    if (!init_chat_conns(s, chat)) { return -1; }"
+            , "    return 0;"
+            , "}"
+            , "void leave_chat(Session *_Nonnull s, Chat *_Nonnull chat)"
+            , "{"
+            , "    group_delete(s, chat, 0);"
+            , "}"
+            , "void do_gc(Session *_Nonnull s)"
+            , "{"
+            , "    if (s->chats == nullptr) { return; }"
+            , "    for (uint32_t i = 0; i < s->num_chats; ++i) {"
+            , "        Chat *chat = &s->chats[i];"
+            , "        if (chat->flag_exit) { group_delete(s, chat, i); }"
+            , "    }"
+            , "}"
+            ] `shouldReport` []
+
+        it "takes a constructor called again to leave the field it keeps in the objects made before" $
+            [ "typedef void memory_dealloc_cb(void *_Nullable self, void *_Nullable ptr);"
+            , "typedef struct Memory_Funcs { memory_dealloc_cb *_Nonnull dealloc_callback; } Memory_Funcs;"
+            , "typedef struct Memory { const Memory_Funcs *_Nonnull funcs; void *_Nullable user_data; } Memory;"
+            , "void mem_delete(const Memory *_Nonnull mem, void *_Nullable ptr) { mem->funcs->dealloc_callback(mem->user_data, ptr); }"
+            , "static void sys_dealloc(void *_Nullable self, void *_Nullable ptr) { return; }"
+            , "static const Memory_Funcs os_memory_funcs = {sys_dealloc};"
+            , "typedef struct Watch { int fd; } Watch;"
+            , "typedef struct Ev { const Memory *_Nonnull mem; Watch *_Nullable deleted; bool running; } Ev;"
+            , "typedef struct Client { Ev *_Nonnull ev; Watch *_Nullable watch; } Client;"
+            , "typedef struct Con { Client *_Nullable connection; } Con;"
+            , "typedef struct Conns { Ev *_Nonnull ev; Con *_Nullable list; uint32_t count; } Conns;"
+            , "typedef struct Messenger { Ev *_Nonnull ev; } Messenger;"
+            , "typedef struct Chat { Conns *_Nullable conns; bool flag_exit; int state; } Chat;"
+            , "typedef struct Session { Messenger *_Nonnull m; Chat *_Nullable chats; uint32_t num_chats; } Session;"
+            , "static const Chat empty_chat = {nullptr};"
+            , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
+            , "{"
+            , "    if (ev->running) { ev->deleted = watch; return; }"
+            , "    mem_delete(ev->mem, watch);"
+            , "}"
+            , "Client *_Nullable new_client(Ev *_Nonnull ev)"
+            , "{"
+            , "    Client *cl = (Client *)calloc(1, sizeof(Client));"
+            , "    if (cl == nullptr) { return nullptr; }"
+            , "    cl->ev = ev;"
+            , "    return cl;"
+            , "}"
+            , "void kill_client(Client *_Nonnull cl)"
+            , "{"
+            , "    ev_del(cl->ev, cl->watch);"
+            , "    cl->watch = nullptr;"
+            , "}"
+            , "Conns *_Nullable new_conns(Ev *_Nonnull ev)"
+            , "{"
+            , "    Conns *c = (Conns *)calloc(1, sizeof(Conns));"
+            , "    if (c == nullptr) { return nullptr; }"
+            , "    c->ev = ev;"
+            , "    return c;"
+            , "}"
+            , "void add_relay(Conns *_Nonnull c, uint32_t n)"
+            , "{"
+            , "    if (c->list == nullptr || n >= c->count) { return; }"
+            , "    Con *con = &c->list[n];"
+            , "    con->connection = new_client(c->ev);"
+            , "}"
+            , "void kill_conns(Conns *_Nullable c)"
+            , "{"
+            , "    if (c == nullptr || c->list == nullptr) { return; }"
+            , "    for (uint32_t j = 0; j < c->count; ++j) { if (c->list[j].connection != nullptr) { kill_client(c->list[j].connection); } }"
+            , "}"
+            , "Session *_Nullable new_session(Messenger *_Nonnull m)"
+            , "{"
+            , "    Session *s = (Session *)calloc(1, sizeof(Session));"
+            , "    if (s == nullptr) { return nullptr; }"
+            , "    s->m = m;"
+            , "    return s;"
+            , "}"
+            , "Messenger *_Nullable new_messenger(Ev *_Nonnull ev)"
+            , "{"
+            , "    Messenger *m = (Messenger *)calloc(1, sizeof(Messenger));"
+            , "    if (m == nullptr) { return nullptr; }"
+            , "    m->ev = ev;"
+            , "    return m;"
+            , "}"
+            , "static bool init_chat_conns(Session *_Nonnull s, Chat *_Nonnull chat)"
+            , "{"
+            , "    Conns *conns = new_conns(s->m->ev);"
+            , "    if (conns == nullptr) { return false; }"
+            , "    chat->conns = conns;"
+            , "    return true;"
+            , "}"
+            , "static void realloc_chats(Session *_Nonnull s, uint32_t n)"
+            , "{"
+            , "    if (n == 0) { s->chats = nullptr; }"
+            , "}"
+            , "static void group_delete(Session *_Nonnull s, Chat *_Nonnull chat, uint32_t i)"
+            , "{"
+            , "    kill_conns(chat->conns);"
+            , "    *chat = empty_chat;"
+            , "    if (s->num_chats != i) { s->num_chats = i; realloc_chats(s, s->num_chats); }"
+            , "}"
+            , "int load_chat(Session *_Nonnull s, uint32_t k)"
+            , "{"
+            , "    if (s->chats == nullptr || k >= s->num_chats) { return -1; }"
+            , "    Chat *chat = &s->chats[k];"
+            , "    if (!init_chat_conns(s, chat)) { return -1; }"
+            , "    return 0;"
+            , "}"
+            , "void leave_chat(Session *_Nonnull s, Chat *_Nonnull chat)"
+            , "{"
+            , "    group_delete(s, chat, 0);"
+            , "}"
+            , "void do_gc(Session *_Nonnull s)"
+            , "{"
+            , "    if (s->chats == nullptr) { return; }"
+            , "    for (uint32_t i = 0; i < s->num_chats; ++i) {"
+            , "        Chat *chat = &s->chats[i];"
+            , "        Messenger *spare = new_messenger(s->m->ev);"
+            , "        if (spare != nullptr) { chat->state = 1; }"
+            , "        if (chat->flag_exit) { group_delete(s, chat, i); }"
+            , "    }"
+            , "}"
+            ] `shouldReport` []
+
+        it "takes a variable declared in a loop to be the element it's given, while the index stays" $
+            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
+            , "typedef struct Conn { Ev *_Nullable ev; Watch *_Nullable watch; int status; } Conn;"
+            , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
+            , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
+            , "{"
+            , "    if (watch == nullptr) { return; }"
+            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    free(watch);"
+            , "}"
+            , "Server *_Nullable new_server(Ev *_Nonnull ev)"
+            , "{"
+            , "    Server *s = (Server *)calloc(1, sizeof(Server));"
+            , "    if (s == nullptr) { return nullptr; }"
+            , "    s->ev = ev;"
+            , "    return s;"
+            , "}"
+            , "void add_con(Server *_Nonnull s, uint32_t i)"
+            , "{"
+            , "    if (s->conns == nullptr || i >= s->count) { return; }"
+            , "    s->conns[i].ev = s->ev;"
+            , "}"
+            , "static void kill_con(Server *_Nonnull s, Conn *_Nonnull con)"
+            , "{"
+            , "    if (con->status == 0 || con->ev == nullptr) { return; }"
+            , "    ev_del(con->ev, con->watch);"
+            , "    con->watch = nullptr;"
+            , "    con->status = 0;"
+            , "}"
+            , "static void free_accepted(Server *_Nonnull s)"
+            , "{"
+            , "    if (s->conns == nullptr) { return; }"
+            , "    for (uint32_t i = 0; i < s->count; ++i) {"
+            , "        Conn *con = &s->conns[i];"
+            , "        kill_con(s, con);"
+            , "    }"
+            , "    free(s->conns);"
+            , "    s->conns = nullptr;"
+            , "    s->count = 0;"
+            , "}"
+            , "static int del_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    if (s->conns[index].status == 0) { return -1; }"
+            , "    s->conns[index].watch = nullptr;"
+            , "    s->conns[index].status = 0;"
+            , "    --s->num;"
+            , "    if (s->num == 0) { free_accepted(s); }"
+            , "    return 0;"
+            , "}"
+            , "static int kill_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    Watch *watch = s->conns[index].watch;"
+            , "    if (del_accepted(s, index) != 0) { return -1; }"
+            , "    ev_del(s->ev, watch);"
+            , "    return 0;"
+            , "}"
+            , "void loop(Server *_Nonnull s)"
+            , "{"
+            , "    for (uint32_t i = 0; i < s->count; ++i) {"
+            , "        if (s->conns != nullptr && s->conns[i].status != 0) { kill_accepted(s, i); }"
+            , "    }"
+            , "}"
+            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+
+        it "joins the ways of a callee again once the number they compared changes" $
+            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
+            , "typedef struct Conn { Watch *_Nullable watch; int status; } Conn;"
+            , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
+            , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
+            , "{"
+            , "    if (watch == nullptr) { return; }"
+            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    free(watch);"
+            , "}"
+            , "static void kill_con(Server *_Nonnull s, Conn *_Nonnull con)"
+            , "{"
+            , "    if (con->status == 0) { return; }"
+            , "    ev_del(s->ev, con->watch);"
+            , "    con->watch = nullptr;"
+            , "    con->status = 0;"
+            , "}"
+            , "static void free_accepted(Server *_Nonnull s)"
+            , "{"
+            , "    if (s->conns == nullptr) { return; }"
+            , "    for (uint32_t i = 0; i < s->count; ++i) { kill_con(s, &s->conns[i]); }"
+            , "    free(s->conns);"
+            , "    s->conns = nullptr;"
+            , "    s->count = 0;"
+            , "}"
+            , "static int del_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    if (s->conns[index].status == 0) { return -1; }"
+            , "    s->conns[index].watch = nullptr;"
+            , "    s->conns[index].status = 0;"
+            , "    --s->num;"
+            , "    if (s->num == 0) { free_accepted(s); }"
+            , "    return 0;"
+            , "}"
+            , "static int kill_accepted(Server *_Nonnull s, uint32_t index)"
+            , "{"
+            , "    if (s->conns == nullptr || index >= s->count) { return -1; }"
+            , "    Watch *watch = s->conns[index].watch;"
+            , "    if (del_accepted(s, index) != 0) { return -1; }"
+            , "    ev_del(s->ev, watch);"
+            , "    return 0;"
+            , "}"
+            , "void loop(Server *_Nonnull s)"
+            , "{"
+            , "    for (uint32_t i = 0; i < s->count; ++i) {"
+            , "        if (s->conns != nullptr && s->conns[i].status != 0) { kill_accepted(s, i); }"
+            , "        s->ev->running = !s->ev->running;"
+            , "    }"
+            , "}"
+            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+
+        it "takes the ways a call returns a value on where a variable keeping the result is tested" $
+            [ "typedef struct Box { int *_Nullable data; bool full; } Box;"
+            , "static bool put(Box *_Nonnull b, int *_Nonnull d) { if (b->full) { return false; } b->data = d; return true; }"
+            , "void f(Box *_Nonnull b, int *_Nonnull d) { const bool ok = put(b, d); if (!ok) { free(d); } }"
+            ] `shouldReport` []
+
+        it "takes the comparisons a callee made where it calls the next" $
+            [ "typedef struct Item { int *_Nullable data; } Item;"
+            , "typedef struct List { Item items[8]; } List;"
+            , "static Item *_Nullable get(List *_Nonnull l, int i) { if (i < 0 || i >= 8) { return nullptr; } return &l->items[i]; }"
+            , "static int wipe(List *_Nonnull l, int i) { if (i < 0 || i >= 8) { return -1; } l->items[i].data = nullptr; return 0; }"
+            , "int kill(List *_Nonnull l, int i) { Item *it = get(l, i); if (it == nullptr) { return -1; } free(it->data); return wipe(l, i); }"
+            ] `shouldReport` []
+
+    describe "objects nothing holds" $ do
+        it "drops the places of an object a way freed and let go of" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable peek(const void *_Nonnull chat);"
+            , "typedef struct Client { int x; } Client;"
+            , "typedef struct Conns { Client *_Nullable connection; } Conns;"
+            , "typedef struct Chat { Conns *_Nullable tcp_conn; int flag_exit; } Chat;"
+            , "typedef struct Session { Chat *_Nonnull chats; uint32_t num_chats; } Session;"
+            , "static const Chat empty_chat = {nullptr};"
+            , "static void do_conns(Chat *_Nonnull chat) { Client *cl = (Client *)peek(chat); if (cl != nullptr) { cl->x = 1; } }"
+            , "void do_gc(Session *_Nonnull c) {"
+            , "    for (uint32_t i = 0; i < c->num_chats; ++i) {"
+            , "        Chat *chat = &c->chats[i];"
+            , "        do_conns(chat);"
+            , "        if (chat->flag_exit != 0 && chat->tcp_conn != nullptr) { free(chat->tcp_conn->connection); free(chat->tcp_conn); *chat = empty_chat; }"
+            , "    }"
+            , "}"
+            ] `shouldReport` []
+
+        it "keeps the places of an object an element an index moved past holds" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable peek(const void *_Nonnull chat);"
+            , "typedef struct Client { int x; } Client;"
+            , "typedef struct Conns { Client *_Nullable connection; } Conns;"
+            , "typedef struct Chat { Conns *_Nullable tcp_conn; int flag_exit; } Chat;"
+            , "typedef struct Session { Chat *_Nonnull chats; uint32_t num_chats; } Session;"
+            , "static void do_conns(Chat *_Nonnull chat) { Client *cl = (Client *)peek(chat); if (cl != nullptr) { cl->x = 1; } }"
+            , "void do_gc(Session *_Nonnull c) {"
+            , "    for (uint32_t i = 0; i < c->num_chats; ++i) {"
+            , "        Chat *chat = &c->chats[i];"
+            , "        do_conns(chat);"
+            , "        if (chat->flag_exit != 0 && chat->tcp_conn != nullptr) { free(chat->tcp_conn->connection); free(chat->tcp_conn); }"
+            , "    }"
+            , "}"
+            ] `shouldReport` ["use do_conns c->chats[i].tcp_conn->connection", "left do_gc c->chats[*].tcp_conn"]
+
+        it "drops what an element no longer held once the index moved past it" $
+            [ "void free(void *_Nullable p);"
+            , "void *_Nullable peek(const void *_Nonnull chat);"
+            , "typedef struct Client { int x; } Client;"
+            , "typedef struct Conns { Client *_Nullable connection; } Conns;"
+            , "typedef struct Chat { Conns *_Nullable tcp_conn; int flag_exit; } Chat;"
+            , "typedef struct Session { Chat *_Nonnull chats; uint32_t num_chats; } Session;"
+            , "Chat *_Nonnull make_chats(void);"
+            , "static void do_conns(Chat *_Nonnull chat) { Client *cl = (Client *)peek(chat); if (cl != nullptr) { cl->x = 1; } }"
+            , "void do_gc(Session *_Nonnull c) {"
+            , "    Chat *chats = make_chats();"
+            , "    for (uint32_t i = 0; i < c->num_chats; ++i) {"
+            , "        Chat *chat = &chats[i];"
+            , "        do_conns(chat);"
+            , "        if (chat->flag_exit != 0 && chat->tcp_conn != nullptr) { free(chat->tcp_conn->connection); }"
+            , "        chat->tcp_conn = nullptr;"
+            , "    }"
+            , "}"
+            ] `shouldReport` []
+
+        it "keeps the places of an object a caller can name" $
+            [ "void free(void *_Nullable p);"
+            , "typedef struct Node { struct Node *_Nullable next; int *_Nullable buf; } Node;"
+            , "void f(Node *_Nonnull p) { if (p->next != nullptr) { free(p->next->buf); p->next = nullptr; } }"
+            ] `shouldReport` ["left f p->next->buf"]
