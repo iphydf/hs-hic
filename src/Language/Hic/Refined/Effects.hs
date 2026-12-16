@@ -2,26 +2,26 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE StrictData        #-}
 
--- | Interprocedural write-effect analysis: computes the memory locations each
--- function may modify so downstream analyses can preserve facts across calls
--- that cannot affect them.
+-- | Interprocedural write-effect analysis. Compute the memory locations a
+-- function may modify so downstream analyses can preserve facts across
+-- unaffected calls.
 --
--- A write target is a struct field, an object of a type accessed through a
--- pointer, an owned heap buffer ('envOwnedFields'), an escaped variable, a
--- local array, or a dereference of a pointer parameter (instantiated to each
--- call site's argument). A typed pointer may alias any object of its type, any
--- escaped variable of that type, and a struct field only when the program takes
--- the field's address or the field is an array. Function summaries are computed
--- as a fixpoint over the call graph.
+-- A write target is a struct field, a pointer-accessed object, an owned heap
+-- buffer ('envOwnedFields'), an escaped variable, a local array or a pointer
+-- parameter dereference (instantiated to the call argument). A typed pointer
+-- may alias any object or escaped variable of the same type. It aliases a
+-- struct field only when the program references that field by address or the
+-- field is an array. We compute function summaries as a fixpoint over the call
+-- graph.
 --
--- External and indirect calls are modelled as follows. An undeclared
--- library/OS function is assumed to store only through its pointer arguments
--- (and invoke any function-pointer arguments), whereas a function declared in
--- the program but not defined in the analysed files ('smUnseen') may modify
--- anything. An indirect call targets the program functions assigned to that
--- function-pointer type (or owner-specific handlers where known); if none
--- exist, it is treated as a client callback that may invoke the public API,
--- except for callbacks forbidden from calling back ('callsNothingBack').
+-- We model external and indirect calls as follows. An undeclared library or OS
+-- function stores only through pointer arguments and invokes any
+-- function-pointer arguments. A function declared in the program but undefined
+-- in the analysed files ('smUnseen') may modify anything. An indirect call
+-- targets program functions assigned to that function-pointer type (or
+-- owner-specific handlers where known). If none exist, we treat it as a client
+-- callback that may invoke the public API, except for callbacks listed in
+-- 'callsNothingBack'.
 module Language.Hic.Refined.Effects
     ( Loc (..)
     , Effects (..)
@@ -34,7 +34,6 @@ module Language.Hic.Refined.Effects
     , storeAt
     , footprint
     , callEffects
-    , ownArrayIn
     , targetsOf
     , functionTargets
     , slotFlows
@@ -43,14 +42,16 @@ module Language.Hic.Refined.Effects
     , releasedAt
     ) where
 
+import           Control.Applicative                     ((<|>))
 import           Control.Monad                           (join)
 import qualified Control.Monad.State.Strict              as State
-import           Data.Fix                                (Fix (..))
+import           Data.Fix                                (Fix (..), unFix)
 import           Data.Foldable                           (toList)
-import           Data.List                               (elemIndex, mapAccumL)
+import           Data.List                               (elemIndex, isSuffixOf,
+                                                          mapAccumL)
 import           Data.Map.Strict                         (Map)
 import qualified Data.Map.Strict                         as Map
-import           Data.Maybe                              (fromMaybe, isJust,
+import           Data.Maybe                              (fromMaybe,
                                                           listToMaybe, mapMaybe)
 import           Data.Set                                (Set)
 import qualified Data.Set                                as Set
@@ -59,15 +60,17 @@ import qualified Data.Text                               as T
 import           Language.Cimple                         (Lexeme (..),
                                                           NodeF (..))
 import qualified Language.Cimple                         as C
+import           Language.Hic.Core.AstUtils              (unwrapParam)
 import           Language.Hic.Refined.BufferSize.Env     (CType (..), Env (..),
                                                           Param (..),
                                                           ParamPlace,
                                                           Signature (..),
-                                                          declType, integerType,
+                                                          declType,
                                                           isPointerType,
                                                           resolveType, stripped,
                                                           subnodes, typeOfDecl,
-                                                          typeOfExpr, typesIn)
+                                                          typeOfExpr, typesIn,
+                                                          unaryFields)
 import           Language.Hic.Refined.BufferSize.Paths   (Path (..), Step (..),
                                                           pathOf)
 import           Language.Hic.Refined.Handlers           (Field, Handlers (..),
@@ -87,15 +90,15 @@ typeKey env t =
         name = if ctName t' `elem` ["char", "uint8_t", "int8_t"] then "byte" else ctName t'
     in (name, ctPointers t')
 
--- | An abstract memory location a store may modify or a path may depend on.
+-- | Abstract memory location that a store may modify or a path may read.
 data Loc
     = LField Text Text TypeKey
       -- ^ Struct field: struct name, field name, and field type.
     | LObject TypeKey
       -- ^ Heap or pointed-to object accessed through a pointer of this type.
     | LVar Text TypeKey
-      -- ^ Escaped variable (a global, an address-taken local, or an array) and
-      -- its type.
+      -- ^ Escaped variable (global, address-taken local or array) paired with
+      -- the variable type.
     | LOwn Text
       -- ^ Non-escaping local array; only calls explicitly passed this array
       -- can modify it.
@@ -111,11 +114,17 @@ data Loc
     deriving (Show, Eq, Ord)
 
 data Effects
-    = Anything
-    | AnythingBut (Set Text)
-      -- ^ Anything except objects, fields, and owned buffers of these structs.
+    = Anything (Set Text) (Set Text)
+      -- ^ Arbitrary writes except to objects, fields, and owned buffers of the
+      -- structs in the first set, plus writes to any non-escaping local arrays
+      -- ('LOwn') in the second set.
     | Only Stores
     deriving (Show, Eq)
+
+-- | Arbitrary writes to all non-local memory (no structs spared, no local
+-- arrays directly touched).
+anything :: Effects
+anything = Anything Set.empty Set.empty
 
 -- | Concrete write-effect sets indexed for footprint matching.
 data Stores = Stores
@@ -126,8 +135,8 @@ data Stores = Stores
     , stVars    :: Set Text
       -- ^ Escaped variables and non-escaping local arrays written to.
     , stTypes   :: Set TypeKey
-      -- ^ Types of written addressable fields and escaped variables, which a
-      -- pointer of the same type may alias.
+      -- ^ Store types of written addressable fields and escaped variables that
+      -- a matching pointer may alias.
     , stParams  :: Set Int
       -- ^ 0-based indices of pointer parameters written through.
     , stBuffers :: Set (Text, Text, TypeKey)
@@ -141,16 +150,14 @@ instance Semigroup Effects where
       where
         u :: Ord x => (Stores -> Set x) -> Set x
         u field = Set.union (field a) (field b)
-    AnythingBut a <> AnythingBut b = AnythingBut (Set.intersection a b)
-    AnythingBut a <> Only st = AnythingBut (spared a st)
-    Only st <> AnythingBut a = AnythingBut (spared a st)
-    _ <> _           = Anything
+    Anything a oa <> Anything b ob = Anything (Set.intersection a b) (Set.union oa ob)
+    Anything a oa <> Only st       = Anything (spared a st) (Set.union oa (stVars st))
+    Only st <> Anything a oa       = Anything (spared a st) (Set.union oa (stVars st))
 
 -- | Exclude writes to objects, fields, and owned buffers of the given structs.
 spare :: Set Text -> Effects -> Effects
 spare a = \case
-    Anything -> AnythingBut a
-    AnythingBut b -> AnythingBut (a <> b)
+    Anything b own -> Anything (a <> b) own
     Only st -> Only st
         { stFields = Set.filter ((`Set.notMember` a) . fst) (stFields st)
         , stObjects = Set.filter kept (stObjects st)
@@ -191,23 +198,22 @@ single sm = \case
     LOwn v        -> Only none { stVars = Set.singleton v }
     LParam k      -> Only none { stParams = Set.singleton k }
     LBuffer st f t -> Only none { stBuffers = Set.singleton (st, f, t) }
-    LSomewhere    -> Anything
+    LSomewhere    -> anything
   where
     none = noStores
 
--- | Check whether a pointer may alias a struct field (true if its address is
--- taken anywhere in the program or the field has an array type).
+-- | Check whether a pointer may alias a struct field. True if the program
+-- references the field by address or the field is an array.
 addressable :: Summaries -> Text -> Text -> Bool
 addressable sm st f = Set.member (st, f) (smAddressable sm)
 
 -- | Check whether write effects may modify a location, given its 'footprint'.
 -- An empty footprint belongs to a non-escaping local variable (never affected
 -- externally), while an 'LOwn' local array is only affected by calls passed
--- that array ('ownArrayIn').
+-- that array.
 mayChange :: Summaries -> Effects -> [Loc] -> Bool
-mayChange _ Anything foot = any (\case LOwn{} -> False; _ -> True) foot
-mayChange _ (AnythingBut a) foot = any (\case
-    LOwn{}           -> False
+mayChange _ (Anything a own) foot = any (\case
+    LOwn v           -> Set.member v own
     LField s _ _     -> Set.notMember s a
     LObject (s, 0)   -> Set.notMember s a
     LBuffer s _ _    -> Set.notMember s a
@@ -233,8 +239,8 @@ mayChange sm (Only st) foot = any hit foot
 -- Macros
 ------------------------------------------------------------------------------
 
--- | Function-like macro definitions: parameter names, whether the macro is
--- variadic (@...@), and the body AST.
+-- | Store function-like macro definitions: parameter names, variadic flag
+-- (@...@) and body AST.
 type Macros = Map Text ([Text], Bool, C.Node (Lexeme Text))
 
 macros :: [C.Node (Lexeme Text)] -> Macros
@@ -245,10 +251,9 @@ macros nodes = Map.fromList
     isEllipsis (Fix Ellipsis) = True
     isEllipsis _              = False
 
--- | Disambiguate macros defined more than once across the program by giving
--- subsequent definitions unique suffixed names (@name#2@, @name#3@, ...).
--- Uses within the same file are rewritten to the active definition's name
--- until @#undef@ or end of file, so every reference maps unambiguously to its
+-- | Disambiguate macros defined multiple times by assigning unique suffixed
+-- names (@name#2@, @name#3@, ...). Rewrite uses in the same file to the active
+-- name until @#undef@ or end of file. Every reference then maps to a single
 -- definition.
 scopeMacros :: [(FilePath, [C.Node (Lexeme Text)])] -> [(FilePath, [C.Node (Lexeme Text)])]
 scopeMacros = snd . mapAccumL file Map.empty
@@ -279,7 +284,7 @@ expandIn :: Summaries -> Text -> [C.Node (Lexeme Text)] -> Maybe (C.Node (Lexeme
 expandIn = expandMacro . smMacros
 
 -- | Substitute call arguments (including @__VA_ARGS__@ for variadic macros)
--- into a macro's body.
+-- into the macro body.
 expandMacro :: Macros -> Text -> [C.Node (Lexeme Text)] -> Maybe (C.Node (Lexeme Text))
 expandMacro ms name args = do
     (params, variadic, body) <- Map.lookup name ms
@@ -303,46 +308,49 @@ expandMacro ms name args = do
 ------------------------------------------------------------------------------
 
 data Summaries = Summaries
-    { smEnv         :: Env
-    , smFunctions   :: Map Text Effects
-    , smTargets     :: Map Text [Text]
+    { smEnv          :: Env
+    , smFunctions    :: Map Text Effects
+    , smTargets      :: Map Text [Text]
       -- ^ Candidate target functions for each function-pointer typedef.
-    , smMacros      :: Macros
-    , smAddressable :: Set (Text, Text)
-      -- ^ Struct fields a pointer may alias (address-taken fields and array
-      -- fields), keyed by @(struct, field)@.
-    , smUnseen      :: Set Text
+    , smMacros       :: Macros
+    , smAddressable  :: Set (Text, Text)
+      -- ^ Store addressable or array struct fields that pointers may alias as
+      -- @(struct, field)@ pairs.
+    , smUnseen       :: Set Text
       -- ^ Functions declared in the program but not defined in the analysed
       -- files (assumed to modify anything).
-    , smBytes       :: Map Text (Set Int)
+    , smBytes        :: Map Text (Set Int)
       -- ^ 0-based pointer parameter indices through which each function may
       -- write raw bytes (via non-field stores, escaping pointers, or calls
       -- that write bytes through them).
-    , smKeptWritten :: Bool
-      -- ^ Whether raw bytes may be written through a pointer stored as
-      -- @void *@ (via a callback receiving it or directly when read back).
-    , smRaw         :: Set TypeKey
-      -- ^ Types whose objects may be overwritten via raw byte writes (types
-      -- whose pointers are converted to/from another pointer type at a
-      -- byte-writing site or cast from byte pointers, plus structs embedded
-      -- in them).
-    , smReleases    :: Map Text (Set Int)
+    , smWrittenSlots :: Set VoidSlot
+      -- ^ @void *@ storage locations (struct fields, globals, return values,
+      -- or locals) through which raw bytes may be written when read back.
+    , smRaw          :: Set TypeKey
+      -- ^ Store types that raw byte writes may overwrite. Includes pointer
+      -- types converted at a byte-writing site or cast from byte pointers, plus
+      -- embedded structs.
+    , smReleases     :: Map Text (Set Int)
       -- ^ 0-based pointer parameter indices that a function only passes to
       -- release/deallocation sinks without reading or writing their pointees
       -- ('releases').
-    , smClient      :: Maybe (Map Text [Maybe TypeKey])
+    , smClient       :: Maybe (Map Text [Maybe TypeKey])
       -- ^ Public API functions that client callbacks may invoke (when the set
       -- of externally callable functions is known), mapped to each parameter's
       -- pointee type.
-    , smHandlers    :: Handlers
+    , smPublic       :: Maybe (Set Text)
+      -- ^ Struct and union tags defined in public headers (headers declaring an
+      -- externally callable function or callback typedef, plus headers they
+      -- transitively include), or 'Nothing' in open-world mode.
+    , smHandlers     :: Handlers
       -- ^ Callback handlers grouped by the owning struct field of their object.
-    , smOwned       :: Map Text Same.Fn
+    , smOwned        :: Map Text Same.Fn
       -- ^ Function table used by 'ownerOf' to resolve local variable ownership.
-    , smCopied      :: Set Text
+    , smCopied       :: Set Text
       -- ^ Functions with owner-specialised summary copies in 'smFunctions'.
-    , smCallbacks   :: Set Text
+    , smCallbacks    :: Set Text
       -- ^ Callback field names with owner-keyed entries in 'smHandlers'.
-    , smShared      :: Set Field
+    , smShared       :: Set Field
       -- ^ Owner fields of structs that have more than one owner; only these
       -- trigger owner-specialised summaries.
     }
@@ -361,6 +369,16 @@ functionsOf env (Fix node) = case node of
         [Function name (map fst (mapMaybe (declType env) params)) (typesIn env params body) body]
     FunctionDefn{} -> []
     _ -> concatMap (functionsOf env) (toList node)
+
+-- | Collect all function names defined or declared in the given AST nodes,
+-- including callback declarations.
+knownFunctions :: [C.Node (Lexeme Text)] -> Set Text
+knownFunctions nodes = Set.fromList
+    ([ name | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) _) <- allNodes ]
+     ++ [ name | Fix (FunctionDecl _ (Fix (FunctionPrototype _ (L _ _ name) _))) <- allNodes ]
+     ++ [ name | Fix (CallbackDecl _ (L _ _ name)) <- allNodes ])
+  where
+    allNodes = concatMap subnodes nodes
 
 -- | Resolve candidate target functions for each function-pointer typedef.
 -- If a function only ever flows into known function-pointer slots (fields,
@@ -382,10 +400,13 @@ functionTargets env nodes = Map.fromList
     givenAs f t = case Map.lookup f puts of
         Just slots | Set.notMember Nothing slots -> any (maybe False (`Set.member` reach t)) (Set.toList slots)
         _ -> True
-    defined = Set.fromList [ name | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) _) <- concatMap subnodes nodes ]
-    asValues = Set.fromList [ v | n <- nodes, v <- valuesIn n, Set.member v defined ]
-    protos = Map.fromListWith (\_ old -> old)
+    known = knownFunctions nodes
+    asValues = Set.fromList [ v | n <- nodes, v <- valuesIn n, Set.member v known ]
+    protoMap = Map.fromListWith (\_ old -> old)
         [ (name, protoType env ret params) | Fix (FunctionPrototype ret (L _ _ name) params) <- concatMap subnodes nodes ]
+    cbProtos = Map.fromList
+        [ (name, ty) | Fix (CallbackDecl (L _ _ t) (L _ _ name)) <- concatMap subnodes nodes, Just ty <- [Map.lookup t protoMap] ]
+    protos = Map.union protoMap cbProtos
     typedefs = Set.fromList [ t | Fix (TypedefFunction (Fix (FunctionPrototype _ (L _ _ t) _))) <- concatMap subnodes nodes ]
     -- Function names referenced as values (not as direct call targets).
     valuesIn (Fix node) = case node of
@@ -401,7 +422,7 @@ functionTargets env nodes = Map.fromList
 slotFlows :: Env -> [C.Node (Lexeme Text)] -> [(Either Text Text, Maybe Text)]
 slotFlows env nodes = concatMap top nodes
   where
-    defined = Set.fromList [ name | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) _) <- concatMap subnodes nodes ]
+    known = knownFunctions nodes
     typedefs = Set.fromList [ t | Fix (TypedefFunction (Fix (FunctionPrototype _ (L _ _ t) _))) <- concatMap subnodes nodes ]
     globals = envGlobals env
     top n@(Fix node) = case node of
@@ -412,7 +433,7 @@ slotFlows env nodes = concatMap top nodes
         _ -> walk globals Nothing n
     slotOf ty = let u = resolveType env ty in
         if ctPointers u == 1 && null (ctDims u) && Set.member (ctName u) typedefs then Just (ctName u) else Nothing
-    function types v = Set.member v defined && Map.notMember v types
+    function types v = Set.member v known && Map.notMember v types
     walk types ret = go
       where
         go (Fix node) = case node of
@@ -421,7 +442,7 @@ slotFlows env nodes = concatMap top nodes
             VarDeclStmt d (Just e) | Just (_, ty) <- declType env d -> initialised types ty e
             Return (Just e) -> value types (ret >>= slotOf) e
             CompoundLiteral ty e -> initialised types (typeOfDecl ty) e
-            -- Casts may change the target type, so treat as escaping.
+            -- A cast may change the target type. Mark it escaping.
             CastExpr _ x -> value types Nothing x
             -- Equality comparisons do not store the function pointer.
             BinaryExpr a op b | op `elem` [C.BopEq, C.BopNe] -> compared a ++ compared b
@@ -462,23 +483,58 @@ slotFlows env nodes = concatMap top nodes
       where
         t = resolveType env ty
 
+-- | Collect struct and union tags from public headers. Public headers are @.h@
+-- files declaring a function or callback typedef in @outside@ plus transitively
+-- included headers.
+publicStructsOf :: Set Text -> [(FilePath, [C.Node (Lexeme Text)])] -> Set Text
+publicStructsOf out files = Set.fromList
+    [ name
+    | (path, ns) <- headers
+    , Set.member path publicHeaders
+    , name <- definedStructs ns
+    ]
+  where
+    headers = [ (path, ns) | (path, ns) <- files, ".h" `isSuffixOf` path ]
+    headerPaths = Set.fromList (map fst headers)
+    incMap = Map.fromList
+        [ (path, Set.fromList [ dst | Fix (PreprocInclude (L _ C.LitString inc)) <- concatMap subnodes ns, let dst = T.unpack (T.dropAround (== '"') inc), Set.member dst headerPaths ])
+        | (path, ns) <- headers
+        ]
+    declaresPublic ns = any (`Set.member` out)
+        ([ f | Fix (FunctionDecl _ (Fix (FunctionPrototype _ (L _ _ f) _))) <- allNodes ]
+         ++ [ f | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ f) _)) _) <- allNodes ]
+         ++ [ t | Fix (TypedefFunction (Fix (FunctionPrototype _ (L _ _ t) _))) <- allNodes ]
+         ++ [ f | Fix (CallbackDecl _ (L _ _ f)) <- allNodes ])
+      where
+        allNodes = concatMap subnodes ns
+    publicHeaders = grow (Set.fromList [ path | (path, ns) <- headers, declaresPublic ns ])
+      where
+        grow set =
+            let set' = set <> foldMap (\p -> Map.findWithDefault Set.empty p incMap) set
+            in if set' == set then set else grow set'
+    definedStructs ns =
+        [ name | Fix (Struct (L _ _ name) _) <- allNodes ]
+        ++ [ name | Fix (Union (L _ _ name) _) <- allNodes ]
+      where
+        allNodes = concatMap subnodes ns
+
 -- | Compute interprocedural write-effect 'Summaries' for all functions,
 -- optionally given the set of externally callable functions (for bounding
 -- client callbacks) and the map of functions returning a parameter's object.
-summarise :: Env -> Maybe (Set Text) -> Map Text ParamPlace -> [C.Node (Lexeme Text)] -> Summaries
-summarise env outside returned nodes =
-    let fns = concatMap (functionsOf env) nodes
-        handlers = handlersOf env (Same.sfBacks (Same.sameFacts env returned nodes)) nodes
+summarise :: Env -> Maybe (Set Text) -> Map Text ParamPlace -> [(FilePath, [C.Node (Lexeme Text)])] -> Summaries
+summarise env outside returned files =
+    let nodes = concatMap snd files
+        fns = concatMap (functionsOf env) nodes
+        handlers = handlersOf env outside (Same.sfBacks (Same.sameFacts env returned nodes)) nodes
         byName = Map.fromList [ (Same.fnName fn, fn) | fn <- Same.functions env nodes ]
         defined = Set.fromList (map fnName fns)
         targets = functionTargets env nodes
         declared = Set.fromList [ f | Fix (FunctionDecl _ (Fix (FunctionPrototype _ (L _ _ f) _))) <- concatMap subnodes nodes ]
-        addressed = Set.fromList
+        addressed = unaryFields env [C.UopAddress] addressedField [ (fnTypes fn, fnBody fn) | fn <- fns ] nodes
+        addressedField types x =
             [ (ctName (resolveType env t), f)
-            | fn <- fns
-            , Fix (UnaryExpr C.UopAddress x) <- subnodes (fnBody fn)
-            , (b, f, through) <- fieldOf (stripped x)
-            , Just t0 <- [typeOfExpr env (fnTypes fn) b]
+            | (b, f, through) <- fieldOf (stripped x)
+            , Just t0 <- [typeOfExpr env types b]
             , let t = if through then elementOf (resolveType env t0) else t0
             ]
         arrays = Set.fromList [ (st, f) | (st, fields) <- Map.toList (envStructs env), (f, ft) <- Map.toList fields, not (null (ctDims ft)) ]
@@ -490,10 +546,11 @@ summarise env outside returned nodes =
             , smAddressable = addressed <> arrays
             , smUnseen = declared `Set.difference` defined
             , smBytes = Map.fromList [ (f, Set.empty) | f <- Set.toList defined ]
-            , smKeptWritten = False
+            , smWrittenSlots = Set.empty
             , smRaw = Set.empty
             , smReleases = releases env targets fns
             , smClient = client
+            , smPublic = (`publicStructsOf` files) <$> outside
             , smHandlers = handlers
             , smOwned = byName
             , smCopied = Set.empty
@@ -509,7 +566,7 @@ summarise env outside returned nodes =
         client = (\out -> Map.fromList
             [ (fnName fn, [ pointsTo <$> Map.lookup p (fnTypes fn) | p <- fnParams fn ])
             | fn <- fns, Set.member (fnName fn) out, Set.notMember (fnName fn) statics, Set.notMember (fnName fn) forbidden ]) <$> outside
-        -- Functions forbidden inside callbacks, plus their transitive callers.
+        -- Collect functions forbidden inside callbacks and transitive callers.
         forbidden = calling (Set.fromList notFromCallbacks)
         calling set =
             let set' = set <> Map.keysSet (Map.filter (not . Set.disjoint set) callsOf)
@@ -525,58 +582,39 @@ summarise env outside returned nodes =
         prepared = [ (fn, prepare withCopies Nothing fn) | fn <- fns ]
             ++ [ (fn { fnName = ownedName (fnName fn) o ks }, prepare withCopies (Just (o, ks)) fn) | (fn, o, ks) <- owned ]
         stored = go (64 :: Int) prepared withCopies
-        preparedBytes = [ (fn, prepareBytes start fn) | fn <- fns ]
-        -- First compute byte-writing parameters assuming void* storage is not
-        -- written through; only include kept void* escapes if a callback or
-        -- direct read-back actually writes bytes through one.
-        withoutKept = bytesRound (64 :: Int) [ (fnName fn, (own, calls, ps)) | (fn, (own, _, calls, ps)) <- preparedBytes ] stored
-        keptGiven = Set.fromList
-            [ (ctName (resolveType env t), j)
-            | fn <- fns
-            , Fix (FunctionCall f args) <- subnodes (fnBody fn)
-            , case f of
-                Fix (VarExpr (L _ _ g)) -> Map.member g (fnTypes fn)
-                Fix LiteralExpr{}       -> False
-                _                       -> True
-            , Just t <- [typeOfExpr env (fnTypes fn) f]
-            , (j, arg) <- zip [0 ..] args
-            , isKept (fnTypes fn) (stripped arg)
-            ]
-        isKept types x = isVoidPointer types x && case unFix x of
-            PointerAccess{}   -> True
-            MemberAccess{}    -> True
-            VarExpr (L _ _ v) -> isGlobal env types v
-            _                 -> False
-        isVoidPointer types x = case resolveType env <$> typeOfExpr env types x of
-            Just t  -> ctName t == "void" && ctPointers t == 1 && null (ctDims t)
-            Nothing -> False
-        callbacksWrite = or
-            [ Set.member j (Map.findWithDefault Set.empty g withoutKept)
-            | (name, j) <- Set.toList keptGiven
-            , g <- Map.findWithDefault [] name targets ]
-            || any (Set.member keptParam) (Map.elems withoutKept)
-        bytes
-            | callbacksWrite = bytesRound (64 :: Int) [ (fnName fn, (own <> kept, calls, ps)) | (fn, (own, kept, calls, ps)) <- preparedBytes ] stored
-            | otherwise = withoutKept
-        withBytes = stored { smBytes = bytes, smKeptWritten = callbacksWrite }
+        preparedBytes = [ (fnName fn, prepareBytes start fn) | fn <- fns ]
+        (bytes, writtenSlots) = bytesRound (64 :: Int) preparedBytes stored
+        withBytes = stored { smBytes = bytes, smWrittenSlots = writtenSlots }
     in withBytes { smRaw = rawTypes withBytes fns }
   where
-    -- Iterate byte-write summaries to a fixpoint; any non-converging function
-    -- conservatively writes through all its pointer parameters.
+    -- Iterate byte-write parameter and void*-slot summaries to a fixpoint;
+    -- any non-converging function conservatively writes through all its
+    -- pointer parameters.
     bytesRound n prepared sm =
-        let next = Map.fromListWith Set.union
-                [ (name, own <> Set.fromList [ k | (k, check) <- calls, check sm ]) | (name, (own, calls, _)) <- prepared ]
-            everyPointer = Map.fromListWith Set.union [ (name, ps) | (name, (_, _, ps)) <- prepared ]
-        in if next == smBytes sm then next
-           else if n <= 1 then Map.mapWithKey (\f ks -> if Map.lookup f (smBytes sm) == Just ks then ks else Map.findWithDefault ks f everyPointer) next
-           else bytesRound (n - 1) prepared sm { smBytes = next }
+        let ws = smWrittenSlots sm
+            nextSlots = Set.unions
+                [ ownSlots
+                  <> Set.fromList [ s | (s, dst) <- slotCopy, slotWritten ws dst ]
+                  <> Set.fromList [ s | (Right s, check) <- calls, check sm ]
+                | (_, (_, _, ownSlots, slotCopy, calls, _)) <- prepared ]
+            nextBytes = Map.fromListWith Set.union
+                [ (name, own
+                    <> Set.fromList [ k | (k, dst) <- kept, slotWritten nextSlots dst ]
+                    <> Set.fromList [ k | (Left k, check) <- calls, check sm ])
+                | (name, (own, kept, _, _, calls, _)) <- prepared ]
+            everyPointer = Map.fromListWith Set.union [ (name, ps) | (name, (_, _, _, _, _, ps)) <- prepared ]
+        in if nextBytes == smBytes sm && nextSlots == ws then (nextBytes, nextSlots)
+           else if n <= 1 then
+               ( Map.mapWithKey (\f ks -> if Map.lookup f (smBytes sm) == Just ks then ks else Map.findWithDefault ks f everyPointer) nextBytes
+               , Set.insert VAny nextSlots )
+           else bytesRound (n - 1) prepared sm { smBytes = nextBytes, smWrittenSlots = nextSlots }
     -- Iterate write-effect summaries to a fixpoint; any non-converging
     -- function conservatively maps to Anything.
     go n prepared sm =
         let next = Map.fromListWith (<>) [ (fnName fn, own <> foldMap (\call -> call sm) calls) | (fn, (own, calls)) <- prepared ]
             sm' = sm { smFunctions = next }
         in if next == smFunctions sm then sm
-           else if n <= 1 then sm' { smFunctions = Map.mapWithKey (\f e -> if Map.lookup f (smFunctions sm) == Just e then e else Anything) next }
+           else if n <= 1 then sm' { smFunctions = Map.mapWithKey (\f e -> if Map.lookup f (smFunctions sm) == Just e then e else anything) next }
            else go (n - 1) prepared sm'
     -- Extract base object and field name from a field address-of operand.
     fieldOf (Fix x) = case x of
@@ -603,7 +641,7 @@ prepare sm given fn = foldMap here (subnodes (fnBody fn))
         _ -> mempty
     store lhs
         | intoNew lhs = mempty
-        | otherwise = maybe mempty (single sm) (storeLoc env types (isGlobal env types) param lhs)
+        | otherwise = foldMap (single sm) (storeLocs env types (isGlobal env types) param lhs)
     -- Stores into fields of freshly allocated zeroed objects cannot affect
     -- pre-existing caller memory.
     intoNew (Fix e) = case e of
@@ -611,103 +649,157 @@ prepare sm given fn = foldMap here (subnodes (fnBody fn))
         MemberAccess x _                          -> intoNew x
         PointerAccess (Fix (VarExpr (L _ _ v))) _ -> Set.member v new
         _                                         -> False
-    -- Locals initialised from a zeroing allocator and never reassigned or
-    -- address-taken.
+    localDecls = Same.declCounts (fnBody fn)
+    changed = Same.changedIn (fnBody fn)
+    paramNames = Set.fromList (fnParams fn)
+    -- Find locals declared once from a zeroing allocator that shadow nothing
+    -- and are never reassigned or address-taken.
     new = Set.fromList
         [ v
         | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just rhs)) <- subnodes (fnBody fn)
+        , Map.lookup v localDecls == Just 1
+        , Set.notMember v paramNames
+        , Map.notMember v (envGlobals env)
         , Fix (FunctionCall (Fix (VarExpr (L _ _ g))) _) <- [stripped rhs]
         , Set.member g (envZeroed env)
         ]
-        `Set.difference` Set.fromList [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- subnodes (fnBody fn) ]
-        `Set.difference` Set.fromList [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- subnodes (fnBody fn), o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] ]
-    -- Pointer parameters never reassigned or address-taken in the function.
+        `Set.difference` changed
+    -- Pointer parameters never shadowed, reassigned, or address-taken in the
+    -- function.
     unchanged = Set.fromList [ v | v <- fnParams fn, maybe False isPointerType (resolveType env <$> Map.lookup v types) ]
-        `Set.difference` Set.fromList [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- subnodes (fnBody fn) ]
-        `Set.difference` Set.fromList [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- subnodes (fnBody fn), o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] ]
+        `Set.difference` Map.keysSet localDecls
+        `Set.difference` changed
     param v
         | Set.member v unchanged = elemIndex v (fnParams fn)
         | otherwise = Nothing
 
--- | Classify a function's pointer parameters by how raw bytes may be written
--- through them, returning
--- @(directWrites, keptVoidEscapes, callChecks, allPtrs)@:
+-- | Storage location that holds an opaque @void *@ pointer across statements
+-- or functions. Tracking byte-writes per slot avoids tainting unrelated
+-- structs when a client callback writes through its own @void *userdata@ field.
+data VoidSlot
+    = VField Text Text
+      -- ^ @(struct, field)@ of type @void *@.
+    | VGlobal Text
+      -- ^ Global variable of type @void *@.
+    | VReturn Text
+      -- ^ @void *@ returned by function @name@ (or @""@ for an indirect call).
+    | VLocal Text Text
+      -- ^ Local @void *@ variable @(fnName, var)@.
+    | VAny
+      -- ^ Any other @void *@ storage (e.g. @void **@ deref or unresolved field).
+    deriving (Show, Eq, Ord)
+
+slotWritten :: Set VoidSlot -> VoidSlot -> Bool
+slotWritten ws = \case
+    VAny      -> True
+    VReturn g -> Set.member (VReturn g) ws || Set.member (VReturn "") ws || Set.member VAny ws
+    s         -> Set.member s ws || Set.member VAny ws
+
+isVoidType :: Env -> CType -> Bool
+isVoidType env t0 = let t = resolveType env t0 in ctName t == "void" && ctPointers t == 1 && null (ctDims t)
+
+-- | Extract the concrete 'VoidSlot' of a @void *@ field, global, or
+-- non-allocator call expression.
+voidSlotOf :: Env -> Map Text CType -> C.Node (Lexeme Text) -> Maybe VoidSlot
+voidSlotOf env types e = case unFix e of
+    ParenExpr x -> voidSlotOf env types x
+    PointerAccess b (L _ _ f) | isVoidExpr ->
+        Just (maybe VAny (\t -> VField (ctName (elementOf (resolveType env t))) f) (typeOfExpr env types b))
+    MemberAccess b (L _ _ f) | isVoidExpr ->
+        Just (maybe VAny (\t -> VField (ctName (resolveType env t)) f) (typeOfExpr env types b))
+    VarExpr (L _ _ v) | isVoidExpr, isGlobal env types v -> Just (VGlobal v)
+    FunctionCall f _ | isVoidExpr, not (isAllocator f) ->
+        Just (case unFix f of
+            VarExpr (L _ _ g) | not (Map.member g types) -> VReturn g
+            _                                            -> VReturn "")
+    _ -> Nothing
+  where
+    isVoidExpr = maybe False (isVoidType env) (typeOfExpr env types e)
+    isAllocator f = case unFix f of
+        VarExpr (L _ _ name) | not (Map.member name types) -> Map.member name (envAllocSizes env)
+        _ -> maybe False (\t -> Map.member (ctName (resolveType env t)) (envAllocSizes env)) (typeOfExpr env types f)
+
+-- | Classify a function's pointer parameters and @void *@ slots by how raw
+-- bytes may be written through them, returning
+-- @(ownParams, paramToSlot, ownSlots, slotToSlot, callChecks, allPtrs)@.
 --
--- 1. Parameters written through directly (or escaping to non-@void *@ sinks).
--- 2. Parameters stored into @void *@ locations (only byte-written if kept
---    @void *@ values are written through).
--- 3. Deferred checks for parameters passed to callees.
--- 4. All pointer parameters of the function.
---
--- Local pointer aliases derived from a parameter map back to that parameter.
-prepareBytes :: Summaries -> Function -> (Set Int, Set Int, [(Int, Summaries -> Bool)], Set Int)
-prepareBytes sm fn = (Set.fromList written, Set.fromList kept, calls, Set.fromList (Map.elems pointers))
+-- Local pointer aliases propagate both parameter indices and 'VoidSlot' reads.
+prepareBytes
+    :: Summaries -> Function
+    -> (Set Int, [(Int, VoidSlot)], Set VoidSlot, [(VoidSlot, VoidSlot)], [(Either Int VoidSlot, Summaries -> Bool)], Set Int)
+prepareBytes sm fn =
+    ( Set.fromList [ k | Left k <- directSources ]
+    , [ (k, dst) | (Just dst, src) <- escapedSources, Left k <- [src] ]
+    , Set.fromList [ s | Right s <- directSources ]
+    , [ (s, dst) | (Just dst, src) <- escapedSources, Right s <- [src], s /= dst ]
+    , calls
+    , Set.fromList (Map.elems pointers)
+    )
   where
     env = smEnv sm
     types = fnTypes fn
     pointers = Map.fromList
         [ (v, k) | (k, v) <- zip [0 ..] (fnParams fn), maybe False isPointerType (resolveType env <$> Map.lookup v types) ]
-    -- Synthetic root representing pointers read back from void* storage.
-    keptRoot = "<kept>"
-    index v = Set.toList (Map.findWithDefault Set.empty v aliases)
+    voidVars = Map.fromList
+        [ (v, Set.singleton (Right (VLocal (fnName fn) v)))
+        | (v, ty) <- Map.toList types
+        , isVoidType env ty
+        , not (isGlobal env types v)
+        ]
     nodes = expanded (fnBody fn)
     -- Traverse all subnodes, expanding known macro calls inline.
     expanded n = n : case unFix n of
         FunctionCall (Fix (LiteralExpr C.ConstId (L _ _ m))) args
             | Just body <- expandMacro (smMacros sm) m args -> expanded body
         node -> concatMap expanded (toList node)
-    -- Map each local pointer variable to the parameter indices (or keptParam)
+    -- Map each local pointer variable to the parameter indices and VoidSlots
     -- it may alias.
-    aliases = grow (Map.insert keptRoot (Set.singleton keptParam) (Map.map Set.singleton pointers))
+    aliases = grow (Map.unionWith Set.union (Map.map (Set.singleton . Left) pointers) voidVars)
       where
         grow m =
             let m' = Map.unionWith Set.union m $ Map.fromListWith Set.union
-                    [ (v, ks) | (v, e) <- givenTo, let ks = Set.fromList (concatMap (\r -> Set.toList (Map.findWithDefault Set.empty r m)) (roots e)), not (Set.null ks) ]
+                    [ (v, ks) | (v, e) <- givenTo, let ks = sources m e, not (Set.null ks) ]
             in if m' == m then m else grow m'
+    sources m e = Set.unions [ either (\v -> Map.findWithDefault Set.empty v m) (Set.singleton . Right) r | r <- roots e ]
     givenTo = [ (v, e) | Fix node <- nodes, (v, e) <- case node of
         VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) (Just e) -> [(v, e)]
         AssignExpr (Fix (VarExpr (L _ _ v))) _ e | own v   -> [(v, e)]
         _                                                  -> [] ]
     own v = not (isGlobal env types v) && Map.member v types
     escapes = concatMap escapeOf nodes
-    -- Struct initialiser lists mapped to their field types in order.
+    -- Map struct initialiser lists to ordered @(fieldName, fieldType)@ pairs.
     structInits = Map.fromList
-        [ (es, map fieldType fs ++ repeat Nothing)
-        | Fix (VarDeclStmt (Fix (VarDecl ty _ [])) (Just (Fix (InitialiserList es)))) <- nodes
+        [ (es, (ctName t, map (\f -> (f, Map.lookup (ctName t) (envStructs env) >>= Map.lookup f)) fs))
+        | (ty, es) <-
+            [ (ty, es) | Fix (VarDeclStmt (Fix (VarDecl ty _ [])) (Just (Fix (InitialiserList es)))) <- nodes ]
+            ++ [ (ty, es) | Fix (CompoundLiteral ty (Fix (InitialiserList es))) <- nodes ]
         , let t = resolveType env (typeOfDecl ty)
         , ctPointers t == 0, null (ctDims t)
         , Just fs <- [Map.lookup (ctName t) (envFieldOrder env)]
-        , let fieldType f = Map.lookup (ctName t) (envStructs env) >>= Map.lookup f
         ]
-    written = concatMap index ([ r | (False, r) <- escapes ] ++ concatMap storeOf nodes)
-    kept = concatMap index [ r | (True, r) <- escapes ]
-    -- Pointers escaping beyond the function's locals, tagged with whether the
-    -- sink has type void*.
+    escapedSources = [ (mDst, src) | (mDst, r) <- escapes, src <- resolveRoot r ]
+    directSources = [ src | (Nothing, src) <- escapedSources ] ++ concatMap resolveRoot (concatMap storeOf nodes)
+    resolveRoot = either (\v -> Set.toList (Map.findWithDefault Set.empty v aliases)) (pure . Right)
+    -- Collect pointers escaping local scope. Tag @void *@ stores with 'Just'
+    -- and the destination 'VoidSlot'. Use 'Nothing' for other pointer sinks.
     escapeOf (Fix node) = case node of
         AssignExpr (Fix (VarExpr (L _ _ v))) _ _ | own v -> []
-        AssignExpr lhs _ rhs -> map ((,) (isVoidPointer lhs)) (roots rhs)
-        Return (Just e) -> map ((,) returnsVoidPointer) (roots e)
-        -- Struct initialisers: mark an element as kept if its field is void*.
-        InitialiserList es | Just fields <- Map.lookup es structInits ->
-            concat [ map ((,) (maybe False isVoidType ft)) (roots e) | (e, ft) <- zip es fields ]
-        InitialiserList es -> map ((,) False) (concatMap roots es)
+        AssignExpr lhs _ rhs -> map ((,) (writeSlot lhs)) (roots rhs)
+        Return (Just e) -> map ((,) (if returnsVoidPointer then Just (VReturn (fnName fn)) else Nothing)) (roots e)
+        InitialiserList es | Just (st, fields) <- Map.lookup es structInits ->
+            concat [ map ((,) (if maybe False (isVoidType env) ft then Just (VField st f) else Nothing)) (roots e) | (e, (f, ft)) <- zip es fields ]
+        InitialiserList es -> map ((,) Nothing) (concatMap roots es)
         _ -> []
-    isVoidPointer x = maybe False isVoidType (typeOfExpr env types x)
-    isVoidType t0 = let t = resolveType env t0 in ctName t == "void" && ctPointers t == 1 && null (ctDims t)
-    -- True for expressions reading a potentially kept void* (field, global,
-    -- or non-allocator call result).
-    isKeptRead = \case
-        PointerAccess{}   -> True
-        MemberAccess{}    -> True
-        VarExpr (L _ _ v) -> isGlobal env types v
-        FunctionCall f _  -> not (isAllocator f)
-        _                 -> False
-    isAllocator f = case unFix f of
-        VarExpr (L _ _ name) | not (Map.member name types) -> Map.member name (envAllocSizes env)
-        _ -> maybe False (\t -> Map.member (ctName (resolveType env t)) (envAllocSizes env)) (typeOfExpr env types f)
-    -- Returning a void* lets the caller retain it.
-    returnsVoidPointer = maybe False (\sig -> let t = resolveType env (sigReturn sig) in ctName t == "void" && ctPointers t == 1)
-        (Map.lookup (fnName fn) (envFunctions env))
+    writeSlot lhs
+        | Just s <- voidSlotOf env types lhs = Just s
+        | isVoidPointer lhs = Just VAny
+        | otherwise = Nothing
+    readSlot e = voidSlotOf env types e <|> case unFix (stripped e) of
+        UnaryExpr C.UopDeref _ | isVoidPointer e -> Just VAny
+        ArrayAccess _ _        | isVoidPointer e -> Just VAny
+        _                                        -> Nothing
+    isVoidPointer x = maybe False (isVoidType env) (typeOfExpr env types x)
+    returnsVoidPointer = maybe False (isVoidType env . sigReturn) (Map.lookup (fnName fn) (envFunctions env))
     -- Whole-struct assignment writes typed struct fields, not raw bytes.
     storeOf (Fix node) = case node of
         AssignExpr lhs _ _ | not (isStruct lhs)         -> storedThrough lhs
@@ -717,21 +809,21 @@ prepareBytes sm fn = (Set.fromList written, Set.fromList kept, calls, Set.fromLi
         Just t -> ctPointers t == 0 && null (ctDims t) && Map.member (ctName t) (envStructs env)
         Nothing -> False
     calls =
-        [ (k, \sm' -> bytesThrough sm' types g args j)
+        [ (src, \sm' -> bytesThrough sm' types g args j)
         | Fix (FunctionCall g args) <- nodes
         , case g of
             Fix (LiteralExpr C.ConstId _) -> False
             _                             -> True
         , (j, arg) <- zip [0 ..] args
-        , k <- concatMap index (roots arg)
+        , src <- Set.toList (sources aliases arg)
         ]
-    -- Underlying variable roots (or keptRoot) a pointer expression derives
-    -- from.
+    -- Underlying variable roots ('Left') or 'VoidSlot' reads ('Right') a
+    -- pointer expression derives from.
     roots e@(Fix node)
         | Just t <- typeOfExpr env types e, not (isPointerType (resolveType env t)) = []
-        | isVoidPointer e, isKeptRead node = [keptRoot]
+        | Just s <- readSlot e = [Right s]
         | otherwise = case node of
-            VarExpr (L _ _ v)                        -> [v]
+            VarExpr (L _ _ v)                        -> [Left v]
             ParenExpr x                              -> roots x
             CastExpr _ x                             -> roots x
             BinaryExpr a o b | o `elem` [C.BopPlus, C.BopMinus] -> roots a ++ roots b
@@ -758,34 +850,46 @@ bytesThrough sm types f args j = case f of
         | not (Map.member name types), Just ks <- Map.lookup name (smBytes sm) -> Set.member j ks
         | not (Map.member name types) -> external name
     Fix (LiteralExpr C.ConstId _) -> False
-    _ -> case typeOfExpr (smEnv sm) types f of
-        Just t | name <- ctName (resolveType (smEnv sm) t) ->
-            -- Client callbacks obeying the API (callsNothingBack) do not write
-            -- bytes into toxcore-owned buffers.
-            not (callsNothingBack name) && any (\g -> maybe True (Set.member j) (Map.lookup g (smBytes sm)))
-                (Map.findWithDefault [] name (smTargets sm))
+    _ -> case typeOfExpr env types f of
+        Just t | name <- ctName (resolveType env t) ->
+            -- Callbacks in 'callsNothingBack' do not write bytes into toxcore
+            -- buffers. Other unknown callbacks may write bytes through any
+            -- pointer argument except opaque structs without a public header
+            -- definition (mutated only via public API calls in 'smClient').
+            not (callsNothingBack name) && case Map.findWithDefault [] name (smTargets sm) of
+                [] -> not (opaqueStructArg j)
+                gs -> any (\g -> maybe True (Set.member j) (Map.lookup g (smBytes sm))) gs
         Nothing -> True
   where
+    env = smEnv sm
+    opaqueStructArg k = case (smPublic sm, drop k args) of
+        (Just pub, arg : _) -> isOpaqueExpr (stripped arg)
+          where
+            isOpaqueExpr e = case unFix e of
+                TernaryExpr _ x y -> isOpaqueExpr (stripped x) && isOpaqueExpr (stripped y)
+                _ -> case resolveType env <$> typeOfExpr env types e of
+                    Just t | isPointerType t ->
+                        let elemT = resolveType env (elementOf t)
+                            st = ctName elemT
+                        in ctPointers elemT == 0 && null (ctDims elemT)
+                           && Map.member st (envStructs env) && Set.notMember st pub
+                    _ -> False
+        _ -> False
     external name
         | Set.member name (smUnseen sm) = True
         | Platform.writesOnlyZeros name args = False
         | Just ks <- Platform.bytesWrittenThrough name = j `elem` ks
         | otherwise = True
 
--- | Sentinel parameter index representing writes through a pointer read back
--- from @void *@ storage.
-keptParam :: Int
-keptParam = -1
-
--- | Struct types whose instances may be overwritten via raw byte writes.
+-- | Struct types that raw byte writes may overwrite.
 rawStructs :: Summaries -> Set Text
 rawStructs sm = Set.fromList [ st | (st, 0) <- Set.toList (smRaw sm), Map.member st (envStructs (smEnv sm)) ]
 
--- | Compute the set of types whose objects may be overwritten via raw byte
--- writes: pointees whose pointers are converted to a different pointer type
--- at a byte-writing call site or in a cast/assignment/initialiser (converting
--- to @void *@ counts only when 'smKeptWritten' is true), types cast from byte
--- pointers, and all structs transitively embedded by value inside them.
+-- | Compute types that raw byte writes may overwrite. Include pointees
+-- converted to another pointer type at a byte-writing call, cast, assignment or
+-- initialiser (a @void *@ conversion counts if the destination 'VoidSlot' is in
+-- 'smWrittenSlots'). Also include types cast from byte pointers and structs
+-- transitively embedded by value.
 rawTypes :: Summaries -> [Function] -> Set TypeKey
 rawTypes sm fns = grow (Set.fromList (concatMap own fns))
   where
@@ -805,35 +909,53 @@ rawTypes sm fns = grow (Set.fromList (concatMap own fns))
         go (Fix node) = case node of
             FunctionCall (Fix (LiteralExpr C.ConstId (L _ _ m))) args
                 | Just body <- expandMacro (smMacros sm) m args -> go body
-            FunctionCall f args -> concat (zipWith (argument f args) [0 ..] args) ++ concatMap (go . inside) args ++ go f
-            CastExpr ty x -> converted (typeOfDecl ty) x ++ go x
-            VarDeclStmt (Fix (VarDecl ty _ [])) (Just e) -> converted (typeOfDecl ty) e ++ go e
-            AssignExpr lhs C.AopEq rhs -> maybe [] (`converted` rhs) (typeOfExpr env types lhs) ++ go lhs ++ go rhs
+            FunctionCall f args -> concat (zipWith (argument f args) [0 ..] args) ++ concatMap (go . stripped) args ++ go f
+            CastExpr ty x -> converted Nothing (typeOfDecl ty) x ++ go x
+            CompoundLiteral ty (Fix (InitialiserList es)) -> initStruct (typeOfDecl ty) es ++ concatMap go es
+            VarDeclStmt (Fix (VarDecl ty (L _ _ v) [])) (Just e) -> case unFix e of
+                InitialiserList es -> initStruct (typeOfDecl ty) es ++ concatMap go es
+                _ -> converted (Just (VLocal (fnName fn) v)) (typeOfDecl ty) e ++ go e
+            AssignExpr lhs C.AopEq rhs -> maybe [] (\t -> converted (lhsSlot lhs) t rhs) (typeOfExpr env types lhs) ++ go lhs ++ go rhs
+            Return (Just e) -> maybe [] (\sig -> converted (Just (VReturn (fnName fn))) (sigReturn sig) e) (Map.lookup (fnName fn) (envFunctions env)) ++ go e
             _ -> concatMap go (toList node)
+        lhsSlot lhs = case unFix lhs of
+            ParenExpr x -> lhsSlot x
+            VarExpr (L _ _ v) | not (isGlobal env types v) -> Just (VLocal (fnName fn) v)
+            _ -> voidSlotOf env types lhs <|> Just VAny
+        initStruct ty es =
+            let t = resolveType env ty
+            in if ctPointers t /= 0 || not (null (ctDims t)) then []
+               else case Map.lookup (ctName t) (envFieldOrder env) of
+                   Just fs -> concat
+                       [ converted (Just (VField (ctName t) f)) ft e
+                       | (f, e) <- zip fs es
+                       , Just ft <- [Map.lookup (ctName t) (envStructs env) >>= Map.lookup f] ]
+                   Nothing -> []
         -- Check whether an argument undergoes a pointer-type conversion at a
         -- byte-writing parameter (variadic args excluded; unknown prototypes
         -- assumed converted).
-        argument f args j a = case pointee =<< typeOfExpr env types (inside a) of
-            Just k | isConverted, bytesThrough sm types f args j -> [k]
-              where
-                isConverted = case signatureOf f of
-                    Just sig -> case drop j (sigParams sig) of
-                        Just pt : _ -> maybe True (not . samePointer (paramType pt)) (typeOfExpr env types (inside a))
-                        _           -> False
-                    Nothing -> True
-            _ -> []
+        argument f args j a = case unFix (stripped a) of
+            TernaryExpr _ x y -> argument f args j x ++ argument f args j y
+            _ -> case pointee =<< typeOfExpr env types (stripped a) of
+                Just k | isConverted, bytesThrough sm types f args j -> [k]
+                  where
+                    isConverted = case signatureOf f of
+                        Just sig -> case drop j (sigParams sig) of
+                            Just pt : _ -> maybe True (not . samePointer (paramType pt)) (typeOfExpr env types (stripped a))
+                            _           -> False
+                        Nothing -> True
+                _ -> []
         signatureOf f = case unFix f of
             VarExpr (L _ _ name) | Just sig <- Map.lookup name (envFunctions env) -> Just sig
             _ -> typeOfExpr env types f >>= \t -> Map.lookup (ctName (resolveType env t)) (envFunctions env)
-        converted to x = case typeOfExpr env types (inside x) of
-            Just from
-                | Just k <- pointee from, not (samePointer to from), not (isVoid to) || smKeptWritten sm -> [k]
-                | Just k <- pointee to, isBytes from -> [k]
-            _ -> []
-    inside x@(Fix node) = case node of
-        ParenExpr y  -> inside y
-        CastExpr _ y -> inside y
-        _            -> x
+        converted mSlot to x = case unFix (stripped x) of
+            TernaryExpr _ a b -> converted mSlot to a ++ converted mSlot to b
+            _ -> case typeOfExpr env types (stripped x) of
+                Just from
+                    | Just k <- pointee from, not (samePointer to from)
+                    , not (isVoid to) || maybe False (slotWritten (smWrittenSlots sm)) mSlot -> [k]
+                    | Just k <- pointee to, isBytes from -> [k]
+                _ -> []
     -- Pointee (or array element) TypeKey, excluding void and byte pointers.
     pointee t0 =
         let t = resolveType env t0
@@ -842,7 +964,7 @@ rawTypes sm fns = grow (Set.fromList (concatMap own fns))
                k | k `elem` [("void", 0), ("byte", 0)] -> Nothing
                  | otherwise -> Just k
     isBytes t0 = let t = resolveType env t0 in isPointerType t && typeKey env (elementOf t) == ("byte", 0)
-    isVoid t0 = let t = resolveType env t0 in ctName t == "void" && ctPointers t == 1 && null (ctDims t)
+    isVoid = isVoidType env
     samePointer a b = typeKey env a == typeKey env b && length (ctDims (resolveType env a)) == length (ctDims (resolveType env b))
 
 -- | Check whether a variable resolves to a global (unshadowed by a local of a
@@ -855,31 +977,46 @@ isGlobal env types v = Map.member v (envGlobals env) && Map.lookup v types == Ma
 -- qualifiers. Array parameters decay to pointers, and typedefs of integer
 -- types resolve to their underlying integer type.
 protoType :: Env -> C.Node (Lexeme Text) -> [C.Node (Lexeme Text)] -> (Text, [Text])
-protoType env ret params = (written ret, mapMaybe param params)
+protoType env ret params = (written (topLevel ret), mapMaybe param params)
   where
-    param (Fix p) = case p of
-        VarDecl ty _ dims -> Just (written ty <> T.replicate (length dims) "*")
-        NonNullParam d    -> param d
-        NullableParam d   -> param d
-        Commented _ d     -> param d
+    param p = case unFix (unwrapParam p) of
+        VarDecl ty _ dims ->
+            let t = if null dims then topLevel ty else ty
+            in Just (written t <> T.replicate (length dims) "*")
         Ellipsis          -> Just "..."
         _                 -> Nothing
+    -- Strip top-level qualifiers on parameter/return types (C11 6.7.6.3p15),
+    -- preserving @const@ on array typedefs where it qualifies the elements.
+    topLevel ty = case unwrapQual ty of
+        Fix (TyConst x) | null (ctDims (resolveType env (typeOfDecl x))) -> topLevel x
+        t -> t
     written (Fix t) = case t of
-        TyConst x               -> "(const " <> written x <> ")"
+        TyConst x               -> case unFix (unwrapQual x) of
+            TyUserDefined (L _ _ n)
+                | CType m ptrs dims@(_ : _) <- resolveType env (CType n 0 []) ->
+                    "(const " <> m <> ")" <> T.replicate (ptrs + length dims) "*"
+            _ -> "(const " <> written x <> ")"
         TyPointer x             -> written x <> "*"
         TyNonnull x             -> written x
         TyNullable x            -> written x
         TyOwner x               -> written x
         TyBitwise x             -> written x
         TyForce x               -> written x
-        TyStruct (L _ _ n)      -> "struct " <> n
-        TyUnion (L _ _ n)       -> "union " <> n
+        TyStruct (L _ _ n)      -> n
+        TyUnion (L _ _ n)       -> n
         TyStd (L _ _ n)         -> n
-        TyUserDefined (L _ _ n)
-            | ct@(CType m 0 []) <- resolveType env (CType n 0 []), isJust (integerType env ct) -> m
-            | otherwise -> n
+        TyUserDefined (L _ _ n) ->
+            let CType m ptrs dims = resolveType env (CType n 0 [])
+            in m <> T.replicate (ptrs + length dims) "*"
         TyFunc (L _ _ n)        -> n
         _                       -> "?"
+    unwrapQual (Fix t) = case t of
+        TyNonnull x  -> unwrapQual x
+        TyNullable x -> unwrapQual x
+        TyOwner x    -> unwrapQual x
+        TyBitwise x  -> unwrapQual x
+        TyForce x    -> unwrapQual x
+        _            -> Fix t
 
 -- | Return the 'LBuffer' location if an expression points into an owned
 -- buffer field ('envOwnedFields'), allowing pointer arithmetic (@+@/@-@)
@@ -887,7 +1024,8 @@ protoType env ret params = (written ret, mapMaybe param params)
 ownedBuffer :: Env -> Map Text CType -> C.Node (Lexeme Text) -> Maybe Loc
 ownedBuffer env types e@(Fix node) = case node of
     ParenExpr x -> ownedBuffer env types x
-    BinaryExpr x op _ | op `elem` [C.BopPlus, C.BopMinus] -> ownedBuffer env types x
+    BinaryExpr x C.BopPlus y -> ownedBuffer env types x <|> ownedBuffer env types y
+    BinaryExpr x C.BopMinus _ -> ownedBuffer env types x
     PointerAccess b (L _ _ f) -> owned f . elementOf . resolveType env =<< typeOfExpr env types b
     MemberAccess b (L _ _ f) -> owned f . resolveType env =<< typeOfExpr env types b
     _ -> Nothing
@@ -896,63 +1034,72 @@ ownedBuffer env types e@(Fix node) = case node of
         | Set.member (ctName st, f) (envOwnedFields env) = LBuffer (ctName st) f . typeKey env . elementOf . resolveType env <$> typeOfExpr env types e
         | otherwise = Nothing
 
--- | Strip casts, parentheses, and pointer arithmetic (@+@/@-@) to recover the
--- base pointer expression pointing into the same object.
-movedFrom :: C.Node (Lexeme Text) -> C.Node (Lexeme Text)
-movedFrom e = case unFix (stripped e) of
-    BinaryExpr x op _ | op `elem` [C.BopPlus, C.BopMinus] -> movedFrom x
-    _                                                     -> stripped e
+-- | Strip casts, parentheses, and pointer arithmetic (@p + i@, @i + p@,
+-- @p - i@) to recover the base pointer expression pointing into the same
+-- object.
+movedFrom :: Env -> Map Text CType -> C.Node (Lexeme Text) -> C.Node (Lexeme Text)
+movedFrom env types e = case unFix (stripped e) of
+    BinaryExpr x C.BopPlus y
+        | maybe False (isPointerType . resolveType env) (typeOfExpr env types y) -> movedFrom env types y
+        | otherwise -> movedFrom env types x
+    BinaryExpr x C.BopMinus _ -> movedFrom env types x
+    _                         -> stripped e
 
--- | Return the variable name if an argument is (or points into) a
--- non-escaping local array. The @reached@ predicate identifies variables
--- accessible outside the function.
-ownArrayIn :: Env -> Map Text CType -> (Text -> Bool) -> C.Node (Lexeme Text) -> Maybe Text
-ownArrayIn env types reached a = case unFix (stripped a) of
-    VarExpr (L _ _ v) | isArray v, not (reached v) -> Just v
-    BinaryExpr x op _ | op `elem` [C.BopPlus, C.BopMinus] -> ownArrayIn env types reached x
-    UnaryExpr C.UopAddress x
-        | Just (Path v (Index{} : _)) <- pathOf x, isArray v, not (reached v) -> Just v
-    _ -> Nothing
+-- | Return all non-escaping local array variable names that an argument may
+-- point into (including through pointer arithmetic, @&arr[i]@, and ternaries).
+ownArraysIn :: Env -> Map Text CType -> (Text -> Bool) -> C.Node (Lexeme Text) -> [Text]
+ownArraysIn env types reached = go
   where
+    go a = case unFix (stripped a) of
+        VarExpr (L _ _ v) | isArray v, not (reached v) -> [v]
+        BinaryExpr x C.BopPlus y -> go x ++ go y
+        BinaryExpr x C.BopMinus _ -> go x
+        TernaryExpr _ x y -> go x ++ go y
+        UnaryExpr C.UopAddress x
+            | Just (Path v _) <- pathOf x, isArray v, not (reached v) -> [v]
+        _ -> []
     isArray v = maybe False (not . null . ctDims . resolveType env) (Map.lookup v types)
 
--- | Determine the abstract 'Loc' modified by a store to an lvalue expression,
--- or 'Nothing' for a non-escaping local variable or unrecognised lvalue.
+-- | Determine the abstract 'Loc's modified by a store to an lvalue expression,
+-- or @[]@ for a non-escaping local variable or unrecognised lvalue.
 -- @reached@ identifies variables accessible outside the function; @param@
 -- maps unmodified pointer parameters to their 0-based indices.
-storeLoc :: Env -> Map Text CType -> (Text -> Bool) -> (Text -> Maybe Int) -> C.Node (Lexeme Text) -> Maybe Loc
-storeLoc env types reached param e@(Fix node) = case node of
-    ParenExpr x -> storeLoc env types reached param x
+storeLocs :: Env -> Map Text CType -> (Text -> Bool) -> (Text -> Maybe Int) -> C.Node (Lexeme Text) -> [Loc]
+storeLocs env types reached param e@(Fix node) = case node of
+    ParenExpr x -> storeLocs env types reached param x
     VarExpr (L _ _ v)
-        | reached v -> LVar v . typeKey env <$> Map.lookup v types
-        | otherwise -> Nothing
-    MemberAccess b (L _ _ f) -> field f <$> typeOfExpr env types b <*> typeOfExpr env types e
-    PointerAccess b (L _ _ f) -> field f . elementOf . resolveType env <$> typeOfExpr env types b <*> typeOfExpr env types e
+        | reached v -> [ LVar v (typeKey env t) | Just t <- [Map.lookup v types] ]
+        | otherwise -> []
+    MemberAccess b (L _ _ f) -> [ field f s t | Just s <- [typeOfExpr env types b], Just t <- [typeOfExpr env types e] ]
+    PointerAccess b (L _ _ f) -> [ field f (elementOf (resolveType env s)) t | Just s <- [typeOfExpr env types b], Just t <- [typeOfExpr env types e] ]
     UnaryExpr C.UopDeref b -> through b
     ArrayAccess b _
-        | isArray b -> storeLoc env types reached param b
+        | isArray b -> storeLocs env types reached param b
         | otherwise -> through b
-    _ -> Nothing
+    _ -> []
   where
     field f s t = LField (ctName (resolveType env s)) f (typeKey env t)
     isArray b = maybe False (not . null . ctDims) (resolveType env <$> typeOfExpr env types b)
-    through b = case movedFrom b of
-        Fix (VarExpr (L _ _ v)) | Just k <- param v -> Just (LParam k)
-        _ | Just l <- ownedBuffer env types b -> Just l
-        _ -> LObject . typeKey env . elementOf . resolveType env <$> typeOfExpr env types b
+    through b = case unFix (stripped b) of
+        TernaryExpr _ x y -> through x ++ through y
+        _ -> case movedFrom env types b of
+            Fix (VarExpr (L _ _ v)) | Just k <- param v -> [LParam k]
+            _ | Just l <- ownedBuffer env types b -> [l]
+            _ -> [ LObject (typeKey env (elementOf (resolveType env t))) | Just t <- [typeOfExpr env types b] ]
 
 -- | Compute the write 'Effects' of storing to an lvalue expression, returning
 -- 'Nothing' for a non-escaping local variable or an unrecognised lvalue.
 storeAt :: Summaries -> Map Text CType -> (Text -> Bool) -> C.Node (Lexeme Text) -> Maybe Effects
-storeAt sm types reached = fmap (single sm) . storeLoc (smEnv sm) types reached (const Nothing)
+storeAt sm types reached e = case storeLocs (smEnv sm) types reached (const Nothing) e of
+    [] -> Nothing
+    ls -> Just (foldMap (single sm) ls)
 
--- | Compute the memory locations a 'Path' depends on (its footprint); a store
--- to any of them may change the path's value. Includes the root variable (if
--- escaped, or 'LOwn' when indexing a non-escaping local array), every field
--- and dereferenced object along the path, and the footprints of any index
--- expressions. When a path ends at an array itself (without indexing into it),
--- the array adds no location since its base address cannot be overwritten by
--- element stores. An unresolved type along the path yields 'LSomewhere'.
+-- | Compute the memory footprint for a 'Path'. A store to any returned location
+-- may change the path value. Include the root variable (if escaped or 'LOwn'
+-- for a non-escaping local array), every field and dereferenced object on the
+-- path and index expression footprints. If a path ends at an unindexed array,
+-- add no location because element stores cannot overwrite the base address.
+-- Return 'LSomewhere' for any unresolved type.
 footprint :: Env -> Map Text CType -> (Text -> Bool) -> Path -> [Loc]
 footprint env types reached (Path root steps) = rootLocs ++ go Nothing rootType steps
     -- Also include footprints of dynamic index expressions: modifying an index
@@ -992,10 +1139,9 @@ elementOf t = case ctDims t of
     _ : ds -> t { ctDims = ds }
     []     -> t { ctPointers = max 0 (ctPointers t - 1) }
 
--- | Compute the write 'Effects' of a call, instantiating the callee's
--- parameter writes to the call's arguments. @reached@ identifies variables
--- accessible outside the caller; @param@ maps unmodified caller pointer
--- parameters to their 0-based indices.
+-- | Compute write 'Effects' for a call by instantiating callee parameter writes
+-- with call arguments. @reached@ identifies variables accessible outside the
+-- caller. @param@ maps unmodified caller pointer parameters to 0-based indices.
 callEffects :: Summaries -> Map Text CType -> (Text -> Bool) -> (Text -> Maybe Int) -> C.Node (Lexeme Text) -> [C.Node (Lexeme Text)] -> Effects
 callEffects sm types = callEffectsWith (ownerOf (smEnv sm) (smHandlers sm) Nothing (Same.Fn "" False [] types (Fix (Group [])) Set.empty)) sm types
 
@@ -1006,35 +1152,41 @@ callEffects sm types = callEffectsWith (ownerOf (smEnv sm) (smHandlers sm) Nothi
 callEffectsWith :: (C.Node (Lexeme Text) -> Maybe Field) -> Summaries -> Map Text CType -> (Text -> Bool) -> (Text -> Maybe Int) -> C.Node (Lexeme Text) -> [C.Node (Lexeme Text)] -> Effects
 callEffectsWith owner sm types reached param f args = case f of
     Fix (VarExpr (L _ _ name))
-        | not (Map.member name types), Just e <- Map.lookup (calledAs sm owner name args) (smFunctions sm) -> given e
-        | not (Map.member name types) -> external name
+        | not (Map.member name types), Just e <- Map.lookup (calledAs sm owner name args) (smFunctions sm) -> withOwn (given e)
+        | not (Map.member name types) -> withOwn (external name)
     Fix (LiteralExpr C.ConstId (L _ _ name))
         | Just body <- expandMacro (smMacros sm) name args ->
             foldMap here (subnodes body)
         | otherwise -> mempty
-    _ -> throughPointer
+    _ -> withOwn throughPointer
   where
     env = smEnv sm
+    ownArgs = Set.fromList [ v | a <- args, v <- ownArraysIn env types reached a ]
+    withOwn = \case
+        Anything a own -> Anything a (own <> ownArgs)
+        e              -> e
     here (Fix node) = case node of
         AssignExpr lhs _ _ -> stored lhs
         UnaryExpr o x | o `elem` [C.UopIncr, C.UopDecr] -> stored x
         FunctionCall g as -> callEffectsWith owner sm types reached param g as
         _ -> mempty
-    stored x = maybe mempty (single sm) (storeLoc env types reached param x)
+    stored x = foldMap (single sm) (storeLocs env types reached param x)
     -- Instantiate callee writes through pointer parameters to call arguments.
+    -- Drop callee-local array names from 'Anything'; the caller's own local
+    -- arrays passed into the call are added by 'withOwn'.
     given = \case
-        Anything -> Anything
-        AnythingBut a -> AnythingBut a
+        Anything a _ -> Anything a Set.empty
         Only st -> Only st { stParams = Set.empty } <> foldMap through (Set.toList (stParams st))
     through k = case drop k args of
         arg : _ -> pointee arg
-        []      -> Anything
+        []      -> anything
     -- Abstract location written through a pointer argument: a non-escaping
     -- local array, an owned buffer, an address-of target, an array field/var
     -- (reported as the field/var itself), a caller parameter, or an object of
     -- the pointee type. String literals are read-only and never written to.
+    pointee arg | Fix (TernaryExpr _ x y) <- stripped arg = pointee x <> pointee y
     pointee arg | Fix (LiteralExpr C.String _) <- stripped arg = mempty
-    pointee arg | Just v <- ownArrayIn env types reached arg = single sm (LOwn v)
+    pointee arg | vs@(_ : _) <- ownArraysIn env types reached arg = foldMap (single sm . LOwn) vs
     pointee arg | Just l <- ownedBuffer env types arg = single sm l
     pointee arg = case stripped arg of
         Fix (UnaryExpr C.UopAddress x) -> stored x
@@ -1043,7 +1195,7 @@ callEffectsWith owner sm types reached param f args = case f of
         Fix (VarExpr (L _ _ v))
             | Just k <- param v -> single sm (LParam k)
             | isArray v -> stored (stripped arg)
-        _ | Fix (VarExpr (L _ _ v)) <- movedFrom arg, Just k <- param v -> single sm (LParam k)
+        _ | Fix (VarExpr (L _ _ v)) <- movedFrom env types arg, Just k <- param v -> single sm (LParam k)
         _ -> case resolveType env <$> typeOfExpr env types arg of
             Just t | isPointerType t ->
                 let t' = elementOf t
@@ -1056,11 +1208,13 @@ callEffectsWith owner sm types reached param f args = case f of
     -- any function-pointer arguments.
     external name
         | Platform.storesNothing name = mempty
-        | Set.member name (smUnseen sm) = Anything
+        | Set.member name (smUnseen sm) = anything
         | Just ks <- Platform.bytesWrittenThrough name = foldMap argument [ a | (j, a) <- zip [0 ..] args, j `elem` ks ]
         | otherwise = foldMap argument args
     argument a = case stripped a of
-        Fix (VarExpr (L _ _ g)) | not (Map.member g types), Just e <- Map.lookup g (smFunctions sm) -> e
+        Fix (VarExpr (L _ _ g)) | not (Map.member g types), Just e <- Map.lookup g (smFunctions sm) -> case e of
+            Anything sp _ -> Anything sp Set.empty
+            _             -> e
         _ -> pointee a
     throughPointer = case typeOfExpr env types f of
         Just t | name <- ctName (resolveType env t) ->
@@ -1068,17 +1222,17 @@ callEffectsWith owner sm types reached param f args = case f of
             else case handlersAt sm owner types f of
               Just handlers -> foldMap called handlers
               Nothing -> case Map.findWithDefault [] name (smTargets sm) of
-                [] | Just a <- callbackSpares name -> maybe (AnythingBut a) (spare a . client) (smClient sm)
-                []      -> maybe Anything client (smClient sm)
+                [] | Just a <- callbackSpares name -> maybe (Anything a Set.empty) (spare a . client) (smClient sm)
+                []      -> maybe anything client (smClient sm)
                 targets -> foldMap called targets
-        Nothing -> Anything
-    called g = given (fromMaybe Anything (Map.lookup (calledAs sm owner g args) (smFunctions sm)))
+        Nothing -> anything
+    called g = given (fromMaybe anything (Map.lookup (calledAs sm owner g args) (smFunctions sm)))
     -- Client callbacks may write through their pointer arguments and invoke
     -- any permitted public API function with arbitrary pointer arguments.
     client fns = foldMap argument args <> foldMap (uncurry calledBy) (Map.toList fns)
-    calledBy g ps = case Map.findWithDefault Anything g (smFunctions sm) of
-        Only st -> Only st { stParams = Set.empty } <> foldMap (\k -> maybe Anything (single sm . LObject) (join (listToMaybe (drop k ps)))) (Set.toList (stParams st))
-        e -> e
+    calledBy g ps = case Map.findWithDefault anything g (smFunctions sm) of
+        Only st -> Only st { stParams = Set.empty } <> foldMap (\k -> maybe anything (single sm . LObject) (join (listToMaybe (drop k ps)))) (Set.toList (stParams st))
+        Anything a _ -> Anything a Set.empty
 
 -- | Find pointer parameter indices (0-based) that each function only passes to
 -- deallocation/release sinks without reading or writing their pointees,

@@ -6,26 +6,24 @@ last_revision: 2026-12-02
 state: DRAFT
 ---
 
-Indices of objects into the tables holding them, as facts for hic.
+Tracks object self-indices into containing tables as facts in hic.
 
 # Objective
 
-Some toxcore objects keep their own place in a table. The backend of the
-event loop keeps each watch at `watches[watch->backend_index]`. The TCP
-server puts the index of a connection in the key of the watch for it.
-The code that uses the index takes it to be below the table's count. That
-holds while the object is in the table, which the code makes sure of when
-it adds, moves and removes objects. hic sees none of this and reports every
-use.
+Some toxcore objects store their own table index. The event loop backend
+stores each watch at `watches[watch->backend_index]`. The TCP server packs
+a connection index into the watch key. Callers assume the index is below the
+table count while the object remains registered, maintained on add, move,
+and remove. hic does not know this invariant and reports every use.
 
 ## Goals
 
--   hic checks the code adding, moving and removing objects. Each index
-    stays below the count, at the slot with the object.
--   A function using an object in a table knows the index is below the
-    count.
--   Any assumption about the life of a watch goes in `doc/model/trust.md`,
-    until hic checks it.
+-   Check all table add, move, and remove code. Every index must stay below
+    the count and point to the matching object.
+-   Assume `index < count` inside functions operating on registered table
+    objects.
+-   Document any watch lifetime assumption in `doc/model/trust.md` until hic
+    verifies it.
 
 ## Non-goals
 
@@ -33,32 +31,30 @@ use.
     pointer is only used while the object exists. That's
     `lifetimes.md`, and this design depends on it for watches (design
     idea 1).
--   Counts that must be 0 when the owner is killed (`ev.c` 176, `os_event.c`
-    506). They say every watch was deleted first, which is about the
-    callers.
--   The nullness of a connection's watch (`TCP_server.c` 891 and 1123). A
-    connection with a status has a watch: a fact about one object, which
-    the field facts can take on later.
+-   Zero-count assertions on destruction (`ev.c:176`, `os_event.c:506`),
+    which depend on callers deleting every watch first.
+-   Nullability of a connection watch (`TCP_server.c:891` and `1123`). A
+    connection with an active status always has a watch, which per-object
+    field facts can handle later.
 
 # Background
 
-The reports in the tree that come from a kept index:
+Current reports caused by stored indices:
 
--   `os_event.c` 286 (2) and 296 (2): `os_ev_mod` sets the slot at
-    `ev_watch_backend_index(watch)` in `handles` or `pfds`.
+-   `os_event.c:286` and `296` (4 reports total): `os_ev_mod` writes to
+    `handles` or `pfds` using `ev_watch_backend_index(watch)`.
 -   `os_event.c` 338: `os_ev_del` removes the slot at the index of the
     watch. `os_ev_remove` asserts the index is below `watches_count`.
 -   `TCP_server.c` 1182: `do_confirmed_recv` gets the index of a confirmed
     connection from the key `confirm_tcp_connection` gave its watch. The
     loop in it is fine: hic knows the index stays below the count where
     `tcp_process_secure_packet` returns true. The gap is on entry.
--   `TCP_server.c` 868: a link between two connections keeps the index of
-    the other connection while the status of the link is 2.
--   `TCP_server.c` 195: `accepted_key_list` keeps the index of each
-    connection under its key, and `free_accepted_connections` sets the count
-    to 0.
+-   `TCP_server.c:868`: a connection link stores the peer connection index
+    while the link status is 2.
+-   `TCP_server.c:195`: `accepted_key_list` maps each connection key to its
+    index. `free_accepted_connections` resets the count to 0.
 
-The backend's table is the plain case. Adding puts the watch at the end:
+The event backend table is the simplest case. Adding appends the watch:
 
 ```c
 const uint32_t index = os_ev->watches_count;
@@ -67,7 +63,7 @@ os_ev->watches[index] = watch;
 ++os_ev->watches_count;
 ```
 
-Removing moves the last watch into the slot and tells it so:
+Removing swaps the last watch into the vacated slot and updates its index:
 
 ```c
 const uint32_t last = os_ev->watches_count - 1;
@@ -76,22 +72,21 @@ ev_watch_set_backend_index(os_ev->watches[index], index);
 --os_ev->watches_count;
 ```
 
-The proof of this needs all the watches at once. The only watch with index
-`last` is the one at `watches[last]`, because each slot holds the watch
-with that index. So after the move no watch still in the table has an index of
-`last` or more. hic's facts are about variables and places one at a time,
-and have nothing that says "every watch".
+Proving this requires reasoning over all watches simultaneously. Only the
+watch at `watches[last]` has index `last`, because every slot matches its
+watch index. After the swap, no remaining watch has index `>= last`. Current
+facts in hic track individual variables and paths rather than universal
+quantifiers over all watches.
 
 # Requirements
 
--   Safety: hic only uses an index where it has checked every function that
-    changes the table, the count or the index field. A store hic can't put
-    in one of the shapes it checks makes the table unchecked, and its uses
-    are reported as today.
--   The checks stay modular: a function using a watch only needs the
-    invariant, not the code of the table.
--   Cost: toxcore has a few tables. hic checks each one once in every
-    function changing the table.
+-   Safety: hic only trusts an index after checking every function that
+    mutates the table, count, or index field. Any unrecognised store marks
+    the table unchecked so uses still report.
+-   Modularity: functions using a watch only depend on the invariant, not
+    the table implementation.
+-   Cost: toxcore only has a few tables. We check each table once per
+    mutating function.
 
 # Design Ideas
 
@@ -107,12 +102,11 @@ index point anywhere. `lifetimes.md` checks both (design ideas 1, 2 and
 
 ## 2. Tables with back indices
 
-A table is a pointer array field `T` with a count `C` in one struct, and an
-integer field `K` in the struct its elements point to. The invariant is:
+A table consists of a pointer array `T` and count `C` in one struct, paired
+with an integer field `K` in the element struct. The invariant is:
 
--   the element at each slot below the count has that index:
-    `T[j]->K == j` for `j < C`, and
--   every object in the table is at its slot: `o->K < C` and `T[o->K] == o`.
+-   for every `j < C`, `T[j]->K == j`;
+-   for every registered object `o`, `o->K < C` and `T[o->K] == o`.
 
 hic finds tables from the code: a function storing `x` at `T[i]` and `i` in
 `x->K` (directly or through a setter like `ev_watch_set_backend_index`). It
@@ -128,7 +122,7 @@ design idea 1) knows `o->K < C`. For the backend, `os_ev_mod` and
 backend's `self`, so the facts go to them the way stored values go to a
 callback.
 
-This clears `os_event.c` 286 (2), 296 (2) and 338.
+This fixes 5 reports in `os_event.c` on lines 286, 296 and 338.
 
 The lines went another way since. `os_ev_mod` and `os_ev_remove` test
 the index against the count, so no use needs the invariant. Only
@@ -147,9 +141,8 @@ shape with the slot in the key (`key & 0xffffff`, design step 5 of
 connections left. `kill_accepted` deletes the watch of the last one just
 after. The check has to see both as taking the watches out of the table.
 
-This clears `TCP_server.c` 1182, and is the larger piece: the key packs a
-type with the index, and the moves go through `move_secure_connection`,
-which copies the whole connection.
+This clears `TCP_server.c:1182` but is more involved: the key packs a type
+with the index and `move_secure_connection` copies entire connections.
 
 ## 4. Links and lists
 
@@ -165,12 +158,12 @@ what the checks cost.
 -   1 and 2: `os_event.c` (5). The smallest piece. It builds the parts 3
     and 4 need: tables, invariants checked at the end of functions, and
     facts about all the objects in a table.
--   3: `TCP_server.c` 1182 (1).
--   4: `TCP_server.c` 868 and 195 (2).
+-   Step 3: 1 report at `TCP_server.c:1182`.
+-   Step 4: 2 reports at `TCP_server.c:868` and `195`.
 
-Each step gets specs that fail first, a run on the tree and the snapshot,
-and the seeded-fault check, with a seeded fault in `os_ev_remove` (moving
-the watch without telling it its slot) that must be reported.
+Each step requires failing-first tests, a full tree run, snapshot diff, and
+the seeded-fault check. Add a seeded fault in `os_ev_remove` that moves a
+watch without updating its index and verify hic reports it.
 
 # Alternatives Considered
 
@@ -182,9 +175,8 @@ these.
 
 ## Taking kept indices on trust
 
-hic could take any index read from an object's field as below the count of
-the table it indexes. That hides exactly the faults this code can have:
-stale indices after a move or a removal.
+Assuming every object index field is below the table count would hide the
+exact bug class we want to catch: stale indices after moves or removals.
 
 ## Checks in the C
 
@@ -201,4 +193,5 @@ toxcore has; we start there.
 
 # Open Questions
 
--   Is 3 worth one report, or should 1182 wait with 868 and 195?
+-   Should we implement step 3 for a single report or defer line 1182 along
+    with lines 868 and 195?

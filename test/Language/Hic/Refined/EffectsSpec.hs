@@ -2,29 +2,41 @@
 module Language.Hic.Refined.EffectsSpec (spec) where
 
 import           Data.Fix                            (Fix (..))
-import qualified Data.Map.Strict                     as Map
+import qualified Data.Set                            as Set
 import           Data.Text                           (Text)
 import           Language.Cimple                     (Lexeme (..), NodeF (..))
+import qualified Language.Cimple.Program             as C
 import           Language.Hic.Refined.BufferSize     (returnedPlaces)
-import           Language.Hic.Refined.BufferSize.Env (CType (..), collectEnv,
-                                                      subnodes)
-import           Language.Hic.Refined.Effects        (Loc (..), callEffects,
-                                                      mayChange, summarise,
-                                                      typeKey)
-import           Language.Hic.TestUtils              (mustParseNodes)
+import           Language.Hic.Refined.BufferSize.Env (collectEnv, subnodes,
+                                                      typesIn)
+import           Language.Hic.Refined.Effects        (Loc (..), bytesThrough,
+                                                      callEffects, mayChange,
+                                                      rawStructs, summarise,
+                                                      targetsOf)
+import           Language.Hic.TestUtils              (mustParseFiles,
+                                                      mustParseNodes)
 import           Test.Hspec
+
+-- | Returns whether the single call in the named function may write to the
+-- given 'Loc' (computing local types in the caller so array/pointer args
+-- resolve accurately).
+changesLoc :: [Text] -> Text -> Loc -> IO Bool
+changesLoc code caller loc = do
+    nodes <- mustParseNodes code
+    let env = collectEnv nodes
+        sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
+        fns = [ (typesIn env params body, [ (g, args) | Fix (FunctionCall g args) <- subnodes body ])
+              | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- concatMap subnodes nodes
+              , name == caller ]
+    case fns of
+        [(types, [(g, args)])] ->
+            return (mayChange sm (callEffects sm types (const False) (const Nothing) g args) [loc])
+        _ -> fail "expected one function with one call"
 
 -- | Returns whether the single call in the named function may write to the
 -- given @int@ struct field.
 changes :: [Text] -> Text -> (Text, Text) -> IO Bool
-changes code caller (st, f) = do
-    nodes <- mustParseNodes code
-    let env = collectEnv nodes
-        sm = summarise env Nothing (returnedPlaces nodes) nodes
-        calls = [ (g, args) | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) body) <- concatMap subnodes nodes, name == caller, Fix (FunctionCall g args) <- subnodes body ]
-    case calls of
-        [(g, args)] -> return (mayChange sm (callEffects sm Map.empty (const False) (const Nothing) g args) [LField st f (typeKey env (CType "int" 0 []))])
-        _ -> fail "expected one call"
+changes code caller (st, f) = changesLoc code caller (LField st f ("int", 0))
 
 -- | Fixture with two structs (@Crypto@ and @Chat@) that each own a @Conns@
 -- and register a distinct callback writing to a field of its owning struct.
@@ -75,3 +87,223 @@ spec = describe "Effects" $ do
         it "reaches every handler where a registration has no owner shown" $ do
             let late = ["void late_init(Conns *_Nonnull c) { set_data_callback(c, &crypto_data, nullptr); }"]
             changes (conns late) "run_chat" ("Crypto", "crypto_seen") `shouldReturn` True
+
+    describe "soundness regressions" $ do
+        it "marks non-escaping local arrays passed to unseen or Anything calls as changed" $ do
+            let code =
+                    [ "void clobber(uint8_t *p);"
+                    , "void wrap(uint8_t *p) { clobber(p); }"
+                    , "void f_direct(void) { uint8_t arr[4]; uint8_t other[4]; clobber(arr); }"
+                    , "void f_wrap(void) { uint8_t arr[4]; uint8_t other[4]; wrap(arr); }"
+                    , "void f_comm(void) { uint8_t arr[4]; uint8_t other[4]; clobber(1 + arr); }"
+                    , "void f_tern(bool c) { uint8_t arr[4]; uint8_t other[4]; uint8_t third[4]; clobber(c ? arr : other); }"
+                    ]
+            changesLoc code "f_direct" (LOwn "arr") `shouldReturn` True
+            changesLoc code "f_direct" (LOwn "other") `shouldReturn` False
+            changesLoc code "f_wrap" (LOwn "arr") `shouldReturn` True
+            changesLoc code "f_wrap" (LOwn "other") `shouldReturn` False
+            changesLoc code "f_comm" (LOwn "arr") `shouldReturn` True
+            changesLoc code "f_comm" (LOwn "other") `shouldReturn` False
+            changesLoc code "f_tern" (LOwn "arr") `shouldReturn` True
+            changesLoc code "f_tern" (LOwn "other") `shouldReturn` True
+            changesLoc code "f_tern" (LOwn "third") `shouldReturn` False
+
+        it "preserves LOwn array writes when combined with Anything via <>" $ do
+            nodes <- mustParseNodes
+                [ "void clobber(void);"
+                , "void f(void) { uint8_t arr[4]; uint8_t other[4]; memset(arr, 0, sizeof(arr)); clobber(); }"
+                ]
+            let env = collectEnv nodes
+                sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
+                fns =
+                    [ (typesIn env params body, [ (g, args) | Fix (FunctionCall g args) <- subnodes body ])
+                    | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ "f") params)) body) <- concatMap subnodes nodes ]
+            case fns of
+                [(types, calls)] -> do
+                    let combined = foldMap (uncurry (callEffects sm types (const False) (const Nothing))) calls
+                    mayChange sm combined [LOwn "arr"] `shouldBe` True
+                    mayChange sm combined [LOwn "other"] `shouldBe` False
+                _ -> expectationFailure "expected one function f"
+
+        it "tracks parameter writes through commutative pointer arithmetic and ternaries" $ do
+            let code =
+                    [ "void write_comm(int *p, int i) { *(i + p) = 1; }"
+                    , "void write_tern(bool c, int *p, int *q) { *(c ? p : q) = 1; }"
+                    , "void pass_tern(bool c, int *p, int *q) { write_comm(c ? p : q, 0); }"
+                    , "void f_comm(void) { int arr[4]; int other[4]; write_comm(arr, 1); }"
+                    , "void f_tern(bool c) { int a[4]; int b[4]; int other[4]; write_tern(c, a, b); }"
+                    , "void f_pass(bool c) { int a[4]; int b[4]; int other[4]; pass_tern(c, a, b); }"
+                    ]
+            changesLoc code "f_comm" (LOwn "arr") `shouldReturn` True
+            changesLoc code "f_comm" (LOwn "other") `shouldReturn` False
+            changesLoc code "f_tern" (LOwn "a") `shouldReturn` True
+            changesLoc code "f_tern" (LOwn "b") `shouldReturn` True
+            changesLoc code "f_tern" (LOwn "other") `shouldReturn` False
+            changesLoc code "f_pass" (LOwn "a") `shouldReturn` True
+            changesLoc code "f_pass" (LOwn "b") `shouldReturn` True
+            changesLoc code "f_pass" (LOwn "other") `shouldReturn` False
+
+        it "does not drop writes when a block-local calloc shadows another variable or parameter" $ do
+            let sibling =
+                    [ "typedef struct Box { int x; } Box;"
+                    , "void f(Box *caller_box) {"
+                    , "    { Box *p = (Box *)calloc(1, sizeof(Box)); free(p); }"
+                    , "    { Box *p = caller_box; p->x = 99; }"
+                    , "}"
+                    , "void run(Box *b) { f(b); }"
+                    ]
+                shadowParam =
+                    [ "typedef struct Box { int x; } Box;"
+                    , "void f(Box *p, bool cond) {"
+                    , "    if (cond) { Box *p = (Box *)calloc(1, sizeof(Box)); free(p); }"
+                    , "    p->x = 99;"
+                    , "}"
+                    , "void run(Box *b, bool cond) { f(b, cond); }"
+                    ]
+                shadowUnchanged =
+                    [ "static int g = 0;"
+                    , "void f(int *p) { { int *p = &g; *p = 1; } }"
+                    , "void run(int *a) { f(a); }"
+                    ]
+            changes sibling "run" ("Box", "x") `shouldReturn` True
+            changes shadowParam "run" ("Box", "x") `shouldReturn` True
+            changesLoc shadowUnchanged "run" (LVar "g" ("int", 0)) `shouldReturn` True
+
+        it "includes declared-only functions in functionTargets and marks indirect calls as Anything" $ do
+            let code =
+                    [ "typedef struct Box { int x; } Box;"
+                    , "typedef void work_cb(int *x);"
+                    , "void ext_work(int *x);"
+                    , "static void noop(int *x) { return; }"
+                    , "void run(work_cb *cb, int *x) { cb(x); }"
+                    , "void setup(int *x) { run(noop, x); run(ext_work, x); }"
+                    ]
+            nodes <- mustParseNodes code
+            let env = collectEnv nodes
+                sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
+            targetsOf sm "work_cb" `shouldMatchList` ["noop", "ext_work"]
+            changes code "run" ("Box", "x") `shouldReturn` True
+
+        it "normalizes struct typedefs and top-level parameter const in protoType" $ do
+            let code =
+                    [ "typedef struct Box { int x; } Box;"
+                    , "typedef void work_cb(struct Box *b, int n);"
+                    , "static void worker(Box *const b, const int n) { b->x = n; }"
+                    , "void run(work_cb *cb, Box *b) { cb(b, 1); }"
+                    , "void setup(Box *b) { run(worker, b); }"
+                    ]
+            nodes <- mustParseNodes code
+            let env = collectEnv nodes
+                sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
+            targetsOf sm "work_cb" `shouldMatchList` ["worker"]
+            changes code "run" ("Box", "x") `shouldReturn` True
+
+        it "treats struct fields whose address is taken in top-level initialisers as addressable" $ do
+            let code =
+                    [ "typedef struct Box { int x; } Box;"
+                    , "static Box g = {0};"
+                    , "static int *gp = &g.x;"
+                    , "void clobber(void) { *gp = 42; }"
+                    , "void run(void) { clobber(); }"
+                    ]
+            changes code "run" ("Box", "x") `shouldReturn` True
+
+        it "treats client callbacks with no program targets as potentially writing bytes" $ do
+            let code =
+                    [ "typedef struct Item { uint16_t n; } Item;"
+                    , "typedef void fill_cb(void *p);"
+                    , "typedef void tox_log_cb(void *p);"
+                    , "void g(fill_cb *cb, Item *it) { cb(it); }"
+                    , "void h(tox_log_cb *cb, Item *it) { cb(it); }"
+                    ]
+            nodes <- mustParseNodes code
+            let env = collectEnv nodes
+                sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
+                callIn fnName' =
+                    [ (typesIn env params body, f, args)
+                    | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- concatMap subnodes nodes
+                    , name == fnName'
+                    , Fix (FunctionCall f args) <- subnodes body ]
+            case (callIn "g", callIn "h") of
+                ([(gTypes, gF, gArgs)], [(hTypes, hF, hArgs)]) -> do
+                    bytesThrough sm gTypes gF gArgs 0 `shouldBe` True
+                    bytesThrough sm hTypes hF hArgs 0 `shouldBe` False
+                    Set.member "Item" (rawStructs sm) `shouldBe` True
+                _ -> expectationFailure "expected one call in g and h"
+
+        it "tracks byte writes per void* slot without tainting unrelated structs" $ do
+            let code =
+                    [ "typedef struct Bad { uint16_t n; } Bad;"
+                    , "typedef struct LocalBad { uint16_t n; } LocalBad;"
+                    , "typedef struct ParamBad { uint16_t n; } ParamBad;"
+                    , "typedef struct TernBad { uint16_t n; } TernBad;"
+                    , "typedef struct CompBad { uint16_t n; } CompBad;"
+                    , "typedef struct Safe { uint16_t n; } Safe;"
+                    , "typedef void client_cb(void *userdata);"
+                    , "typedef void safe_cb(void *object);"
+                    , "typedef struct Holder { client_cb *cb; void *userdata; } Holder;"
+                    , "typedef struct Guarded { safe_cb *cb; void *object; } Guarded;"
+                    , "static void read_only(void *object) { const Safe *s = (const Safe *)object; if (s->n == 0) { return; } }"
+                    , "void store_bad(Holder *h, Bad *b) { h->userdata = b; }"
+                    , "void run_bad(const Holder *h) { h->cb(h->userdata); }"
+                    , "void store_safe(Guarded *g, Safe *s) { g->cb = &read_only; g->object = s; }"
+                    , "void run_safe(const Guarded *g) { g->cb(g->object); }"
+                    , "void local_write(LocalBad *b) { void *v = b; memset(v, 0xff, 1); }"
+                    , "void param_write(void *p, ParamBad *b) { p = b; memset(p, 0xff, 1); }"
+                    , "void tern_write(bool c, void *p, TernBad *b) { void *v = c ? (void *)b : p; memset(v, 0xff, 1); }"
+                    , "void comp_write(Holder *h, CompBad *b, client_cb *cb) { Holder tmp = { cb, b }; *h = tmp; }"
+                    ]
+            nodes <- mustParseNodes code
+            let env = collectEnv nodes
+                sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
+            Set.member "Bad" (rawStructs sm) `shouldBe` True
+            Set.member "LocalBad" (rawStructs sm) `shouldBe` True
+            Set.member "ParamBad" (rawStructs sm) `shouldBe` True
+            Set.member "TernBad" (rawStructs sm) `shouldBe` True
+            Set.member "CompBad" (rawStructs sm) `shouldBe` True
+            Set.member "Safe" (rawStructs sm) `shouldBe` False
+
+        it "does not leak callee local array names across Anything summaries" $ do
+            let code =
+                    [ "typedef void ext_cb(uint8_t *p);"
+                    , "void helper(ext_cb *cb) { uint8_t buf[8]; cb(buf); }"
+                    , "void caller(ext_cb *cb) { uint8_t buf[8]; helper(cb); }"
+                    ]
+            changesLoc code "caller" (LOwn "buf") `shouldReturn` False
+
+        it "spares opaque structs passed to client callbacks under closed-world mode, but not public structs or open-world mode" $ do
+            prog <- mustParseFiles
+                [ ("pub/types.h",
+                    [ "typedef struct PubInc { uint16_t n; } PubInc;"
+                    ])
+                , ("priv/types.h",
+                    [ "struct PrivSameName { uint16_t n; };"
+                    ])
+                , ("pub/api.h",
+                    [ "#include \"types.h\""
+                    , "typedef struct Opaque Opaque;"
+                    , "typedef struct PrivSameName PrivSameName;"
+                    , "typedef struct Pub { uint16_t n; } Pub;"
+                    , "typedef void client_cb(void *p);"
+                    , "void api_entry(Opaque *o, PrivSameName *ps, Pub *p, PubInc *pi, client_cb *cb);"
+                    ])
+                , ("priv/opaque.h",
+                    [ "struct Opaque { uint16_t n; };"
+                    ])
+                , ("impl.c",
+                    [ "#include \"pub/api.h\""
+                    , "#include \"priv/opaque.h\""
+                    , "#include \"priv/types.h\""
+                    , "void api_entry(Opaque *o, PrivSameName *ps, Pub *p, PubInc *pi, client_cb *cb) { cb(o); cb(ps); cb(p); cb(pi); }"
+                    ])
+                ]
+            let files = C.toList prog
+                nodes = concatMap snd files
+                env = collectEnv nodes
+                closed = summarise env (Just (Set.singleton "api_entry")) (returnedPlaces nodes) files
+                open = summarise env Nothing (returnedPlaces nodes) files
+            Set.member "Opaque" (rawStructs closed) `shouldBe` False
+            Set.member "PrivSameName" (rawStructs closed) `shouldBe` False
+            Set.member "Pub" (rawStructs closed) `shouldBe` True
+            Set.member "PubInc" (rawStructs closed) `shouldBe` True
+            Set.member "Opaque" (rawStructs open) `shouldBe` True

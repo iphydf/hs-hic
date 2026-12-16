@@ -30,8 +30,9 @@ import           Language.Cimple.Pretty                  (showNodePlain)
 import           Language.Hic.Core.Errors                (CountBreak (..))
 import           Language.Hic.Refined.BufferSize         (Counted (..))
 import           Language.Hic.Refined.BufferSize.Env     (CType (..), Env (..),
-                                                          stripped, subnodes,
-                                                          typeOfExpr)
+                                                          stripped,
+                                                          structsAround,
+                                                          subnodes, typeOfExpr)
 import           Language.Hic.Refined.BufferSize.Paths   (Path (..), Step (..),
                                                           readPathOf)
 import qualified Language.Hic.Refined.Inference.Platform as Platform
@@ -41,29 +42,24 @@ import           Language.Hic.Refined.SameObjects        (Fn (..), Stores (..),
 
 type Node = C.Node (Lexeme Text)
 
--- | Identifies the field holding an object's owner relative to where the
--- object is stored: either a sibling field on the same struct ('Own') or a
--- field on an enclosing parent struct that contains the object's struct
--- ('Parent'). Both constructors carry @(structName, fieldName)@.
+-- | Identify the owner field relative to the object location: a sibling field
+-- on the same struct ('Own') or a field on an enclosing parent struct
+-- ('Parent'). Both constructors store @(structName, fieldName)@.
 data Owner
     = Own Text Text
     | Parent Text Text
     deriving (Show, Eq, Ord)
 
--- | Finds statements that may release a counted object from a different holder
--- than the one it was created for, grouped by function name. Each entry gives
--- the offending AST node, a plain-text rendering of the object or target
--- expression, the 'Counted' specification, and the 'CountBreak' reason.
---
--- Every call to the releaser must pass an object read from a struct field
--- alongside a holder read from a field fixed for its struct's lifetime
--- ('sfKept'), either on the same struct or on an enclosing parent struct.
--- Every non-zero store to the object field must be a direct call to the maker
--- with the same holder (except allocating a heap array of objects stored in a
--- field from 'onceFields'). Any struct with a 'Parent' owner may only be
--- assigned whole from zeros or from another slot under the same parent
--- holder, and must not be byte-copied.
-ownerBreaks :: Env -> Set (Text, Text) -> Set (Text, Text) -> (Text -> Bool) -> [Fn] -> Stores -> [Counted] -> Map Text [(Node, Text, Counted, CountBreak)]
+-- | Find statements that may release a counted object from a different holder
+-- than creation, grouped by function name. Entries store the offending AST
+-- node, a rendered expression, the 'Counted' spec and the 'CountBreak' reason.
+-- Releaser calls must pass an object from a struct field alongside a holder
+-- from a lifetime-fixed field ('sfKept') on the same or enclosing parent
+-- struct. Non-zero stores to the object field must call the maker directly with
+-- the same holder, except heap arrays stored in 'onceFields'. Structs with a
+-- 'Parent' owner may only be whole-assigned from zeros or another slot under
+-- the same parent holder and must not be byte-copied.
+ownerBreaks :: Env -> Set (Text, Text) -> Set (Text, Text) -> (Text -> Bool) -> [Fn] -> Stores -> [Counted] -> Map (Maybe Text) [(Node, Text, Counted, CountBreak)]
 ownerBreaks env kept onces seen fns stores counted = Map.fromListWith (++)
     [ (name, [(n, shown, cn, how)]) | cn <- counted, (name, n, shown, how) <- breaksOf cn ]
   where
@@ -84,16 +80,16 @@ ownerBreaks env kept onces seen fns stores counted = Map.fromListWith (++)
             [e] -> Just e
             _   -> Nothing
 
-    -- Checks that @steps@ dereference @v@ once and stay within @v@'s struct
-    -- and any inline or exclusively owned ('onceFields') arrays under it.
+    -- Check that @steps@ dereference @v@ once and stay inside the struct of @v@
+    -- or inline and 'onceFields' arrays.
     inside fn v = \case
         steps@(Deref : rest) -> Deref `notElem` rest && and
             [ maybe False (\t -> not (null (ctDims t)) || maybe False (\st -> Set.member (st, a) onces) (structAt fn (Path v pre))) (typeAt fn (Path v (pre ++ [Field a])))
             | (pre, Field a : next : _) <- zip (inits steps) (tails steps), isIndex next ]
         _ -> False
 
-    -- Finds the unchanged variable @v@ whose object contains the subobject
-    -- addressed by @e@, following single-assignment locals.
+    -- Find the unchanged variable @v@ containing the subobject addressed by @e@
+    -- through single-assignment locals.
     pointsUnder fn e = case stripped e of
         Fix (UnaryExpr C.UopAddress x) -> do
             Path v steps <- readPathOf x
@@ -156,8 +152,8 @@ ownerBreaks env kept onces seen fns stores counted = Map.fromListWith (++)
         IndexAt{} -> True
         _         -> False
 
-    -- Infers @((struct, objField), owner)@ from the object's storage path and
-    -- the holder path at a creation or release site.
+    -- Infer @((struct, objField), owner)@ from the object storage path and
+    -- holder path at creation or release.
     ownerOf fn place holder extra = do
         (r, pre, f) <- keptIn place
         st <- structAt fn (Path r pre)
@@ -177,13 +173,19 @@ ownerBreaks env kept onces seen fns stores counted = Map.fromListWith (++)
                     Just ((st, f), Parent parent g)
             _ -> Nothing
 
-    -- Plain assignments @path = var@ in @fn@ where @var@ is never modified.
+    -- Plain assignments @path = var@ in @fn@ where @var@ is never modified and
+    -- every assignment to @path@ in @fn@ stores the same @var@.
     variableStores fn =
         [ (p, v)
-        | Fix (AssignExpr lhs C.AopEq rhs) <- subnodes (fnBody fn)
-        , Just p <- [readPathOf lhs]
-        , Just v <- [variable fn rhs]
+        | (p, Just v) <- assigned
+        , all ((== Just v) . snd) [ a | a@(p', _) <- assigned, p' == p ]
         ]
+      where
+        assigned =
+            [ (p, variable fn rhs)
+            | Fix (AssignExpr lhs _ rhs) <- subnodes (fnBody fn)
+            , Just p <- [readPathOf lhs]
+            ]
 
     paramAt name decides = do
         fn <- Map.lookup name byName
@@ -199,17 +201,19 @@ ownerBreaks env kept onces seen fns stores counted = Map.fromListWith (++)
         _                                -> []
 
     sites cn madeFor droppedFrom =
-        [ (fnName fn, call, shown x, NotCounted)
+        [ (Just (fnName fn), call, shown x, NotCounted)
         | (fn, call, x, Nothing) <- releases ]
-        ++ [ (fnName fn, call, shown call, NotCounted)
+        ++ [ (Just (fnName fn), call, shown x, OtherHolder)
+           | (fn, call, x, Just (key, owner)) <- releases
+           , Map.lookup key owners /= Just owner ]
+        ++ [ (Just (fnName fn), call, shown call, NotCounted)
            | (fn, call, _) <- callsOf (cnMaker cn)
            , call `notElem` [ c | (_, _, c, _, _) <- adds ] ]
-        ++ [ (fnName fn, n, shown lhs, how)
+        ++ [ (mFn, n, shown lhs, how)
            | (key, owner) <- Map.toList owners
-           , (fn, n, lhs, how) <- storeBreaks key owner ]
-        ++ [ (fnName fn, n, shown lhs, MayMove)
-           | (_, Parent{}) <- Map.toList owners
-           , st <- Set.toList (Set.fromList [ st | ((st, _), Parent{}) <- Map.toList owners ])
+           , (mFn, n, lhs, how) <- storeBreaks key owner ]
+        ++ [ (Just (fnName fn), n, shown lhs, MayMove)
+           | st <- Set.toList (structsAround env (Set.fromList [ st | ((st, _), Parent{}) <- Map.toList owners ]))
            , (fn, n, lhs) <- moves st ]
       where
         usedAsValue = not (seen (cnMaker cn) && seen (cnReleaser cn))
@@ -233,14 +237,22 @@ ownerBreaks env kept onces seen fns stores counted = Map.fromListWith (++)
                     holder <- lookup madeFor (zip [0 ..] args)
                     ownerOf fn place (readPathOf (stripped holder)) (variableStores fn)
             ]
-        -- Maps each object-holding field to its 'Owner', inferred from release
-        -- sites.
-        owners = Map.fromList [ o | (_, _, _, Just o) <- releases ]
+        -- Map object fields to an 'Owner' inferred from release sites. If
+        -- releases disagree, use the creation owner and report conflicting
+        -- releases.
+        owners = Map.mapMaybeWithKey pick (Map.fromListWith Set.union [ (key, Set.singleton o) | (_, _, _, Just (key, o)) <- releases ])
+          where
+            pick key os = case Set.toList os of
+                [o] -> Just o
+                _   -> case Set.toList (Set.fromList [ o | (_, _, _, _, Just (key', o)) <- adds, key' == key ]) of
+                    [o] | Set.member o os -> Just o
+                    _                     -> Nothing
         -- Reports non-zero stores to an owned field that are not matching
-        -- maker calls (or 'onceFields' array allocations), plus address-taking
-        -- (@&@).
+        -- maker calls (or 'onceFields' array allocations), address-taking
+        -- (@&@), and non-zero initialisers not already covered by an
+        -- assignment store.
         storeBreaks key owner =
-            [ (fn, n, lhs, how)
+            [ (Just (fnName fn), n, lhs, how)
             | fn <- fns
             , n@(Fix (AssignExpr lhs _ rhs)) <- subnodes (fnBody fn)
             , Just place <- [readPathOf lhs]
@@ -255,11 +267,15 @@ ownerBreaks env kept onces seen fns stores counted = Map.fromListWith (++)
                     _ | fmap ctPointers (typeAt fn place) /= Just 1, Set.member key onces -> Nothing
                     _                                    -> Just NotCounted]
             ]
-            ++ [ (fn, n, x, NotCounted)
+            ++ [ (Just (fnName fn), n, x, NotCounted)
                | fn <- fns
                , n@(Fix (UnaryExpr C.UopAddress x)) <- subnodes (fnBody fn)
                , Just (r, pre, f) <- [readPathOf x >>= keptIn]
                , fmap (\st -> (st, f)) (structAt fn (Path r pre)) == Just key
+               ]
+            ++ [ (mFn, val, val, NotCounted)
+               | (mFn, val) <- Map.findWithDefault [] key (stInitialised stores)
+               , val `notElem` [ rhs | (fn', _, rhs) <- Map.findWithDefault [] key (stByField stores), Just (fnName fn') == mFn ]
                ]
         -- Whole-struct assignments to @st@ not proved to share the same parent
         -- holder, plus byte-copy calls targeting @st@.
@@ -279,9 +295,9 @@ ownerBreaks env kept onces seen fns stores counted = Map.fromListWith (++)
                , Just to <- [lookup i (zip [0 ..] args)]
                , (typeOfExpr env (fnTypes fn) (stripped to) >>= \t -> pathStep env t Deref >>= structName env) == Just st
                ]
-        -- Checks that @lhs@ and @rhs@ lie under the same parent object (either
-        -- the same variable, or two parameters whose call sites all pass
-        -- pointers under a common object).
+        -- Check that @lhs@ and @rhs@ share a parent object: either the same
+        -- variable or two parameters that always receive pointers under a
+        -- common object.
         sameHolder fn lhs rhs = case (holderOf fn lhs, holderOf fn rhs) of
             (Just (Left a), Just (Left b)) -> a == b
             (Just (Right p), Just (Right q)) ->

@@ -116,9 +116,9 @@ solveCollectedWith world prog (Collected registry st) =
         resSolved = case conflicts of
             (ps, _):_ -> Left ps
             []        -> Right finalRefs
-        -- One line can trigger conflicts through several constraints (e.g., a
-        -- cast and its enclosing assignment); report each conflicting node
-        -- pair at most once per line.
+        -- A line can trigger conflicts through several constraints such as a
+        -- cast and enclosing assignment. Report a conflicting node pair only
+        -- once per line.
         conflictKey ps = (psFile ps, fmap (\(L (C.AlexPn _ line _) _ _) -> line) (psOrigin ps), psNodeL ps, psNodeR ps)
         fromCast (_, root) = Set.member (psNodeL root, psNodeR root) (tsCasts st)
         solverErrs = [ solverStateToErrorInfo (tsNodes st) finalRefs (fromCast c) (fst c) | c <- nubOrdOn (conflictKey . fst) conflicts ]
@@ -150,9 +150,8 @@ solverStateToErrorInfo nodes refs cast ps =
         , "NodeR:" <+> ppNode nodes refs (psDepthR ps) 4 (psNodeR ps)
         ]
 
--- | Format a node's type for diagnostics, substituting variables with their
--- solved bindings and truncating at the given depth limit to handle recursive
--- types.
+-- | Format a node type for diagnostics. Substitute solved variable bindings and
+-- truncate at the depth limit to handle recursive types.
 ppNode :: Map Word32 (AnyRigidNodeF TemplateId Word32) -> MappingRefinements -> Int -> Int -> Word32 -> Doc AnsiStyle
 ppNode nodes refs varDepth = go
   where
@@ -497,8 +496,8 @@ collectRefinementsCimpleDecl reg ctx loc = \case
 linkArgument :: Maybe (Lexeme Text) -> PathContext -> Word32 -> Word32 -> State TranslatorState ()
 linkArgument loc ctx paramId argId = modify (addConstraintCoerced loc ctx argId paramId)
 
--- | Collect a function definition: register its signature, bind its
--- parameters, and collect its body with the return type in scope.
+-- | Collect a function definition: register the signature, bind parameters and
+-- collect the body with the return type in scope.
 collectFunction :: PathContext -> Maybe (Lexeme Text) -> Node (Lexeme Text) -> State TranslatorState () -> State TranslatorState (Maybe Word32)
 collectFunction ctx loc proto collectBody = do
     st <- get
@@ -536,8 +535,8 @@ collectFunction ctx loc proto collectBody = do
             zipWithM_ (\pId pDecl -> case pDecl of
                 Fix (C.VarDecl _ pName _) -> do
                     st' <- get
-                    -- Pass the full VarDecl (matching the signature), since an
-                    -- array parameter's dimensions live on the declarator.
+                    -- Pass the full VarDecl to match the signature, because
+                    -- array parameter dimensions live on the declarator.
                     let pTyInfo = nodeToTypeInfo (tsTypeSystem st') pDecl
                     pNid <- translateType pTyInfo
                     pNid' <- refreshInstance loc pNid
@@ -607,8 +606,8 @@ collectRefinementsCimpleExpr reg ctx loc = \case
                 (C.UopDecr, Just nid) | not (isNumeric mNode) && isReference mNode -> Just <$> degradeToPointer nid
                 (C.UopIncr, _) -> return mId
                 (C.UopDecr, _) -> return mId
-                -- In C, a function designator already decays to a function
-                -- pointer, so &f has the same type as f.
+                -- In C, a function designator decays to a function pointer.
+                -- Therefore &f and f have the same type.
                 (C.UopAddress, Just nid) | Fix (CimpleNode (C.VarExpr l)) <- e, isFunctionName (C.lexemeText l) -> return (Just nid)
                 (C.UopAddress, Just nid) -> do
                     st <- get
@@ -1117,7 +1116,7 @@ memberOf reg inst viaPointer nid fieldName = do
                                         Just actualId          -> return (Just actualId)
                                         Nothing | isRefinable tid -> skolem tid
                                         Nothing                -> return Nothing
-                                    -- The same field of the same instance always has the same type.
+                                    -- A field on a given instance always has a single type.
                                     key = (inst, tyName, if viaPointer then [] else params, fieldName)
                                 resId <- cached tsMemberTypes (\m s -> s { tsMemberTypes = m }) key $ do
                                     modify $ \s -> s { tsSubstCache = Map.empty }
@@ -1156,10 +1155,9 @@ cached getCache setCache key make = do
             modify $ \s -> setCache (Map.insert key nid (getCache s)) s
             return nid
 
--- | Record self-referential struct callback calls such as @p->cb(p->userdata)@
--- where a struct passes one of its own fields to its own callback field. Every
--- instance of the struct must satisfy the call, so it is replayed on all
--- instances in 'applyStructCalls' after collection.
+-- | Record struct self-callback calls like @p->cb(p->userdata)@ where a field
+-- is passed to a callback field on the same struct. Replay the call on all
+-- struct instances in 'applyStructCalls' after collection.
 recordStructCalls :: Registry Word32 -> PathContext -> Node (Lexeme Text) -> [Node (Lexeme Text)] -> State TranslatorState ()
 recordStructCalls reg ctx func args = case accessOf func of
     Just (base, f) | Just basePath <- matchObjPath base -> do

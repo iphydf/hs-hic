@@ -236,9 +236,9 @@ spec = do
 
     describe "Order Independence" $ do
         it "binds a variable to the better of what it meets, whichever it meets first" $ do
-            -- Nodes 5 and 6 both represent variable T; nodes 3 and 7 are both
-            -- int32. Meeting (5, 7) first binds T to 7, and meeting (6, 3)
-            -- replaces it with the canonical lower-ID node 3.
+            -- Nodes 5 and 6 represent variable T; nodes 3 and 7 are int32.
+            -- Meeting (5, 7) binds T to 7. Meeting (6, 3) replaces 7 with
+            -- canonical lower-ID node 3.
             let tid = TIdParam PLocal 9 Nothing
                 var = AnyRigidNodeF (RObject (VVar tid Nothing) (Quals False False))
                 nodes = Map.union baseNodes (Map.fromList [(5, var), (6, var), (7, AnyRigidNodeF (RObject (VBuiltin S32Ty) (Quals False False)))])
@@ -274,8 +274,8 @@ spec = do
             subtype l r = CSubtype l r PMeet emptyContext emptyPathCtx 0 0 Nothing ""
 
         it "terminates when two of them meet a third through a variable" $ do
-            -- Node 9 binds to 14 first; nodes 10 and 12 then both bind 14's
-            -- opaque target, which must not oscillate between their targets.
+            -- Node 9 binds to 14 first. Nodes 10 and 12 then bind the opaque
+            -- target of 14 without oscillating between targets.
             within 1000000 $
                 solve emptyReg nodes [subtype 9 14, subtype 10 9, subtype 12 9] terminals
                     `shouldSatisfy` isRight

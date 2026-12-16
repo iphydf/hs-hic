@@ -77,8 +77,8 @@ data CFGNode l a = CFGNode
     , cfgInFacts  :: a -- ^ The data flow facts at the entry of this node.
     , cfgOutFacts :: a -- ^ The data flow facts at the exit of this node.
     , cfgSteps    :: [a]
-      -- ^ Data flow facts after each statement in this block, recorded from
-      -- the solver's final evaluation of the node.
+      -- ^ Post-statement data flow facts in this block from the final solver
+      -- evaluation.
     }
     deriving (Show)
 
@@ -120,20 +120,19 @@ class (Eq a, Show a, Monad m, Ord callCtx) => DataFlow m (c :: Type -> Type) l a
     -- termination. Defaults to returning the new facts unchanged.
     widen :: c l -> a -> a -> m a
     widen _ _ new = return new
-    -- | Widening operator at a loop header, given the loop's statements and
-    -- its single-iteration paths. Facts unmodified by the loop need not be
-    -- widened here, since they can only change due to an enclosing loop.
-    -- Defaults to 'widen'.
+    -- | Loop-header widening operator accepting loop statements and
+    -- single-iteration paths. Facts unchanged by the loop need no widening here
+    -- because only an enclosing loop can alter them. Defaults to 'widen'.
     widenLoop :: c l -> [C.Node (C.Lexeme l)] -> [[C.Node (C.Lexeme l)]] -> a -> a -> m a
     widenLoop ctx _ _ = widen ctx
     -- | Refine loop-header facts using structural invariants derived from the
-    -- loop's single-iteration paths (each a sequence of statements in order)
-    -- and the facts entering from before the loop. Receives an empty path list
-    -- when the loop contains a nested loop or exceeds the path limit. Applied
-    -- to the path list once per loop header so path-only analysis can be
-    -- shared across iterations.
-    atLoopHead :: c l -> [[C.Node (C.Lexeme l)]] -> a -> a -> m a
-    atLoopHead _ _ _ = return
+    -- loop's single-iteration paths (each a sequence of statements in order),
+    -- the facts entering from before the loop, and the facts returning along
+    -- back-edges. Receives an empty path list when the loop contains a nested
+    -- loop or exceeds the path limit. Applied to the path list once per loop
+    -- header so path-only analysis can be shared across iterations.
+    atLoopHead :: c l -> [[C.Node (C.Lexeme l)]] -> a -> a -> a -> m a
+    atLoopHead _ _ _ _ = return
 
 -- | A generic fixpoint solver for forward data flow analysis. This function
 -- iteratively applies the transfer function to each node in the CFG until
@@ -157,8 +156,7 @@ fixpoint ctx funcName (cfg :: CFG l a) =
         -- Each pass remains sound while recovering precision lost to widening.
         descents = 2 :: Int
 
-        (heads, order) = loopHeads cfg
-        bodies = loopBodies cfg
+        (heads, order, bodies) = loopStructure cfg
         loopStmts h = concatMap cfgStmts (mapMaybe (`Map.lookup` cfg) (Set.toList (Map.findWithDefault Set.empty h bodies)))
         -- Pre-apply 'atLoopHead' once per loop header so instances can share
         -- path-only analysis across iterations.
@@ -181,7 +179,7 @@ fixpoint ctx funcName (cfg :: CFG l a) =
             preds | Set.member h heads, (back@(_:_), entry@(_:_)) <- partition ((`Set.member` body) . cfgNodeId) preds -> do
                 before <- joinAll (joinLoop ctx) entry
                 round' <- joinAll (joinLoop ctx) back
-                joinLoopHead ctx (loopStmts h) before round' >>= maybe return ($ before) (Map.lookup h atHeads)
+                joinLoopHead ctx (loopStmts h) before round' >>= maybe return (\f -> f before round') (Map.lookup h atHeads)
             preds -> joinAll (if Set.member h heads then joinLoop ctx else join ctx) preds
           where
             h = cfgNodeId node
@@ -245,38 +243,30 @@ fixpoint ctx funcName (cfg :: CFG l a) =
             return (Map.insert nodeId node { cfgInFacts = inFacts', cfgOutFacts = outFacts', cfgSteps = reverse steps } cfg', Set.union work blockWork)
 
 -- | Identify loop headers (targets of DFS back-edges, which are the only
--- blocks widened) and compute a reverse postorder of all CFG nodes via DFS
--- from the entry block (and any remaining unreachable blocks).
-loopHeads :: CFG l a -> (Set Int, [Int])
-loopHeads cfg =
-    let (_, heads, post) = foldl' (visit Set.empty) (Set.empty, Set.empty, []) (Map.keys cfg)
-    in (heads, post)
+-- blocks widened), compute a reverse postorder of all CFG nodes, and map each
+-- loop header to its natural loop body (the header plus all blocks that can
+-- reach a back-edge source without passing through the header).
+--
+-- Successors are traversed in reverse order so that when a loop header lists
+-- @[body, exit]@, the exit subtree is finished first and the loop body lands
+-- earlier in reverse postorder; the worklist then converges each loop before
+-- visiting blocks after it.
+loopStructure :: CFG l a -> (Set Int, [Int], Map Int (Set Int))
+loopStructure cfg =
+    let (_, backEdges, post) = foldl' (visit Set.empty) (Set.empty, [], []) (Map.keys cfg)
+        heads = Set.fromList (map snd backEdges)
+        bodies = Map.fromListWith Set.union [ (h, body h src) | (src, h) <- backEdges ]
+    in (heads, post, bodies)
   where
-    visit onPath (seen, heads, post) n
-        | Set.member n seen = (seen, heads, post)
+    visit onPath (seen, es, post) n
+        | Set.member n seen = (seen, es, post)
         | otherwise =
             let onPath' = Set.insert n onPath
-                step acc@(seen', heads', post') s
-                    | Set.member s onPath' = (seen', Set.insert s heads', post')
+                step acc@(seen', es', post') s
+                    | Set.member s onPath' = (seen', (n, s) : es', post')
                     | otherwise = visit onPath' acc s
-                (seen'', heads'', post'') = foldl' step (Set.insert n seen, heads, post) (maybe [] cfgSuccs (Map.lookup n cfg))
-            in (seen'', heads'', n : post'')
-
--- | Map each loop header to its natural loop body: the header together with
--- all blocks that can reach a back-edge source without passing through the
--- header.
-loopBodies :: CFG l a -> Map Int (Set Int)
-loopBodies cfg = Map.fromListWith Set.union [ (h, body h src) | (src, h) <- backEdges ]
-  where
-    backEdges = let (_, es) = foldl' (visit Set.empty) (Set.empty, []) (Map.keys cfg) in es
-    visit onPath (seen, es) n
-        | Set.member n seen = (seen, es)
-        | otherwise =
-            let onPath' = Set.insert n onPath
-                step acc@(seen', es') s
-                    | Set.member s onPath' = (seen', (n, s) : es')
-                    | otherwise = visit onPath' acc s
-            in foldl' step (Set.insert n seen, es) (maybe [] cfgSuccs (Map.lookup n cfg))
+                (seen'', es'', post'') = foldl' step (Set.insert n seen, es, post) (reverse (maybe [] cfgSuccs (Map.lookup n cfg)))
+            in (seen'', es'', n : post'')
     body h src = go (Set.fromList [h, src]) [src]
       where
         go acc [] = acc

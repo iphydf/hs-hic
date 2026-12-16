@@ -144,13 +144,12 @@ wrapVar v = v <> "#wrapped"
 nullVar :: Text -> Text
 nullVar p = p <> "#null"
 
--- | Synthetic variable capturing a location's value at function entry
--- ('madeChanges').
+-- | Synthetic variable for a location value at function entry ('madeChanges').
 entryVar :: Text -> Text
 entryVar n = n <> "#entry"
 
--- | Synthetic variable capturing a location's value immediately before a call
--- that summarises its delta ('envMadeChanges').
+-- | Synthetic variable for a location value right before a call that summarises
+-- the delta ('envMadeChanges').
 beforeVar :: Text -> Text
 beforeVar n = n <> "#before"
 
@@ -169,10 +168,9 @@ noneOf z = case T.breakOnEnd "=" z of
 isOffsetVar :: Text -> Bool
 isOffsetVar = T.isSuffixOf "@"
 
--- | Facts known at a program point, paired with lazily computed query indices
--- ('Derived'). Constructors are kept private so updates always go through
--- 'fromKnown' (or preserve 'Derived' only when its inputs are unchanged),
--- keeping the cache consistent with 'Known'.
+-- | Facts known at a program point with lazy query indices ('Derived').
+-- Constructors remain private. Updates use 'fromKnown' or reuse 'Derived' only
+-- when inputs match to maintain consistency with 'Known'.
 data Facts
     = Unreached
     | Reached Known ~Derived
@@ -301,8 +299,8 @@ lowerLin facts = \l -> case lows l of
   where
     lows = lowerBounds facts
 
--- | Like 'lowerLin', but caps the result at @most@ and short-circuits once any
--- candidate bound reaches @most@.
+-- | Like 'lowerLin', but limit the result to @most@ and stop if a bound meets
+-- @most@.
 lowerLinUpTo :: Facts -> Integer -> Lin -> Maybe Integer
 lowerLinUpTo facts = \most l -> case lows l of
     []                          -> Nothing
@@ -421,10 +419,10 @@ boundsIn allowed facts@Facts{} target =
             rest = List.sortOn (\a -> (abs (linConst a), maybe (1 :: Int, 0) (\hi -> (0, hi)) (up a))) (filter (`notElem` least) ls)
         in least ++ filter (not . Map.null . linVars) rest ++ filter (Map.null . linVars) rest
 
--- | Tighter lower bound than 'lowerLin': tries raising the bound up to
--- @mostRaised@ (2) steps using 'provedNonNegative' (starting at 0 if
--- 'lowerLin' returns 'Nothing'). Used for function postconditions whose lower
--- bound depends on eliminating local variables.
+-- | Compute a tighter lower bound than 'lowerLin' by raising the bound up to
+-- @mostRaised@ (2) steps with 'provedNonNegative' (start at 0 if 'lowerLin'
+-- returns 'Nothing'). Use this for postconditions that eliminate local
+-- variables.
 provedLower :: Facts -> Lin -> Maybe Integer
 provedLower facts l = raise (1 :: Int) (lowerLin facts l)
   where
@@ -472,10 +470,10 @@ system noMost facts@Facts{} start = sums ++ concatMap bounds (Set.toList vars)
     bounds v = case Map.findWithDefault unknownRange v (fInts facts) of
         Range lo hi -> [ linVar v `linMinus` linConstant b | Just b <- [lo] ] ++ [ linConstant b `linMinus` linVar v | not (noMost v), Just b <- [hi] ]
 
--- | Project a system of inequalities @l >= 0@ onto variables satisfying @keep@
--- via Fourier-Motzkin elimination (minimum-product variable order). Returns
--- 'Nothing' if a contradiction is derived. Excess inequalities beyond
--- @maxSums@ are dropped, which is sound because it only weakens the system.
+-- | Project inequalities @l >= 0@ onto variables matching @keep@ via
+-- Fourier-Motzkin elimination in minimum-product order. Return 'Nothing' on
+-- contradiction. Drop inequalities beyond @maxSums@; this is sound because
+-- dropping constraints only weakens the system.
 eliminated :: (Text -> Bool) -> [Lin] -> Maybe [Lin]
 eliminated keep = go . tidy
   where
@@ -569,8 +567,8 @@ joinFacts hints a b =
             , g <- Map.singleton v (-1) : [ g' | g' <- Set.toList sums, Map.lookup v g' == Just (-1), Map.notMember z g' ]
             ]
         sums = Map.keysSet (fIneqs a) <> Map.keysSet (fIneqs b) <> made a <> made b <> renamed a <> renamed b
-        -- Cap each side's lower-bound search at the bound already known on the
-        -- other side.
+        -- Limit the lower-bound search to the bound already known on the other
+        -- side.
         ineqs = Map.fromList
             [ (g, min x y)
             | g <- Set.toList (sums <> lifted a b <> lifted b a)
@@ -664,8 +662,7 @@ joinLoopFacts hints guesses a b = case joinFacts hints a b of
 joinPointer :: (Text -> [Lin]) -> Facts -> Facts -> Facts -> (Text, (Pointer, Pointer)) -> Facts
 joinPointer hints a b acc (p, (pa, pb))
     | pa == pb = withPointers (Map.insert p pa) acc
-    -- Strided sizes (both strided with the same stride at offset 0, or one
-    -- strided at offset 0 joined with @NullPointer@).
+    -- Join strided sizes with equal stride at offset 0 or with @NullPointer@.
     | strided (ptBase pa) || strided (ptBase pb) =
         let fromStart facts = atStart facts (linVar (offsetVar p))
             least s x y = case [ c | c <- hints p ++ [x, y], atLeast a x c, atLeast b y c ] of
@@ -704,7 +701,7 @@ joinPointer hints a b acc (p, (pa, pb))
                 | Map.null xs, Map.null ys, m /= n =
                     [ linVar v | (v, r) <- Map.toList (fInts a), r == exactly m, Map.lookup v (fInts b) == Just (exactly n) ]
                 | otherwise = []
-            -- A re-based size cannot reference the pointer's own old offset.
+            -- A re-based size cannot reference the old pointer offset.
             movable = not . linMentions (offsetVar p)
             kept facts l = if movable l then Just (Size l) else elements <$> lowerLin facts l
         in case base of
@@ -763,8 +760,8 @@ widenFactsKeeping keep old@Facts{} new@Facts{} = fromKnown Known
   where
     bound (Range olo ohi) (Range nlo nhi) =
         Range (if nlo == olo then nlo else Nothing) (if nhi == ohi then nhi else Nothing)
-    -- Keep a pointer whose base size is stable (ignoring fresh @#joined@
-    -- origins) or when one side is @NullPointer@.
+    -- Retain a pointer with a stable base size (ignoring new @#joined@ origins)
+    -- or when either side is @NullPointer@.
     pointer o n
         | ptBase o == ptBase n = Just n
         | ptBase o == NullPointer = Just n
@@ -805,8 +802,8 @@ forgetInt v facts
             moved = fromKnown Known
                 { kPointers = Map.mapMaybe (\pt -> case ptBase pt of
                                           Size l | linMentions v l -> Just pt { ptBase = Size (put l) }
-                                          -- Drop strided sizes whose stride
-                                          -- variable is being forgotten.
+                                          -- Remove strided sizes when
+                                          -- forgetting the stride variable.
                                           Strided s _ | s == v -> Nothing
                                           Strided s l | linMentions v l -> Just pt { ptBase = Strided s (put l) }
                                           _ -> Just pt) (fPointers facts)
@@ -908,7 +905,7 @@ setRange _ _ Unreached = Unreached
 setRange v r (Reached k d)
     -- Contradictory interval makes the program point unreachable.
     | isEmptyRange r = Unreached
-    -- Reuse 'Derived' unless @v@'s exact singleton value changed.
+    -- Reuse 'Derived' unless the singleton value of @v@ changed.
     | value (Map.lookup v (kInts k)) == value (Just r) = Reached k' d
     | otherwise = fromKnown k'
   where
@@ -921,7 +918,7 @@ setRange v r (Reached k d)
 setLinear :: Text -> Maybe (Text, Integer) -> Facts -> Facts
 setLinear _ _ Unreached = Unreached
 setLinear v rel facts = case rel of
-    -- Flatten chains so @v@ points directly to @w@'s root in one step.
+    -- Flatten chains so @v@ points directly to the root of @w@.
     Just (w, c) | w /= v -> case Map.lookup w (fLinear facts) of
         Just (u, d) | u /= v -> withKnown (\k -> k { kLinear = Map.insert v (u, c + d) (kLinear k) }) facts
         _                    -> withKnown (\k -> k { kLinear = Map.insert v (w, c) (kLinear k) }) facts
@@ -1024,7 +1021,7 @@ moveInt v e facts = case Map.findWithDefault unknownRange v (fInts facts) of
         Just k  -> l `linMinus` linScale k e
         Nothing -> l
     substSize (Size l) = Just (Size (subst l))
-    -- Drop strided sizes if their stride variable changed.
+    -- Remove strided sizes when the stride variable changes.
     substSize (Strided s l)
         | s == v    = Nothing
         | otherwise = Just (Strided s (subst l))

@@ -6,8 +6,7 @@ last_revision: 2026-12-02
 state: DRAFT
 ---
 
-Values stored with callbacks, and the table slots of callbacks, as facts for
-hic.
+Propagates stored callback arguments and dispatch table slots as facts in hic.
 
 # Objective
 
@@ -21,12 +20,12 @@ reports every use.
 
 ## Goals
 
--   A callback gets the values stored with it, as far as hic sees every
-    store. Nothing else is taken on trust.
--   We keep values from different registrations apart when merging them
-    loses information, such as a socket type and the index that goes with
-    it.
--   A callback in a table is only called at the slots it was put in.
+-   Propagate stored values to callbacks when hic sees every store to those
+    fields. Trust nothing else.
+-   Separate values from distinct registrations when merging loses precision
+    (for example, a socket type paired with its index).
+-   Restrict table-dispatched callbacks to the slots where they were
+    registered.
 
 ## Non-goals
 
@@ -38,11 +37,11 @@ reports every use.
 
 # Background
 
-hic gives a function called through a pointer the values that every call
-through the pointer's type passes (`envThrough`, `envGiven`). The event loop
-calls `watch->handler(watch->obj, watch->key, events)`, so the key can be any
-`uint32_t`, and `handle_tcp_server_event` in `TCP_server.c` can't index its
-queues with it.
+For indirect calls, hic only propagates values passed by every call through
+that pointer type (`envThrough`, `envGiven`). Because the event loop invokes
+`watch->handler(watch->obj, watch->key, events)`, `key` can be any
+`uint32_t`. `handle_tcp_server_event` in `TCP_server.c` therefore cannot
+prove queue indices safe.
 
 The TCP server packs the socket type and a queue index into the key
 (`tcp_socket_key`), and the handler decodes both. This leads to the following
@@ -54,8 +53,8 @@ reports in the tree:
     machine, which holds for the types the server registers.
 -   `TCP_server.c` 1316 (2): the listening socket index, below a count that
     is only set when the server is created.
--   `TCP_server.c` 1182: the index of a confirmed connection, below a count
-    that only grows while the watch exists.
+-   `TCP_server.c` 1182: confirmed connection index bounded by a count that
+    never shrinks while the watch exists.
 
 The handler in slot `NET_PACKET_CRYPTO` of `packethandlers` asserts
 `data[0] == NET_PACKET_CRYPTO`. In `network.c` 306, the call goes through
@@ -72,21 +71,20 @@ for hic to keep facts apart by the value of a small variable like the type.
     the objects of that struct may hold.
 -   Precision per callback: values stored with one handler say nothing about
     another handler of the same type.
--   Cost: toxcore has a few registrations per callback (the TCP server has
-    four kinds of socket). Keeping them apart costs about one more analysis
-    of the callback per kind, not per call.
+-   Cost: toxcore registers few callbacks per handler (four socket types in
+    the TCP server). We analyse the callback per socket type instead of per
+    call site.
 
 # Design Ideas
 
 ## 1. Stored together
 
-A struct with a function pointer field and other fields stored next to it
-forms a registration. A function that stores its parameters into these
-fields of one object, like `ev_add` with `handler`, `obj` and `key`, gets a
-summary mapping each field to the parameter stored in it. Every call to it
-with a known function `g` as the handler records the other arguments as
-stored with `g`, in the terms of the caller: a range, or a sum like
-`(type << 24) | index`.
+A struct pairing a function pointer field with adjacent data fields forms a
+registration. If a setter stores parameters into these fields on one object
+(like `ev_add` storing `handler`, `obj`, and `key`), hic summarises the
+field-to-parameter mapping. Each call passing a known handler `g` records
+the sibling arguments for `g` in caller terms (such as a range or
+`(type << 24) | index`).
 
 A store of the other fields alone, like `watch->key = key` in `ev_mod`,
 counts for every function stored in the handler field of that struct
@@ -94,11 +92,10 @@ anywhere. An object of the struct filled in any other way (`memcpy`, raw
 bytes) makes the registrations of the struct unknown, the same way fields
 given bytes are unknown today.
 
-Code hic doesn't see may call a function that stores a callback, like
-`networking_registerhandler` from the bootstrap daemon. That code can only
-store functions it can name, and a function type with such a function is
-one hic already takes nothing of at calls through it. For the functions hic
-does check through a pointer, every store is seen.
+Unseen code can call callback setters like `networking_registerhandler` from
+the bootstrap daemon. External code can only pass visible functions, and hic
+already assumes nothing about indirect calls for those function types. For
+internal callbacks checked by hic, every store is visible.
 
 ## 2. Called with the stored values
 
@@ -110,44 +107,37 @@ callers pass: the registrations stand in for calls hic can't see.
 
 ## 3. Alternatives kept apart
 
-The values a function gets from different registrations stay a list of
-alternatives as long as there are few (four or fewer). Each alternative is a
-set of facts about the parameters. hic analyses the function once per
-alternative, and reports a fault if any alternative has it. Merging the TCP
-server keys into one range loses the queue each index belongs to. Kept
-apart, `type = key >> 24` is a constant in each alternative, and the index
-has the range of that queue.
+When a function has at most four registrations, hic tracks them as separate
+alternatives. Each alternative stores parameter facts. We analyse the
+function once per alternative and report any fault found. Merging TCP server
+keys into one range loses which queue an index targets. Separating them
+makes `type = key >> 24` constant per alternative and bounds each index to
+its queue.
 
 With more than four alternatives, hic merges them like today.
 
-The alternatives also have to follow the values into the functions the
-callback calls. The TCP handler passes the type and the index on to
-`read_tcp_connection`, a static function, which merges the values from all
-its callers again. `do_incoming` and `do_unconfirmed` sit behind it. So a
-static function called with values from an alternative gets one analysis per
-calling context too, planned ahead from the call graph, with at most four
-per function.
+Alternatives must also propagate into callees. The TCP handler passes `type`
+and `index` to the static function `read_tcp_connection`, which would
+otherwise merge values from all callers before calling `do_incoming` and
+`do_unconfirmed`. Static functions called with alternative values therefore
+receive up to four per-context analyses planned from the call graph.
 
-hic plans the copies once it knows the registrations:
+After collecting registrations, hic plans function copies:
 
--   A callback gets one copy per place that stores values with it: each call
-    storing it with values, each call storing values alone, and each store
-    of a value field in a function body. Two to four places give copies.
-    In a copy, the values of that place are what the callback is given. A
-    field that place doesn't store has the values of all places.
--   A static function called by name from a copy, with an argument made
-    from the parameters given those values (directly or through locals
-    initialised from them), gets one copy per such call in each copy of the
-    caller, if that makes four or fewer. The functions these copies call
-    get their values merged, as today. For the TCP server this is enough:
-    `do_incoming` is only called from the copy of `read_tcp_connection` for
-    incoming sockets, where the index is below 256.
--   A function with copies doesn't report or pass values to the functions
-    it calls: the copies do both. The summary of the function stays for the
-    callers. A copy reports at the same places, and hic reports each place
-    once.
+-   A callback receives one copy per registration site (calls storing the
+    handler with values, calls storing values alone, or direct field
+    stores) when there are two to four sites. Each copy uses that site's
+    values for written fields and merged values for other fields.
+-   A static function called directly from a copy with arguments derived
+    from those parameters receives one copy per caller copy, up to four
+    total. Callees beyond that depth receive merged values. For the TCP
+    server this suffices: `do_incoming` is only called from the incoming
+    copy of `read_tcp_connection`, where the index is below 256.
+-   If a function has copies, those copies emit diagnostics and propagate
+    facts to callees, while the base function provides the summary for
+    callers. We deduplicate identical diagnostics by source location.
 
-The copies cost one analysis each, and only exist where there are few.
+Each copy costs one extra analysis and we cap copies at four.
 
 ## 4. Slots
 
@@ -158,11 +148,11 @@ A table of structs with a function field, filled with
 narrowed to the slots of that function. The assert on `data[0]` then holds
 where `x` is `data[0]`.
 
-The slots are kept per struct of the table, because a function value stored
-without a name (a parameter passed on) may be at any slot of its own table,
-not of every table. The call often goes through a local pointer to the
-element (`handler = &net->packethandlers[data[0]]`). hic keeps the value of
-the index where the pointer is made, for as long as nothing changes it.
+We track slots per table struct, because an unnamed function pointer
+parameter can occupy any slot in its own table without polluting other
+tables. Calls often use a local element pointer
+(`handler = &net->packethandlers[data[0]]`). hic records the index when
+creating that pointer until the index or pointer changes.
 
 ## 5. Bounded by the object stored with them
 
@@ -172,17 +162,16 @@ the index `i` in the key, where `i` is below `num_listening_socks` of the
 server it stores as the object. The handler indexes `listening_socks`, which
 has that many sockets, with the index from the key.
 
-At a call that stores a callback, hic keeps the sums the facts there know
-between the values stored and the fields of the object stored. At a call
-through the object, each function the callback may be gets these sums over
-the parameters, as a static function gets sums from the calls to it
-(`envGivenSums`). A sum holds there if every place storing the values in
-it knows it. For a copy (step 3), that is the place of the copy and the
-places the plan doesn't know. A place storing other fields of the watch,
-like its index in the backend, doesn't count.
+At callback registration calls, hic records known linear sums relating
+stored values to fields of the stored object. At indirect calls through
+that object, candidate callbacks receive these sums over their parameters
+just like static callees (`envGivenSums`). We apply a sum only if every store
+site for those fields satisfies it. For a copy (step 3), this covers the
+copy's site plus any unplanned sites. Stores to unrelated watch fields
+(like the backend index) are ignored.
 
-A sum only holds at the call if nothing in between changes the places in
-the sum:
+We can use a sum at the call site if nothing modifies the involved fields
+in between:
 
 -   The object field is only ever stored together with a callback.
     Otherwise the key may be about another object.
@@ -194,18 +183,18 @@ the sum:
 
 The TCP server needs two smaller pieces too:
 
--   `(type << 24) | i` and `key & 0xffffff` keep the sums they're made of,
-    not just their bounds, where the bits don't overlap: `c + i` and
-    `key - c`.
--   A function may start by declaring a copy of a parameter, like
-    `TCP_Server *tcp_server = (TCP_Server *)obj`. If neither pointer
-    changes after, the sums given in terms of `obj` hold of `tcp_server`.
-    We tried naming every such copy as the place it points to, but the
-    places then took the type of `obj`, and any call forgot them.
+-   When bit ranges do not overlap, `(type << 24) | i` and `key & 0xffffff`
+    preserve linear sums (`c + i` and `key - c`) in addition to numeric
+    bounds.
+-   Functions often cast a parameter into a local copy like
+    `TCP_Server *tcp_server = (TCP_Server *)obj`. If neither pointer is
+    reassigned, sums over `obj` also apply to `tcp_server`. Aliasing the
+    copy directly to `obj` failed because places inherited `obj`'s type and
+    calls invalidated them.
 
-The check for null pointers takes facts from the size analysis, and had
-none for a function analysed as copies. It now takes the bounds every copy
-reaching a statement knows.
+Nullability checking consumes size facts and previously had none for copied
+functions. It now intersects the bounds known across all copies reaching a
+statement.
 
 ## Order and worth
 
@@ -213,16 +202,16 @@ We did steps 1 and 2 together, then 4, then 3, and 5 comes last. Each step
 gets specs that fail first, a run on the tree and the snapshot, and the
 seeded-fault check.
 
--   Steps 1 and 2: the probe shapes, where a handler gets the key and the
-    object stored with it. They clear nothing in the tree on their own,
-    because the TCP keys need alternatives. `TCP_server.c` 1266 went with a
-    fix to how we measure: benchmarks no longer count as code calling
-    toxcore from outside.
--   Step 4: `network.c` 306 (1).
--   Step 3: `TCP_server.c` 1286 and 1292 in the handler; 1091 and 1130
-    once the alternatives follow into `read_tcp_connection`. 1182 needs the
-    count of confirmed connections to only grow while their watches exist.
--   Step 5: `TCP_server.c` 1316 (2).
+-   Steps 1 and 2: basic shapes passing stored keys and objects to handlers.
+    These clear no reports alone because TCP keys need alternatives.
+    `TCP_server.c` 1266 cleared after excluding benchmarks from external
+    callers.
+-   Step 4 fixes 1 report in `network.c:306`.
+-   Step 3: clears `TCP_server.c` 1286 and 1292 in the handler, plus 1091
+    and 1130 once alternatives propagate into `read_tcp_connection`. Line
+    1182 requires the confirmed connection count to grow monotonically while
+    watches exist.
+-   Step 5 fixes 2 reports in `TCP_server.c:1316`.
 
 # Alternatives Considered
 

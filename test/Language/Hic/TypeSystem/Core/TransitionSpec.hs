@@ -582,9 +582,9 @@ spec = do
             c `shouldBe` Q.QMutable'
 
         it "decays an Array to a Pointer of the same nullability in invariant context" $ do
-            -- In invariance mode (e.g. nested pointer), an Array and a
-            -- Pointer join to a Pointer if their nullability is the same; with
-            -- identical targets, no const is needed.
+            -- Under invariance (such as a nested pointer), Array and Pointer
+            -- join to Pointer when nullability matches. Identical targets need
+            -- no const.
             let ps = ProductState PJoin Q.QualUnshielded Q.QualUnshielded False
             let t = BuiltinType S32Ty
             let t_ptr = getStructure (Nonnull (Pointer t))
@@ -596,9 +596,9 @@ spec = do
                 _ -> expectationFailure "Expected VPointer"
 
         it "doesn't join an Array to a Pointer that may be null in invariant context" $ do
-            -- A bare Array is QNonnull' while Pointer t has QUnspecified
-            -- nullability; in an unshielded invariant context they cannot
-            -- widen, so the join produces SConflict.
+            -- A bare Array is QNonnull' while Pointer t is QUnspecified. In an
+            -- unshielded invariant context they cannot widen and join to
+            -- SConflict.
             let ps = ProductState PJoin Q.QualUnshielded Q.QualUnshielded False
             let t = BuiltinType S32Ty
             let res = stepTransition ps lookupNode getQuals term False (getStructure (Pointer t)) (getStructure (Array (Just t) []))

@@ -33,7 +33,8 @@ data QualState
     | QualLevel1Mutable -- ^ At level 1, and it was 'mutable'.
     | QualShielded     -- ^ All intermediate levels since depth 1 were 'const'.
     | QualShieldable   -- ^ Mutable at this level, with all intermediate levels
-                       -- since depth 1 'const'; adding 'const' here shields it.
+                       -- from depth 1 'const'; adding 'const' shields this
+                       -- level.
     | QualUnshielded   -- ^ At least one intermediate level since depth 1 was NOT 'const'.
     deriving (Show, Eq, Ord, Generic, Bounded, Enum)
 

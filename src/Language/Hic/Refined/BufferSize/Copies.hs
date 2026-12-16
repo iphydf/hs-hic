@@ -14,7 +14,7 @@ module Language.Hic.Refined.BufferSize.Copies
 
 import           Control.Monad                       (guard)
 import           Data.Bifunctor                      (first)
-import           Data.Fix                            (Fix (..), foldFix)
+import           Data.Fix                            (Fix (..), foldFix, unFix)
 import           Data.List                           (nub)
 import           Data.Map.Strict                     (Map)
 import qualified Data.Map.Strict                     as Map
@@ -24,6 +24,7 @@ import qualified Data.Set                            as Set
 import           Data.Text                           (Text)
 import           Language.Cimple                     (Lexeme (..), NodeF (..))
 import qualified Language.Cimple                     as C
+import           Language.Hic.Core.AstUtils          (getParamName, unwrapParam)
 import           Language.Hic.Refined.BufferSize.Env (subnodes)
 
 type Node = C.Node (Lexeme Text)
@@ -32,12 +33,11 @@ type Node = C.Node (Lexeme Text)
 -- function passed directly by name).
 type Table = Map Text Text
 
--- | Specialise the program for every eligible function 'Table': insert each
--- table's copies into the file of their original function, rewrite calls
--- passing the table to invoke the copy without the table argument, remove the
--- table definition, retype its handlers to their concrete pointer types, and
--- drop unreferenced copied @static@ originals. Tables with untraceable uses
--- or calls taking multiple tables are left unchanged.
+-- | Specialise the program for eligible function 'Table' values. Insert copies
+-- beside the original function, rewrite calls to invoke the copy without the
+-- table argument, remove the table definition, retype handlers to concrete
+-- pointer types and remove unreferenced @static@ originals. Leave tables
+-- unchanged if uses are untraceable or calls pass multiple tables.
 copiesPerTable :: [(FilePath, [Node])] -> [(FilePath, [Node])]
 copiesPerTable files
     | Map.null copies = files
@@ -131,8 +131,8 @@ structFields (Fix node) = case node of
   where
     fields members = [ f | Fix (MemberDecl (Fix (VarDecl _ (L _ _ f) _)) _) <- members ]
 
--- | Match a @static@ @const@ struct initialiser whose fields are all defined
--- functions in @defs@, returning @(tableName, fieldToFunc)@.
+-- | Match a @static@ @const@ struct initialiser with all fields in @defs@ and
+-- return @(tableName, fieldToFunc)@.
 tableOf :: Map Text Node -> Map Text [Text] -> Node -> Maybe (Text, Table)
 tableOf defs structs (Fix (ConstDefn C.Static ty (L _ _ c) (Fix (InitialiserList es)))) = do
     fields <- typeName ty >>= (`Map.lookup` structs)
@@ -175,7 +175,7 @@ copiesFor defs protos uses given c table = do
     -- Adopt parameter declarations from a matching prototype so annotations
     -- (e.g. nullability) omitted from the definition are preserved.
     annotated d@(Fix (FunctionDefn s (Fix (FunctionPrototype ret n@(L _ _ name) params)) body)) = case Map.lookup name protos of
-        Just ps | map paramName ps == map paramName params -> Fix (FunctionDefn s (Fix (FunctionPrototype ret n ps)) body)
+        Just ps | map getParamName ps == map getParamName params -> Fix (FunctionDefn s (Fix (FunctionPrototype ret n ps)) body)
         _ -> d
     annotated d = d
 
@@ -197,7 +197,7 @@ carried defs = go Set.empty . Set.toList
         | Set.member (g, i) seen = go seen rest
         | otherwise = do
             Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ params)) body) <- Map.lookup g defs
-            p <- paramName =<< listToMaybe (drop i params)
+            p <- getParamName =<< listToMaybe (drop i params)
             next <- passedOn p body
             go (Set.insert (g, i) seen) (rest ++ next)
     -- Verify every occurrence of @p@ is a call through @p@ or a forwarded arg.
@@ -216,13 +216,6 @@ calledThrough = \case
     Fix (VarExpr (L _ _ v))                         -> Just v
     _                                               -> Nothing
 
-paramName :: Node -> Maybe Text
-paramName (Fix node) = case node of
-    NonNullParam p           -> paramName p
-    NullableParam p          -> paramName p
-    VarDecl _ (L _ _ name) _ -> Just name
-    _                        -> Nothing
-
 -- | Create a @static@ specialised copy of a carrier function for table @c@:
 -- rename it with 'copyName', drop parameter @i@, replace calls through the
 -- table parameter with direct calls to the table's handlers, and redirect
@@ -231,7 +224,7 @@ copyOf :: Text -> Table -> Set.Set (Text, Int) -> Int -> Node -> Node
 copyOf c table carriers i (Fix (FunctionDefn _ (Fix (FunctionPrototype ret (L p k g) params)) body)) =
     Fix (FunctionDefn C.Static (Fix (FunctionPrototype ret (L p k (copyName c g)) (dropAt i params))) (foldFix call body))
   where
-    tableParam = listToMaybe (drop i params) >>= paramName
+    tableParam = listToMaybe (drop i params) >>= getParamName
     call = \case
         FunctionCall (Fix (PointerAccess (Fix (VarExpr (L _ _ v))) (L q kk field))) args
             | Just v == tableParam, Just f <- Map.lookup field table -> Fix (FunctionCall (Fix (VarExpr (L q kk f))) args)
@@ -294,15 +287,13 @@ signature (Fix (FunctionDefn _ (Fix (FunctionPrototype ret _ params)) _)) =
 signature _ = Signature [] Nothing
 
 declType :: Node -> Maybe Node
-declType (Fix node) = case node of
-    NonNullParam p  -> declType p
-    NullableParam p -> declType p
-    VarDecl ty _ _  -> Just ty
-    _               -> Nothing
+declType p = case unFix (unwrapParam p) of
+    VarDecl ty _ _ -> Just ty
+    _              -> Nothing
 
--- | Narrow a handler's @void *@ parameters to the single concrete pointee type
--- they are cast to in its body, and narrow a @void *@ return type when all
--- non-literal return expressions share one local pointer's pointee type.
+-- | Narrow handler @void *@ parameters to the single concrete pointee type cast
+-- in the body. Narrow a @void *@ return type when all non-literal returns share
+-- a single local pointer pointee type.
 retypedHandler :: Node -> Node
 retypedHandler (Fix (FunctionDefn s (Fix (FunctionPrototype ret name params)) body)) =
     Fix (FunctionDefn s (Fix (FunctionPrototype ret' name (map param params))) body)
@@ -310,7 +301,7 @@ retypedHandler (Fix (FunctionDefn s (Fix (FunctionPrototype ret name params)) bo
     param p = fromMaybe p $ do
         ty <- declType p
         guard (voidPointer ty)
-        v <- paramName p
+        v <- getParamName p
         to <- one [ t | Fix (CastExpr cty (Fix (VarExpr (L _ _ x)))) <- subnodes body, x == v, Just t <- [pointee cty] ]
         return (setType (retype to ty) p)
     locals = Map.fromList [ (v, ty) | Fix (VarDecl ty (L _ _ v) _) <- subnodes body ]
@@ -339,6 +330,7 @@ setType :: Node -> Node -> Node
 setType ty (Fix node) = case node of
     NonNullParam p  -> Fix (NonNullParam (setType ty p))
     NullableParam p -> Fix (NullableParam (setType ty p))
+    Commented c p   -> Fix (Commented c (setType ty p))
     VarDecl _ n ds  -> Fix (VarDecl ty n ds)
     _               -> Fix node
 
@@ -359,7 +351,7 @@ retypeCopies handlers = go (8 :: Int)
             param p = fromMaybe p $ do
                 ty <- declType p
                 guard (voidPointer ty)
-                v <- paramName p
+                v <- getParamName p
                 to <- types v
                 return (setType (retype to ty) p)
             local = \case

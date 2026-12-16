@@ -1,11 +1,10 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE StrictData        #-}
 
--- | Lookup-table index analysis: tracks structs whose integer array fields
--- store indices into a buffer of an enclosing struct. Computes which functions
--- insert parameter values into such arrays, which functions return values from
--- them, and which tables index which buffers based on how return values are
--- used.
+-- | Lookup-table index analysis. Track structs with integer array fields
+-- storing indices into an enclosing struct buffer. Compute functions that
+-- insert parameter values, functions that return stored values and tables that
+-- index buffers.
 module Language.Hic.Refined.BufferSize.Held
     ( withHeld
     ) where
@@ -70,12 +69,10 @@ arraysOf env t0 =
             []     -> ctPointers ft == 1 && isIntegerType env ft { ctPointers = 0 }
         ]
 
--- | For each struct-pointer parameter @k@ and tracked integer array field @e@,
--- find the parameter indices whose values the function may store into @p->e@,
--- returning an entry only if nothing else can be written there. Copies of
--- existing elements, reallocating the buffer, releasing it immediately before
--- replacing it, and assigning a newly allocated buffer (assumed written before
--- read) are permitted.
+-- | For a struct-pointer parameter @k@ and tracked integer array field @e@,
+-- find parameter indices that the function may store into @p->e@. Return an
+-- entry only if nothing else can write there. Allow copying existing elements,
+-- reallocating, freeing right before replacement and assigning a new buffer.
 putsOf :: Env -> Set.Set Text -> Map Text (Map (Int, Text) [Int]) -> Defn -> Map (Int, Text) [Int]
 putsOf env arrays known (Defn _ params _ body) = Map.fromList
     [ ((k, e), ps)
@@ -86,8 +83,7 @@ putsOf env arrays known (Defn _ params _ body) = Map.fromList
     ]
   where
     paramIndex v = lookup v (zip (map fst params) [0 ..])
-    -- Calls immediately followed in the same block by an assignment replacing
-    -- @p->e@.
+    -- Find calls followed immediately in the block by an assignment to @p->e@.
     givenUp p e = Set.fromList
         [ c
         | Fix (CompoundStmt ss) <- subnodes body
@@ -100,7 +96,7 @@ putsOf env arrays known (Defn _ params _ body) = Map.fromList
         go n@(Fix x) = case x of
             ParenExpr y -> go y
             AssignExpr l op r
-                -- Replacing the array with a fresh buffer or @nullptr@.
+                -- Assign a new buffer or @nullptr@ to the array.
                 | isArray p e l, op == C.AopEq, newBuffer r -> go r
                 | isArray p e l -> Nothing
                 | Just _ <- elementOf p e l -> case (op, unwrap r) of
@@ -128,8 +124,8 @@ putsOf env arrays known (Defn _ params _ body) = Map.fromList
                 y'                      -> isNullptr y'
             mentions y = any (isArray p e) (subnodes y)
         arg f call args (i, a)
-            -- Passing the struct to a callee with a known summary for @(i, e)@:
-            -- map the callee's stored parameter positions back to ours.
+            -- When passing the struct to a callee with a summary for @(i, e)@,
+            -- map callee parameter positions back to caller parameters.
             | isParam' a = case f of
                 Fix (VarExpr (L _ _ g)) | Just ps <- Map.lookup g known >>= Map.lookup (i, e) ->
                     traverse (\j -> case unwrap <$> lookup j (zip [0 ..] args) of
@@ -151,8 +147,8 @@ putsOf env arrays known (Defn _ params _ body) = Map.fromList
             isParam' y = case unwrap y of
                 Fix (VarExpr (L _ _ v)) -> v == p
                 _                       -> False
-            -- True if every occurrence of @p->e@ is an indexed element read
-            -- and its address is never taken.
+            -- True if @p->e@ appears only in element reads and never in an
+            -- address-of expression.
             readsOnly y =
                 length (filter (isArray p e) (subnodes y)) == length [ () | Fix (ArrayAccess b _) <- subnodes y, isArray p e b ]
                 && null [ () | Fix (UnaryExpr C.UopAddress z) <- subnodes y, any (isArray p e) (subnodes z) ]
@@ -207,9 +203,9 @@ returnOf env known (Defn _ params _ body) = do
             Just (none, [(k, fs, e)])
         _ -> Nothing
 
--- | Identify lookup-table fields whose returned values index a paired buffer
--- of the same struct (e.g. @v = find(&s->table, ...)@ or @v = find(s, ...)@
--- followed by @s->buf[v]@).
+-- | Find lookup-table fields that return indices into a paired buffer in the
+-- same struct (e.g. @v = find(&s->table, ...)@ or @v = find(s, ...)@ followed
+-- by @s->buf[v]@).
 indexesIn :: Env -> Map Text HeldReturn -> Defn -> [HeldIndex]
 indexesIn env returns (Defn _ _ params body) =
     [ HeldIndex st f e x (fpLength pr)

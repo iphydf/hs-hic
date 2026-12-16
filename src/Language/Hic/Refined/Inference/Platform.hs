@@ -62,8 +62,8 @@ isStringPointer = (== "LPSTR")
 readOnlyStrings :: Map Text [Int]
 readOnlyStrings = Map.fromList [("WSAStringToAddressA", [0])]
 
--- | Reports any use of OS-specific structs, types, or functions outside the
--- platform layer (files whose basename starts with @os_@).
+-- | Report uses of OS-specific structs, types or functions outside the platform
+-- layer (files named @os_*@).
 checkPlatformUse :: [(FilePath, [C.Node (Lexeme Text)])] -> [ErrorInfo p]
 checkPlatformUse files =
     [ ErrorInfo (Just l) [InFile path] (PlatformOutsideItsLayer what) []
@@ -183,8 +183,8 @@ neverReturns = (`elem` ["abort", "exit"])
 onlyReleases :: Text -> Int -> Bool
 onlyReleases f k = k == 0 && f `elem` ["free", "sodium_free"]
 
--- | Returns 'True' if a C library or libsodium call writes only zero bytes
--- (@sodium_memzero@, or @memset@ with fill byte @0@).
+-- | Return 'True' if a call zeroes memory (@sodium_memzero@ or @memset@ with
+-- byte @0@).
 writesOnlyZeros :: Text -> [C.Node (Lexeme Text)] -> Bool
 writesOnlyZeros "sodium_memzero" _                                     = True
 writesOnlyZeros "memset" (_ : Fix (LiteralExpr C.Int (L _ _ "0")) : _) = True

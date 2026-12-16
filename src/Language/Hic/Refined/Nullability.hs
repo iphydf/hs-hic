@@ -34,9 +34,9 @@ import           Control.Monad.Identity                   (Identity (..))
 import           Data.Containers.ListUtils                (nubOrd)
 import           Data.Fix                                 (Fix (..))
 import           Data.Foldable                            (toList)
-import           Data.List                                (elemIndex, foldl',
-                                                           inits, mapAccumL,
-                                                           nub, tails)
+import           Data.List                                (foldl', inits,
+                                                           mapAccumL, nub,
+                                                           tails)
 import qualified Data.Map.Merge.Strict                    as Merge
 import           Data.Map.Strict                          (Map)
 import qualified Data.Map.Strict                          as Map
@@ -49,7 +49,8 @@ import           Language.Cimple                          (Lexeme (..),
                                                            NodeF (..))
 import qualified Language.Cimple                          as C
 import           Language.Cimple.Pretty                   (showNodePlain)
-import           Language.Hic.Core.AstUtils               (getLexeme)
+import           Language.Hic.Core.AstUtils               (getLexeme,
+                                                           getParamName)
 import           Language.Hic.Core.DataFlow               (CFG, CFGNode (..),
                                                            DataFlow (..),
                                                            buildCFG, fixpoint)
@@ -111,11 +112,10 @@ data Decls = Decls
     { dFunctions :: Map Text Contract
       -- ^ Function contracts and function-pointer typedef contracts.
     , dFields    :: Map (Text, Text) Shape
-      -- ^ Field shapes, keyed by @(structOrUnion, field)@.
+      -- ^ Map @(structOrUnion, field)@ to field shape.
     , dGlobals   :: Map Text Shape
     , dArrays    :: Map Text Int
-      -- ^ Typedefs naming array types and their dimension counts
-      -- ('arrayTypedefs').
+      -- ^ Map array typedef names to dimension counts via 'arrayTypedefs'.
     , dBeside    :: Map (Text, Text) [Text]
       -- ^ Co-stored struct fields (e.g. a callback and its userdata pointer)
       -- guaranteed non-null whenever the key field is non-null ('besideIn').
@@ -171,13 +171,13 @@ comparedWith op k truth = case (op, truth) of
     (C.BopGe, False) -> [(Nothing, Just (k - 1))]
     _                -> [(Nothing, Nothing)]
 
--- | Out-parameter indices written non-null on every return path whose return
--- interval overlaps at least one of the given intervals.
+-- | Return out-parameter indices written non-null on all paths where the return
+-- interval overlaps any given interval.
 storedWhere :: OutSets -> [Interval] -> Set.Set Int
 storedWhere = holdingWhere rtStored
 
--- | Parameter indices proven non-null on every return path whose return
--- interval overlaps at least one of the given intervals.
+-- | Return parameter indices proven non-null on all paths where the return
+-- interval overlaps any given interval.
 checkedWhere :: OutSets -> [Interval] -> Set.Set Int
 checkedWhere = holdingWhere rtChecked
 
@@ -197,14 +197,14 @@ typeShape = go DeclUnspecified
         TyForce x                              -> go q x
         TyBitwise x                            -> go q x
         TyPointer x                            -> q : go DeclUnspecified x
-        -- Only a pointer (or array parameter) can carry a nullability
-        -- qualifier, so a qualified typedef must alias a pointer type.
+        -- Only pointers or array parameters can have a nullability qualifier. A
+        -- qualified typedef must therefore alias a pointer type.
         TyUserDefined{} | q /= DeclUnspecified -> [q]
         _                                      -> []
 
--- | Build a declaration's 'Shape': array dimensions followed by pointer levels
--- from the type. A parameter's outermost array dimension decays to a pointer
--- carrying its declared nullability.
+-- | Build the 'Shape' for a declaration: array dimensions then pointer levels.
+-- For a parameter, the outermost array dimension decays to a pointer with the
+-- declared nullability.
 declShape :: Bool -> C.Node (Lexeme Text) -> [C.Node (Lexeme Text)] -> Shape
 declShape = declShapeWith Map.empty
 
@@ -341,11 +341,10 @@ data Entry = Entry
     , enDeclared     :: Null
     , enPath         :: Path
     , enFoot         :: [Loc]
-      -- ^ Memory locations whose modification may invalidate this path
-      -- ('footprint').
+      -- ^ Locations that affect this path when written (see 'footprint').
     , enCopy         :: Maybe Copy
-      -- ^ For a local pointer variable, the path it was copied from while
-      -- neither has been modified since.
+      -- ^ Source path copied into this local pointer variable, valid while both
+      -- remain unmodified.
     , enZeroWhenNull :: Set.Set ZeroGuard
       -- ^ Integer paths guaranteed to be @<= 0@ whenever this pointer is null.
     }
@@ -363,8 +362,8 @@ data Copy = Copy
 data Facts
     = Unreached
     | Facts (Map Text Entry)
-      -- ^ Map from printed path name to 'Entry'; entries matching their
-      -- declared state with no copy or zero-guard metadata are omitted.
+      -- ^ Map printed path names to 'Entry'. We omit entries that match the
+      -- declared state and have no copy or zero-guard metadata.
     deriving (Show, Eq)
 
 joinFacts :: Facts -> Facts -> Facts
@@ -417,7 +416,7 @@ data Ctx l = Ctx
     { cxEnv       :: Env
     , cxDecls     :: Decls
     , cxTypes     :: Map Text CType
-      -- ^ Types of parameters, locals, and globals in scope.
+      -- ^ Map in-scope parameters, locals and globals to types.
     , cxShapes    :: Map Text Shape
       -- ^ Declared pointer shapes for parameters, locals, and globals.
     , cxEscaped   :: Set.Set Text
@@ -446,9 +445,8 @@ data Ctx l = Ctx
       -- ^ True if the first integer variable is known to be strictly less than
       -- the second at the given position in the current statement.
     , cxMayNeedNonNull :: C.Node (Lexeme Text) -> [(Bool, C.Node (Lexeme Text))] -> Maybe IntType -> C.Node (Lexeme Text) -> [Text] -> Bool
-      -- ^ True if a call's length argument may be @>= 1@ while none of the
-      -- buffer argument's paired lengths/guards are, under the given branch
-      -- conditions.
+      -- ^ True if the call length argument may be @>= 1@ under the branch
+      -- conditions while no paired buffer length or guard is.
     , cxAppended       :: Map Text Text
       -- ^ Map from each append-only local pointer array to its element-count
       -- variable ('appendedLists').
@@ -462,8 +460,8 @@ data Ctx l = Ctx
       -- ^ Local variables initialised from a function call and never
       -- reassigned, mapped to that call.
     , cxOutVars   :: Set.Set Text
-      -- ^ Variables never directly assigned whose address is taken exactly
-      -- once, as a call argument.
+      -- ^ Set of variables never directly assigned and passed by address in
+      -- exactly one call.
     , cxOutCalls  :: Map Text (Text, Int, Text)
       -- ^ Subset of 'cxOutVars' populated by a call bound in 'cxBound', mapped
       -- to @(callee, argIndex, resultVar)@.
@@ -615,10 +613,10 @@ addressArrays body = Map.fromList
         ParenExpr x              -> isAddress x
         _                        -> False
 
--- | Uninitialised local pointer arrays that are only ever read via indexing or
--- passed to calls whose corresponding parameter declares non-null elements,
--- with no direct element writes or address-taking: their elements are treated
--- as non-null (unfilled slots are assumed not to be read).
+-- | Find uninitialised local pointer arrays only read by indexing or passed to
+-- parameters declaring non-null elements, with no element writes or
+-- address-taking. We treat elements in these arrays as non-null and assume
+-- unfilled slots are never read.
 filledArrays :: Ctx Text -> C.Node (Lexeme Text) -> Map Text Shape
 filledArrays ctx body = Map.fromList
     [ (v, [DeclNonnull, DeclNonnull] ++ drop 1 (typeShape ty))
@@ -714,8 +712,8 @@ appendedLists ctx body = Map.fromList
     slot a x = case unparen x of
         Fix (ArrayAccess y _) -> isVar a y
         _                     -> False
-    -- Fresh heap allocation whose arguments contain no double/void pointers
-    -- that could alias element slots.
+    -- Fresh heap allocation without double/void pointer arguments that could
+    -- alias slots.
     fresh e = case unparen e of
         Fix (CastExpr _ x) -> fresh x
         Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) ->
@@ -747,8 +745,8 @@ changedIn body = (Set.fromList [ pathRoot p | p <- targets, null (pathSteps p) ]
             _ -> []
         | Fix node <- subnodes body ]
 
--- | Collect variables whose own address or direct struct-member address is
--- taken (e.g. @&v@ or @&v.f@, but not @&v->f@).
+-- | Collect variables with address-of on the variable or a direct member (@&v@
+-- or @&v.f@, but not @&v->f@).
 addressTaken :: C.Node (Lexeme Text) -> Set.Set Text
 addressTaken body = Set.fromList
     [ pathRoot p
@@ -794,8 +792,8 @@ shapeOf ctx e@(Fix node) = case node of
     VarExpr (L _ _ v)
         | Just s <- Map.lookup v (cxShapes ctx) -> s
         | Map.member v (envConstStrings (cxEnv ctx)) -> [DeclNonnull]
-        -- Unbound identifier: a function name (program or library), whose
-        -- address is non-null.
+        -- Unbound identifiers name program or library functions and have
+        -- non-null addresses.
         | not (isVariable ctx v) -> [DeclNonnull]
         | otherwise -> []
     LiteralExpr C.ConstId (L _ _ v)
@@ -875,7 +873,7 @@ setNull :: Ctx Text -> C.Node (Lexeme Text) -> Null -> Facts -> Facts
 setNull ctx e0 s facts = foldl' (flip found) (found e facts) copies
   where
     e = checkedPlace e0
-    -- Propagate refinements bidirectionally between a copy and its source path.
+    -- Propagate refinements between a copy and the source path.
     copies = case (facts, readPathOf e) of
         (Facts m, Just p) ->
             [ cpPlace c | Just en <- [Map.lookup (pathName p) m], Just c <- [enCopy en] ]
@@ -892,8 +890,8 @@ setNull ctx e0 s facts = foldl' (flip found) (found e facts) copies
             _                         -> []
     besideOf b f = maybe [] (\st -> Map.findWithDefault [] (st, f) (dBeside (cxDecls ctx))) (structOf ctx b)
 
--- | Refine a single path's nullability, returning 'Unreached' if it
--- contradicts existing facts.
+-- | Refine nullability for a path. Return 'Unreached' if this contradicts
+-- existing facts.
 setOne :: Ctx Text -> C.Node (Lexeme Text) -> Null -> Facts -> Facts
 setOne _ _ _ Unreached = Unreached
 setOne ctx e s fs@(Facts facts)
@@ -1004,8 +1002,8 @@ narrow ctx truth c@(Fix node) facts = case node of
         FunctionCall (Fix (VarExpr (L _ _ f))) args -> Just (f, args)
         VarExpr (L _ _ v) | Just x <- Map.lookup v (cxBound ctx) -> resultOf x
         _                                    -> Nothing
-    -- Known integer range for a variable at its source position, falling back
-    -- to its C integer type's representable range.
+    -- Look up the known integer range at this position. Fall back to the C
+    -- integer type range.
     boundOf (Fix e) = case e of
         ParenExpr x -> boundOf x
         VarExpr (L pos _ v)
@@ -1081,7 +1079,7 @@ forgetting :: (Entry -> Bool) -> Facts -> Facts
 forgetting _ Unreached        = Unreached
 forgetting gone (Facts facts) = Facts (Map.filter (not . gone) facts)
 
--- | Clear copy links whose source path matches the invalidation predicate.
+-- | Clear copy links matching the invalidation predicate on source paths.
 uncopying :: (Copy -> Bool) -> Facts -> Facts
 uncopying _ Unreached = Unreached
 uncopying gone (Facts facts) = Facts (Map.mapMaybe (\en -> if maybe False gone (enCopy en) then kept en { enCopy = Nothing } else Just en) facts)
@@ -1097,8 +1095,8 @@ unguarding gone (Facts facts) = Facts (Map.mapMaybe dropGuards facts)
             let gs = Set.filter (not . gone) (enZeroWhenNull en)
             in if Set.size gs == Set.size (enZeroWhenNull en) then Just en else kept en { enZeroWhenNull = gs }
 
--- | Before a statement invalidates zero guards, promote any 'MaybeNull' entry
--- whose zero guard is already proven @>= 1@ to 'NotNull'.
+-- | Before a statement clears zero guards, promote any 'MaybeNull' entry with a
+-- zero guard proven @>= 1@ to 'NotNull'.
 promoteNonEmpty :: Ctx Text -> Facts -> Facts
 promoteNonEmpty _ Unreached = Unreached
 promoteNonEmpty ctx (Facts facts) = Facts (Map.map promote facts)
@@ -1201,8 +1199,8 @@ data Failure = Failure
     }
     deriving (Eq, Ord)
 
--- | Events recorded while checking a statement: nullability violations,
--- function calls (with their non-null arguments), and pointer returns.
+-- | Record statement check events: nullability violations, function calls with
+-- non-null arguments and pointer returns.
 data Event
     = Failed Failure
     | Calls Int (Set.Set Int)
@@ -1236,9 +1234,8 @@ knownNull ctx facts e = case valueOf ctx facts e of
 nonEmpty :: Ctx Text -> Map Text Entry -> C.Node (Lexeme Text) -> Bool
 nonEmpty ctx facts e = any (maybe False (>= 1) . cxLeast ctx (C.lexemePosn <$> getLexeme e)) (lengthsOf ctx facts e)
 
--- | True if a variable was populated via an out-parameter call whose bound
--- return value is constrained to intervals where the callee always stores a
--- non-null pointer.
+-- | True if an out-parameter call populated the variable and the bound return
+-- value stays within intervals where the callee always stores non-null.
 storedByCall :: Ctx Text -> C.Node (Lexeme Text) -> Bool
 storedByCall ctx e = fromMaybe False $ do
     Fix (VarExpr (L _ _ x)) <- Just (checkedPlace e)
@@ -1568,11 +1565,11 @@ outSetsIn :: [(Ctx Text, Map (Int, Int) Known, C.Node (Lexeme Text))] -> Map Tex
 outSetsIn fns = Map.fromList
     [ (cxName ctx, OutSets returns)
     | (ctx, least, defn@(Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ params)) _))) <- fns
-    , let names = [ p | Fix (VarDecl _ (L _ _ p) _) <- params ]
-          outs = [ (k, p) | (k, p) <- zip [0 ..] names, maybe False ((>= 2) . ctPointers) (Map.lookup p (cxTypes ctx)) ]
+    , let indexed = [ (k, p) | (k, param) <- zip [0 ..] params, Just p <- [getParamName param] ]
+          outs = [ (k, p) | (k, p) <- indexed, maybe False ((>= 2) . ctPointers) (Map.lookup p (cxTypes ctx)) ]
           -- Fixed single-pointer parameters compared against nullptr.
           compared = Set.fromList [ v | Fix (BinaryExpr a o b) <- subnodes defn, o `elem` [C.BopEq, C.BopNe], (Fix (VarExpr (L _ _ v)), n) <- [(a, b), (b, a)], isNullptr n ]
-          checkable = [ (k, p) | (k, p) <- zip [0 ..] names, Set.member p compared, Set.member p (cxFixed ctx)
+          checkable = [ (k, p) | (k, p) <- indexed, Set.member p compared, Set.member p (cxFixed ctx)
                                , maybe False ((\t -> ctPointers t + length (ctDims t) == 1) . resolveType (cxEnv ctx)) (Map.lookup p (cxTypes ctx)) ]
     , not (null outs && null checkable)
     -- Treat out-parameter pointees as DeclUnspecified on entry, since callers
@@ -1606,7 +1603,7 @@ returnsIn ctx least defn =
         step k fs (i, stmt) = (fst (stepStmt ctx fs stmt), case unFix stmt of
             Return (Just e) -> Just [ (fs', e', Map.lookup (k, i) least) | (fs', e') <- cases fs e ]
             _               -> Nothing)
-        -- Split ternary returns so each branch carries its narrowed facts.
+        -- Split ternary returns to preserve narrowed facts per branch.
         cases fs e = case unFix e of
             ParenExpr x       -> cases fs x
             TernaryExpr c a b -> cases (narrow ctx True c fs) a ++ cases (narrow ctx False c fs) b
@@ -1625,10 +1622,10 @@ callsIn ctx defn =
             _                                                             -> Nothing)
     in catMaybes (concatMap block (Map.elems cfg))
 
--- | Identify closed-world setter functions (whose every reference is a
--- standalone direct call) that store two fixed parameters into fields of the
--- same object in adjacent statements, returning @(fn, kc, ko)@ triples where
--- every reachable call passes @nullptr@ for @kc@ or a non-null value for @ko@.
+-- | Find closed-world setters called only directly that store two fixed
+-- parameters into fields of an object in adjacent statements. Return @(fn, kc,
+-- ko)@ triples where every reachable call passes @nullptr@ for @kc@ or a
+-- non-null value for @ko@.
 verifiedSetters :: Set.Set Text -> [(Ctx Text, C.Node (Lexeme Text))] -> Set.Set (Text, Int, Int)
 verifiedSetters closed fns = Set.fromList
     [ (name, kc, ko)
@@ -1651,13 +1648,13 @@ verifiedSetters closed fns = Set.fromList
     candidates = nub
         [ (cxName ctx, kc, ko)
         | (ctx, defn@(Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ ps)) _))) <- fns
-        , let params = [ p | Fix (VarDecl _ (L _ _ p) _) <- ps ]
+        , let paramIdx = Map.fromList [ (p, k) | (k, param) <- zip [0 ..] ps, Just p <- [getParamName param] ]
         , Fix (CompoundStmt ss) <- subnodes defn
         , (s1, rest) <- zip ss (drop 1 (tails ss))
         , s2 <- take 1 rest
         , (b1, v1) <- stored s1, (b2, v2) <- stored s2, b1 == b2
         , (c, o) <- [(v1, v2), (v2, v1)]
-        , Just kc <- [elemIndex c params], Just ko <- [elemIndex o params]
+        , Just kc <- [Map.lookup c paramIdx], Just ko <- [Map.lookup o paramIdx]
         , Set.member c (cxFixed ctx), Set.member o (cxFixed ctx)
         ]
     stored (Fix st) = case st of
@@ -1681,8 +1678,8 @@ besideIn verified fns = Map.filter (not . null) $ Map.mapWithKey (\k os -> filte
     stores = concatMap storesIn fns
     candidates = Map.fromListWith (<>)
         [ ((st, f), Map.keysSet (Map.delete f run)) | (Just st, f, Just run) <- stores ]
-    -- A write whose base struct type is unresolved conservatively matches any
-    -- struct with that field.
+    -- A write with an unresolved base struct type conservatively matches any
+    -- struct containing that field.
     to st f (st', f', _) = f' == f && maybe True (== st) st'
     holds (st, c) o =
         and [ maybe False (\run -> Map.member o run && (Map.lookup c run == Just IsNull || Map.lookup o run == Just NotNull)) r | x@(_, _, r) <- stores, to st c x ]
@@ -1713,15 +1710,16 @@ besideIn verified fns = Map.filter (not . null) $ Map.mapWithKey (\k os -> filte
         Just ko | or [ Set.member (cxName ctx, kc, ko) verified | (b', _, _, _, Just kc) <- run, b' == b ] -> NotNull
         _ -> v
     paramsOf defn = case defn of
-        Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ ps)) _) -> [ p | Fix (VarDecl _ (L _ _ p) _) <- ps ]
-        _ -> []
+        Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ ps)) _) ->
+            Map.fromList [ (p, k) | (k, param) <- zip [0 ..] ps, Just p <- [getParamName param] ]
+        _ -> Map.empty
     runsOf xs = case break isJust xs of
         (_, [])  -> []
         (_, ys) -> let (run, rest) = span isJust ys in catMaybes run : runsOf rest
     plainStore ctx params (Fix st) = case st of
         ExprStmt (Fix (AssignExpr (Fix lhs) C.AopEq rhs)) | not (any isCall (subnodes rhs)) ->
             let k = case rhs of
-                    Fix (VarExpr (L _ _ v)) | Set.member v (cxFixed ctx) -> elemIndex v params
+                    Fix (VarExpr (L _ _ v)) | Set.member v (cxFixed ctx) -> Map.lookup v params
                     _                                                    -> Nothing
             in case lhs of
                 PointerAccess b (L p _ f) -> Just (showNodePlain b, p, f, valueOf ctx Map.empty rhs, k)
@@ -1770,8 +1768,8 @@ analyseNullability sizes parsed =
             ]
     in Nulls
         { nuFailures = nubOrd [ (file, fl) | (file, Failed fl) <- events ]
-        -- A call or return may be visited on multiple paths (e.g. in a loop);
-        -- intersect so only facts holding on every visit are kept.
+        -- A call or return may run on multiple paths such as a loop. Intersect
+        -- facts to retain only facts valid on every visit.
         , nuNotNull = Map.fromListWith Set.intersection [ ((file, pos), ks) | (file, Calls pos ks) <- events ]
         , nuReturns = Map.fromListWith (&&) [ ((file, pos), ok) | (file, Returns pos ok) <- events ]
         }

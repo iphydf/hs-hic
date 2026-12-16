@@ -167,6 +167,7 @@ test-suite testsuite
     Language.Hic.Refined.Arbitrary
     Language.Hic.Refined.BufferSizeSpec
     Language.Hic.Refined.ContextSpec
+    Language.Hic.Refined.DesugarSpec
     Language.Hic.Refined.Inference.LifterSpec
     Language.Hic.Refined.Inference.SubstitutionSpec
     Language.Hic.Refined.Inference.TranslatorSpec

@@ -207,9 +207,8 @@ worklist env0 stopAtFirst !steps !origins !results constraints !refs work visite
                                             psDeps
                    !newRevDeps = if oldDeps == psDeps then revDeps else Map.insert ps psDeps revDeps
 
-                   -- Record step children and enqueue both them and any
-                   -- previously visited states whose depended-on refinements
-                   -- changed.
+                   -- Record step children and enqueue them along with any
+                   -- visited states with changed refinement dependencies.
                    continue refs' children =
                        let !results' = Map.insert ps (False, children) results
                            visited' = Set.insert ps visited

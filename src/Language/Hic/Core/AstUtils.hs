@@ -9,6 +9,7 @@ module Language.Hic.Core.AstUtils
     , isNonnullParam
     , isExpression
     , getVar
+    , unwrapParam
     , getParamName
     ) where
 
@@ -121,9 +122,16 @@ getVar (Fix (C.VarExpr (C.L _ _ name))) = Just name
 getVar (Fix (C.ParenExpr e))            = getVar e
 getVar _                                = Nothing
 
+-- | Strip parameter-level wrapper nodes ('C.NonNullParam', 'C.NullableParam',
+-- 'C.Commented') to reach the underlying declaration.
+unwrapParam :: C.Node (C.Lexeme Text) -> C.Node (C.Lexeme Text)
+unwrapParam (Fix (C.NonNullParam n))  = unwrapParam n
+unwrapParam (Fix (C.NullableParam n)) = unwrapParam n
+unwrapParam (Fix (C.Commented _ n))   = unwrapParam n
+unwrapParam n                         = n
+
 getParamName :: C.Node (C.Lexeme Text) -> Maybe Text
-getParamName (Fix (C.VarDecl _ (C.L _ _ name) _)) = Just name
-getParamName (Fix (C.NonNullParam n))             = getParamName n
-getParamName (Fix (C.Commented _ n))              = getParamName n
-getParamName _                                    = Nothing
+getParamName p = case unwrapParam p of
+    Fix (C.VarDecl _ (C.L _ _ name) _) -> Just name
+    _                                  -> Nothing
 

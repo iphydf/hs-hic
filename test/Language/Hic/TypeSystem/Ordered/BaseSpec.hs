@@ -44,11 +44,11 @@ runFullAnalysis prog = withoutConflicts $
         cgr = runConstraintGeneration ts aur nr prog
     in runOrderedSolver ts aur ir (cgrSccs cg) cgr
 
--- | Asserts that no inferred signature contains 'TS.Conflict'. The ordered
--- solver should never produce one (no constraint asks for it, and joins are
--- only against bottom); if a 'TS.Conflict' slipped into an inferred type it
--- would silently satisfy later checks, so any change that introduces one must
--- report an error where it arises.
+-- | Assert that no inferred signature contains 'TS.Conflict'. The ordered
+-- solver should never produce 'TS.Conflict', because no constraint requests
+-- conflict and joins only happen against bottom. A 'TS.Conflict' in an inferred
+-- type would silently satisfy later checks. Any change introducing
+-- 'TS.Conflict' must report an error at the source.
 withoutConflicts :: OrderedSolverResult -> OrderedSolverResult
 withoutConflicts res = case [ f | (f, sig) <- Map.toList (osrInferredSigs res), hasConflict sig ] of
     [] -> res

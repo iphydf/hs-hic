@@ -108,9 +108,9 @@ registeredIn env withBytes nodes = Registered
     named (_, _, types, _, _, _) e = case unwrap e of
         Fix (VarExpr (L _ _ g)) -> Map.notMember g types && Map.member g (envFunctions env)
         _                       -> False
-    -- Structs excluded from tracking: a callback field assigned via compound
-    -- assignment or an untracked RHS, any field whose address is taken, or a
-    -- value-typed declaration with a non-zero initialiser.
+    -- Find structs excluded from tracking: compound or untracked callback
+    -- assignments, address-taken fields or value declarations with non-zero
+    -- initialisers.
     unsafe = concat
         [ [ st | (_, st, f, op, rhs) <- stores d, isCallbackOf st f
                , op /= C.AopEq || not (isNullptr rhs || named d rhs || isJust (paramOf d rhs)) ]
@@ -193,8 +193,8 @@ growingFields env withBytes nodes = Set.fromList
         , not grows
         , Just (_, st, f) <- [fieldAt env types l]
         ]
-    -- Structs written as raw bytes or assigned as a whole, plus any structs
-    -- embedded by value inside them.
+    -- Find structs written as raw bytes or whole-assigned, plus any structs
+    -- embedded by value inside.
     replaced = within (withBytes <> Set.fromList
         [ ctName t
         | (types, body) <- bodies

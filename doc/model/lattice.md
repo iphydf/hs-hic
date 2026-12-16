@@ -87,8 +87,8 @@ data level:
 To maintain the uniqueness of absolute lattice terminals, the solver applies the
 following collapse rules during smart construction (`packNode`):
 
-1.  **Conflict Propagation**: A structural node whose mandatory children have
-    reached `Top` (Conflict) collapses to the absolute `Top`.
+1.  **Conflict Propagation**: A structural node with mandatory children at
+    `Top` (Conflict) collapses to the absolute `Top`.
 2.  **Structural Terminals**: `Pointer Nullable Unowned (RefObject Bottom)`
     represents the `NullPtr` type. It does **not** collapse to absolute
     `Bottom`.
@@ -122,11 +122,10 @@ When joining two `Var tid (Maybe (Index tid))`:
 ### C. Synthesis (Join Only)
 
 If `psPolarity == PJoin` and we encounter mismatched pointers in an invariant
-context, we synthesize a `const` qualifier for the resulting pointer. This
-"shields" the target level, allowing the `Join` to remain a `Pointer`
-(covariant) instead of collapsing to `Top`. Where the level can't be
-shielded, the `Join` is a `Pointer` to `Top`, as a `Pointer` to `Top` joined
-with any `Pointer` is.
+context, we synthesise a `const` qualifier for the resulting pointer. This
+shields the target level so the `Join` remains a covariant `Pointer` instead
+of collapsing to `Top`. If the level cannot be shielded, the `Join` becomes
+a `Pointer` to `Top` (matching any `Pointer` joined with `Pointer` to `Top`).
 
 ## 4. Formal Properties (Axioms)
 
@@ -134,8 +133,8 @@ The `stepTransition` function must satisfy:
 
 1.  **Symmetry**: `step(Pol, qL, qR, A, B) == swap(step(Pol, qR, qL, B, A))`
 2.  **Idempotence**: `step(Pol, q, q, A, A)` must return `A`.
-3.  **Associativity**: `Join(A, Join(B, C)) == Join(Join(A, B), C)`, where
-    none of them is `const` (see below).
+3.  **Associativity**: `Join(A, Join(B, C)) == Join(Join(A, B), C)` if none
+    of `A`, `B`, or `C` is `const` (see below).
 4.  **Attribute Monotonicity**:
     -   **Quals, Nullability, Ownership**:
         -   `Join`: LUB of nullability ($Nonnull < Unspecified < Nullable$),
@@ -144,12 +143,13 @@ The `stepTransition` function must satisfy:
         -   `Meet`: GLB of nullability, `Set.intersection` for `Quals`, and
             `Set.union` for `Ownership` (Owned wins).
 
-A join with a `const` side is `const`, which shields the level as Synthesis
-does. Joined first, a `const` side keeps a mismatch below it from making the
-join `Top`; joined last, it comes too late. Inside a pointer,
-`Array[] ⊔ Array[Conflict]` is `Top`, but `Array[] ⊔ (Array[Conflict] ⊔ const
-Array[])` is a `const Array[]`. So the order of joins matters across `const`,
-and the property tests associativity only where no type is `const`.
+A join with a `const` side is `const` and shields the target level just like
+Synthesis. If we join the `const` side first, a mismatch below does not
+collapse the result to `Top`. If we join it last, the result is already
+`Top`. Inside a pointer, `Array[] ⊔ Array[Conflict]` is `Top`, but
+`Array[] ⊔ (Array[Conflict] ⊔ const Array[])` is `const Array[]`. Join order
+therefore matters across `const`, so the property only tests associativity
+for non-`const` types.
 
 We considered modelling `const` so that the order doesn't matter: a join would
 keep which levels a later `const` side could still shield, and be `Top` only
@@ -276,8 +276,8 @@ This section provides the mathematical grounding for the lattice operations.
 To ensure termination and stability, we define the following axioms for
 Existentials ($\exists$):
 
-1.  **Packing Rule (Introduction)**: A concrete type $A[T]$ is a subtype of its
-    existential form:
+1.  **Packing Rule (Introduction)**: Every concrete type $A[T]$ is a subtype
+    of the existential form:
 
     $$
     A[T] \le \exists S. A[S]

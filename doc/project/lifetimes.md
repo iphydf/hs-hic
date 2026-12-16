@@ -11,11 +11,7 @@ exists.
 
 # Objective
 
-hic proves buffer sizes and nullness, and takes every pointer it follows to
-point to an object that exists. A pointer to memory that was freed, or to
-a local of a function that has returned, makes all of that wrong. hic
-should prove this part too, so that its other proofs hold without that
-assumption.
+hic proves buffer sizes and nullness assuming every dereferenced pointer refers to a live object. A pointer to freed memory or a returned function's local invalidates those proofs. hic must prove object lifetimes so its other proofs hold without this assumption.
 
 ## Goals
 
@@ -24,8 +20,8 @@ assumption.
     can't show they don't happen.
 -   It works from the code. toxcore has no ownership annotations, and the
     kinds of pointers are clear from how the code uses them.
--   The facts are there for the other checks: an object a function may use
-    is one that exists (for `kept-indices.md`).
+-   Other checks can rely on these facts: any object a function uses is live
+    (for `kept-indices.md`).
 -   Until it's done, `doc/model/trust.md` says that hic takes lifetimes as
     given.
 
@@ -48,22 +44,22 @@ We looked at every pointer field that points to a toxcore struct
 (`tmp/tools/hs-hic/lifetimes/fields.py`) and every free
 (`frees.py`). Pointer fields come in three kinds:
 
--   Shared objects, held by many others and never freed through them:
-    `Memory` (40 fields), `Logger` (25), `Mono_Time` (23), `Random` (15),
-    `Networking_Core` (11), `DHT` (9), `Ev` (8) and others. The holder gets
-    them from the parameters of the constructor. `new_messenger` makes them in
-    order, and `kill_messenger` kills the holders first: everything holding
-    the `DHT`, the network or the `Net_Crypto` goes before them.
--   Owned objects and arrays, with one field that owns them:
-    `Messenger.friends`, `GC_Chat.peers`,
-    `TCP_Server.accepted_connections`. The owner allocates, reallocates and
-    frees them.
--   Handles, which a function of another module gives out and takes back:
-    `Ev_Watch` (5 fields) from `ev_add` until `ev_del`.
+-   Shared objects: referenced by many structs and never freed through them,
+    such as `Memory` (40 fields), `Logger` (25), `Mono_Time` (23), `Random`
+    (15), `Networking_Core` (11), `DHT` (9), and `Ev` (8). Constructors pass
+    these pointers as parameters. `new_messenger` creates them in order.
+    `kill_messenger` destroys dependent objects first, before freeing `DHT`,
+    the network, or `Net_Crypto`.
+-   Owned objects and arrays: a single field owns the memory, such as
+    `Messenger.friends`, `GC_Chat.peers`, and
+    `TCP_Server.accepted_connections`. The owner allocates, reallocates, and
+    frees this memory.
+-   Handles: another module creates and destroys the handle, such as
+    `Ev_Watch` (5 fields) between `ev_add` and `ev_del`.
 
-Objects also hold others as the object of a callback, which a constructor
-registers and the destructor unregisters before it frees the object
-(`kill_onion` sets each of its packet handlers back to nullptr).
+Structs also store callback user-data pointers. Constructors register these
+callbacks, and destructors unregister them before freeing the object (for
+example, `kill_onion` resets packet handlers to nullptr).
 
 Of the 376 frees, 281 free a local or a parameter. In 43, the freed field
 gets nullptr, a wipe or an empty value right after. 38 free the object
@@ -79,24 +75,22 @@ array moves, which is the fault this check can find most often.
 
 ## What exists elsewhere
 
-Proving this for C without annotations is still open. The systems that
-prove it need annotations: RefinedC and VeriFast take ownership in the
-specifications, and Cyclone needs regions or unique pointers in the types.
-The systems that work without annotations find faults rather than prove
-there are none: the lifetime safety analysis in Clang, and Pulse in Infer.
-Two results come close to the needs of hic. Crown infers the owning
-pointers of a C program, with one owner for each object, and that
-assumption avoids an alias analysis. Pulse puts the pointers a function
-frees in its summary, and a caller marks them as no longer valid.
+Proving lifetime safety for unannotated C remains open. Sound verifiers
+require annotations: RefinedC and VeriFast require ownership specifications,
+while Cyclone requires regions or unique pointer types. Unannotated tools find
+bugs instead of proving safety, such as Clang lifetime safety analysis and
+Infer Pulse. Two designs come close to hic's needs. Crown infers owning C
+pointers under a single-owner assumption to avoid alias analysis. Pulse
+records freed pointers in function summaries so callers invalidate them.
 
 # Requirements
 
--   Safety: a use hic can't show is of a live object is reported, as for
-    buffer sizes.
--   Modular: a summary of each function lists the freed objects and the
-    places still pointing at them. Callers use the summary.
--   From the code: the kind of each pointer field is inferred, and stays
-    one kind across the program.
+-   Safety: hic must report any pointer use it cannot prove live, matching
+    buffer size checks.
+-   Modular: each function summary lists freed objects and dangling places.
+    Callers use these summaries.
+-   From the code: hic infers pointer field kinds automatically and keeps one
+    kind per field across the program.
 -   Cost: about what the nullness check costs, since it follows the same
     places.
 
@@ -110,68 +104,60 @@ function knows to point to the same object. A use of an invalid pointer is
 a fault: a read or a write through the pointer, a call that does either,
 or a second free.
 
-A function that frees through a parameter says so in its summary. `free`
-and `mem_delete` free the argument, and `kill_onion(onion)` frees `onion`
-and the objects of the owned fields in it. tokstyle infers destructors from their
-bodies the same way (`Destructors.hs`).
+Function summaries record parameters freed by the function. `free` and
+`mem_delete` free the passed pointer. `kill_onion(onion)` frees `onion` and its
+owned fields. tokstyle infers destructors the same way (`Destructors.hs`).
 
-A function takes the pointers it's given, and the pointers reached
-through them, to point to objects that exist. A call therefore uses each
-place its callee follows, calls, frees, gives on or returns before giving
-it a new value. The summary lists these places, from the parameters and the
-globals, and the caller checks each one at the call. A place the callee
-reaches along a list can't be named, so it stands for every place reached
-from the start of the list.
+Functions assume incoming pointers and reachable pointers refer to live
+objects. A call uses every place the callee dereferences, calls, frees,
+passes on, or returns before overwriting that place. The summary lists these
+parameter and global places so callers can check them at the call site. List
+traversal paths cannot be named individually, so one summary entry represents
+every element reachable from the list head.
 
-A reallocation frees the old array. A local pointing at an element of it
-is invalid from there on, as are other places the function knows point
-into it.
+Reallocation frees the old array. Any local or tracked pointer to an element
+of the old array becomes invalid immediately.
 
-The new array holds the pointers of the old array. hic gave its places new
-names at first, so a pointer freed through the old array and read through
-the new one went without a report. Now the new memory keeps the name of the
-old memory as its source. A place in the new memory with no value of its own
-has the value of the same place in the old memory. The summary names the
-source too: `mem_vrealloc` returns a copy of the memory its second parameter
-points to, and `realloc_groupchats` gives `c->chats` a copy of the array
-`c->chats` held at the start.
+The new array copies pointers from the old array. Initially, hic gave new
+array places fresh names, missing use-after-free bugs when a pointer was
+freed through the old array and read through the new array. Now the new
+memory records the old memory as its source. Unmodified places in the new
+memory inherit values from the corresponding old places. Summaries record
+this source too: `mem_vrealloc` returns a copy of the second parameter's
+memory, and `realloc_groupchats` assigns `c->chats` a copy of the original
+`c->chats` array.
 
-We built this as `Refined/Lifetimes.hs`. An object is named by where it
-comes from:
+We implemented this in `Refined/Lifetimes.hs`. Objects are named by origin:
 
--   a variable of the function, or a global,
--   the object a pointer in another object points into, where the function
-    starts, or after a change to it,
--   memory a call made, by the call,
--   for a call without a summary, an object reached from the arguments.
+-   a local variable or global
+-   the target of a pointer in another object at function entry or after an
+    update
+-   memory allocated by a call
+-   for unsummarised calls, an object reachable from the arguments
 
-A place is a variable, or a field or element of an object. Its name
-comes from the object holding it, not from the way the function reaches
-the place, so after
-`t = s`, `t->buf` and `s->buf` are the same place. A pointer points to a
-place, so `&a->items[i]` and `a->items[i]` are the same place too. The
-first version named places as the function wrote them, so a free through
-`t->buf` left `s->buf` alone.
+A place is a variable, field, or array element. Places are named by their
+containing object rather than the access path, so after `t = s`, `t->buf` and
+`s->buf` name the same place. Pointers name places too, so `&a->items[i]` and
+`a->items[i]` match. The first version named places syntactically, so freeing
+`t->buf` did not invalidate `s->buf`.
 
-A struct given another's value as a whole holds the same pointers: each
-pointer in it, and not through another pointer, points where the same one
-in the other does. An element of an array in it is each element. The first
-version only gave the struct new values, so `*a = *b` after a free through
-`b->buf` left `a->buf` looking fine.
+Whole-struct assignment copies all direct pointer fields without following
+nested pointers. Array elements map to all elements. Previously, struct
+assignment only created fresh values, so `*a = *b` after freeing `b->buf`
+missed the dangling `a->buf`.
 
 A struct declared with a list gets the values of the list, field by field:
 after `const Net_Packet packet = {data, length};`, `packet.data` points
 where `data` does. Before, such a struct held nothing known, and a pointer
 freed after going into the list went without a report.
 
-A place that gives an object again, as in a loop, names the latest one, and
-all the ones before it together as older. An object reached again through
-the same field, like the next node of a list, is one of the objects reached
-from the first. That keeps the names few. A free leaves every pointer into
-a freed object dangling. The pointer
-carries the mark, so a join keeps the facts of each way apart. A reallocation
-frees the old memory unless it returns null, so the branch for null keeps
-the old pointer.
+Repeated allocations at the same place (such as in a loop) name the latest
+object separately and group all earlier ones as older. Repeated traversal
+through the same field (like a linked list's next pointer) collapses into one
+reachable-object name to bound the name set. Freeing an object marks all
+pointers into it as dangling. Storing the mark on the pointer preserves
+branch-specific facts across joins. Reallocation only frees the old memory on
+non-null returns, so the null branch retains the old pointer.
 
 The summary of a function lists the objects freed through the parameters,
 and the kind of pointer returned: new memory, or a pointer into an object
@@ -191,27 +177,26 @@ a pointer into one went without a report after a free through the other.
 On the tree that's 3 more reports, all about the connections
 `kill_accepted` kills, and 2 more on the snapshot.
 
-On the tree, with ideas 1 and 2 and the lists, 17 reports were about
-lifetimes, and the other 98 stayed as they were. `resolve_bootstrap_node`
-now sets `*root` to nullptr after the free, so callers no longer see a
-freed array. Three ways to use freed memory went without a report then:
+With ideas 1, 2, and list rules enabled on the tree, hic emitted 17 lifetime
+reports while the other 98 reports stayed unchanged. `resolve_bootstrap_node`
+now sets `*root` to nullptr after freeing so callers cannot see a freed
+array. Three use-after-free cases were still missed then:
 
 -   A call following a place the caller had freed through
     (`free(s->buf); get(s);`).
 -   A copy of a struct holding a freed pointer.
--   A free through a call that may also change the place: the place only
-    took the new value, and lost the old one with its marks.
+-   A call that both frees and may update a place: overwriting the place
+    dropped the old value and its dangling marks.
 
-With these checked, 730 reports were about lifetimes. Three more pieces took
-them to 187: summaries of the values callees give, ways out kept apart, and
-marks on the place a freed object was reached through. Taking each way of a
-call on its own makes it 194, as merging the ways wasn't sound. Dropping the
-places in objects nothing holds, and keeping the ways where a pointer is
-null apart, makes it 185. Two more ways to use freed memory went without a
-report: through the copy a reallocation makes, and in the memory a function
-returns. With those checked, 246 reports were about lifetimes. Results that
-tell the way a call took make it 203. Of the 17, the queues of the TCP server
-and `move_secure_connection` are gone. The 203 are:
+Checking those cases raised lifetime reports to 730. Three additions reduced
+them to 187: callee value summaries, separate return paths, and marks on the
+place used to reach a freed object. Evaluating each callee path separately
+increased reports to 194 because merging paths was unsound. Dropping
+unreachable object places and splitting null pointer paths reduced reports to
+185. Checking reallocated copies and returned memory brought reports to 246.
+Tracking return values that distinguish callee paths lowered reports to 203.
+Among the original 17, TCP server queues and `move_secure_connection` are now
+resolved. The remaining 203 reports are:
 
 -   Group chats, in the loop of `do_gc` and in the functions making a chat
     (94). The frees of `group_delete` no longer count: the cleared chat
@@ -230,18 +215,16 @@ and `move_secure_connection` are gone. The 203 are:
     runs.
 -   The same places seen from the public functions in `tox.c` and
     `tox_events.c` (18).
--   Not traced yet: the announce lists of group chats (11), loading a
-    conference (10), conference audio (6), and others (19).
+-   Remaining untraced reports: group chat announce lists (11), conference
+    loading (10), conference audio (6), and others (19).
 
-On the snapshot, hic allocates 108 GB, against 93 GB before these changes
-and 74 GB without the check. Two changes brought it down from 159 GB with the
-same reports: retiring the names a call changes in one pass, and analysing a
-function again only where a summary it uses changed. Since then, with the
-same reports again, hic works out bounds from sums with less work: 101 GB
-and 104 s, against 108 GB and 112 s. Dropping the places nothing holds where
-ways meet costs 7% more allocation and 9% more time (106 GB and 107 s, against
-99 GB and 98 s, in builds by cabal). Copies of reallocated memory cost no
-more.
+On the snapshot, hic allocates 108 GB compared to 93 GB before these changes
+and 74 GB without the check. We reduced memory from 159 GB with identical
+reports by retiring updated call names in one pass and re-analysing functions
+only when a used summary changes. Later, faster sum bound computation brought
+this down to 101 GB and 104 s (from 108 GB and 112 s). Dropping unreachable
+places at joins adds 7% allocation and 9% runtime (106 GB and 107 s versus
+99 GB and 98 s in cabal builds). Tracking reallocated copies adds no cost.
 
 Keeping ways apart (below) cost 37% more at first: 153 GB and 148 s against
 111 GB and 108 s. Most of it was work done again for each way where the ways
@@ -251,14 +234,13 @@ out once per function. Events come from the same pass as facts. A free
 leaves places it doesn't reach alone. With the same reports, that's 123 GB
 and 124 s.
 
-The check went round all the functions in the order of the source, six
-times at most, each time with the summaries of the round before. A free
-then reached the callers six calls up and no further, so the reports
-weren't those of summaries that had come to rest. Now a function is
-analysed once the functions it calls have summaries, and functions that
-call each other go round until their summaries stay the same. On the tree
-that's 276 reports where there were 202: 44 went and 118 came. The old
-order gives the same 276 after 60 rounds, at six times the cost.
+Previously, the check iterated over functions in source order up to six
+times using summaries from the previous round. Frees therefore propagated at
+most six calls up, so reports did not reflect converged summaries. Now hic
+analyses callees first and iterates mutually recursive functions to a fixed
+point. On the tree this yields 276 reports instead of 202 (44 removed and
+118 added). The old order needs 60 rounds at six times the cost to reach the
+same 276 reports.
 
 Three more changes cut the cost with those reports. The objects reached
 from others are found through the pointers listed by object. The freed
@@ -270,29 +252,27 @@ results of the size check differ, both in loops, where the order decides
 when a bound is given up: one assert in `Messenger.c` is no longer proved,
 and one bound is 39 where the old order gave 38.
 
-Three smaller changes followed, with the same reports. The solver keeps the
-facts after each statement from the last time it worked a block out, so the
-check reads the events of each statement from there and doesn't walk the
-statements again. A summary numbers its ways out, and a call groups them by
-number. To see whether a function has to be analysed again, the size check now
-compares the summaries of the functions named in the function. Before, the
-check compared those of every name there.
+Three smaller optimisations followed with identical reports. The solver now
+retains post-statement facts from the final block pass, avoiding a second
+walk to collect events. Summaries assign each exit path an index so callers
+can group paths by index. To decide whether to re-analyse a function, the
+size check now compares only summaries of functions called within it rather
+than every referenced symbol.
 
-On the tree hic now allocates 145 GB where it allocated 237 GB, and takes
-about 165 s where it took 254 s. On the snapshot it allocates 67 GB where
-it allocated 120 GB.
+On the tree, allocation dropped from 237 GB to 145 GB and runtime from 254 s
+to 165 s. Snapshot allocation dropped from 120 GB to 67 GB.
 
 ## 2. No pointer to a freed object left behind
 
-At the end of a function, each reachable place that pointed at a freed
-object has a new value, or is in a freed object too. Reachable means from
-the parameters, the globals or the memory it returns. Places left pointing at freed objects go in
-the summary, like the entries `free_group_secrets` frees from `first` on.
-The callers drop those entries by lowering the count, and hic checks them
-there the same way.
+At function exit, every reachable place that pointed to a freed object must
+receive a new value or belong to a freed object. Reachable places are those
+accessible from parameters, globals, or returned memory. Remaining dangling
+places go into the summary, such as the entries `free_group_secrets` frees
+starting at `first`. Callers drop those entries by lowering the count, and
+hic checks them the same way.
 
-With 1 and 2 together, a pointer read from memory points to an object
-that exists, and that's what the other checks take.
+Combining ideas 1 and 2 guarantees that every pointer read from memory points
+to a live object. Other checks rely on this guarantee.
 
 ### Places that go with their object
 
@@ -302,9 +282,9 @@ should report. In a loop, one way frees `p->q` and returns. Another way
 frees `p` and clears `s->p`. `s->p->q` is left dangling on the first way,
 and hic said nothing.
 
-Now an object is gone where every way here freed it for good. A free
-makes one where the callee is sure to free, and the place names one
-object. Three more rules keep the walks of lists quiet:
+Now an object counts as gone only when every incoming path definitely freed
+it. A free is definite when the callee always frees and the place names a
+single object. Three more rules keep list walks quiet:
 
 -   A free through `pp->data` marks the place in the node. A free of `pp`
     takes those marks away again, while `pp` hasn't changed.
@@ -322,9 +302,9 @@ object. Three more rules keep the walks of lists quiet:
     memory no other place of that field holds. Freeing through it in one
     object leaves the same field of other objects alone.
 
-A walk that frees takes the next node not to be one freed before. hic
-only takes that for the links of lists it has checked and for fields
-like the last one. A walk over any other list reports each use.
+A freeing walk assumes the next node was not already freed. hic applies this
+assumption only to verified list links and unique-allocation fields. Walking
+any other list reports each use.
 
 The summary of a function says which frees are sure. It also says which
 objects the function frees on some ways out and leaves alone on the
@@ -333,58 +313,47 @@ mark, and don't report the place again.
 
 We built it on the check of idea 1:
 
--   A place goes with the object it's in. Once `s` is freed, nothing is
-    left in `s->buf`, and a use of it goes through `s`, which idea 1
-    reports.
--   At each end of a function, the places still pointing into freed
-    objects are left, but for those in its own variables. A place at an
-    index the function holds names another element once the index changes,
-    and the element it named stays left: the check keeps it as an element
-    at any index (`c->chats[*].secrets`).
--   The summary lists the places left as places from a parameter, like the
-    objects freed, and frees of elements are at any index too. An element at
-    a parameter the function doesn't change is at the argument the caller
-    gives, so `get_tcp_connection(tcp_c, i)` points to element `i`, not to
-    the array. A call leaves the same places in the caller, where an
-    element at any index is each element.
--   New memory a function returns counts too. At first only the places
-    from the parameters and the globals did, so a pointer the function
-    freed in the memory it returned went without a report.
--   A function that code hic doesn't see may call, or one called through a
-    pointer, like a callback, has no caller to take its summary. It reports
-    its leftovers. Any function reports the leftovers no caller could
-    name.
+-   A place disappears with its containing object. Once `s` is freed, `s->buf`
+    is not left behind; any access goes through `s`, which idea 1 reports.
+-   At function exit, all remaining dangling places except local variables
+    are recorded as leftovers. When a tracked index changes, the old element
+    remains recorded as an arbitrary element (`c->chats[*].secrets`).
+-   Summaries express leftover places relative to parameters, just like freed
+    objects, collapsing dynamic indices to arbitrary elements. If a parameter
+    index is unchanged, it maps directly to the caller's argument, so
+    `get_tcp_connection(tcp_c, i)` refers to element `i` rather than the
+    whole array. Call sites propagate these leftovers into the caller.
+-   Returned allocations count as reachable too. Earlier, hic only checked
+    parameters and globals, missing freed pointers inside returned memory.
+-   External functions and function-pointer targets (like callbacks) have no
+    visible caller to consume a summary. Such functions report leftovers
+    directly. Any function also reports leftovers that callers cannot name.
 
-A free marks the variables and named places pointing into the object on
-the way that frees it, so a join with a way that frees nothing doesn't mark
-them. The place the object was reached through gets a mark too, so the
-leftovers of the function include that place even where the code doesn't
-name it. A void pointer cast to
-one struct pointer type points to an object of that type, so the object a
-callback gets has a type. A call clearing all of one object, like
-`crypto_memzero(con, sizeof(TCP_Secure_Connection))`, gives every place in
-it a new value.
+Freeing an object marks variables and named places pointing into it on the
+freeing path only, so joining with a non-freeing path does not mark them.
+The access place used to reach the object is also marked so leftovers include
+it even when unnamed in code. Casting a void pointer to a struct pointer
+types the target object, giving callback user data a concrete type. Calls
+that zero an entire object, like
+`crypto_memzero(con, sizeof(TCP_Secure_Connection))`, overwrite every field
+in that object.
 
-A place no way gave a value holds the object it held at the start, or
-after the last change to the whole place. When one way frees that object
-and clears the place, and another way doesn't touch either, the object is
-freed after the join, and the place still holds it from the other way.
-Once the index moved on, the element looked dangling. `gcc_handle_ack`
-frees the data of an entry and clears the entry, or returns early, so its
-walk of the array left the data of every entry dangling. At a join, such a
-place now takes its value from each way, so the mark stays with the way
-that freed it. The tree goes from 231 reports to 227, and the snapshot
+An unmodified place retains the entry value or the value after the last whole
+update. If one path frees the object and clears the place while another path
+touches neither, the join previously saw a freed object still referenced by
+the untouched path. Advancing the loop index then made the element appear
+dangling. In `gcc_handle_ack`, freeing and clearing an entry on one branch
+while returning early on another made every array entry appear dangling. Now
+joins take the place's value per path, keeping the dangling mark on the
+freeing path only. Tree reports drop from 231 to 227, and snapshot reports
 from 1188 to 1185.
 
-A callee may also leave a place unchanged, so a place it may change keeps
-its old targets and marks. The summary lists the values of the places a
-function names, where a caller can name them too, at the end of the
-function: the values of places at the start, or memory new to the caller.
-It also lists the places the function changes as a whole on every way
-out. The call gives the
-places in the caller those values, from before the call.
-`move_secure_connection` gives `*con_new` all of `*con_old` and clears
-`*con_old`, so a watch the caller freed in `*con_new` is gone from there.
+Because a callee may leave a place unchanged, potentially modified places
+retain their previous targets and marks. Summaries record end-of-function
+values for caller-visible places (entry values or fresh allocations) and
+places overwritten on every exit path. Call sites apply these values using
+pre-call targets. `move_secure_connection` copies `*con_old` into `*con_new`
+and clears `*con_old`, removing any watch previously freed in `*con_new`.
 
 The callee answers for frees through a place, and through a place another
 gets the value of. The summary says whether either is left dangling. The caller still marks a pointer it knows into an object the
@@ -393,14 +362,13 @@ different objects. So `grow_chats`
 reallocating `g->chats` leaves nothing dangling in its caller, but a copy
 of `g->chats` the caller keeps elsewhere is left dangling.
 
-A call in a loop gives memory again on each turn, and what it gave on the
-turn before is older then. The places the callee names, the values given
-there and the frees answered for there use those older names, as in the
-facts after the call. At first they used the names from before the call.
-In `send_relays`, `add_tcp_relay_connection` may give `tcp_connections`
-new memory on each turn, so no free in the priority queue of a connection
-there was answered, and the start of each queue was left dangling. The
-tree goes from 410 reports to 252, and the priority queue from 175 to 57.
+Loop calls allocate fresh memory each iteration, retiring the previous
+iteration's allocation to an older name. Callee places, assigned values, and
+handled frees now use these retired names to match post-call facts. Earlier,
+they used pre-call names. In `send_relays`, `add_tcp_relay_connection` may
+reallocate `tcp_connections` each iteration, leaving priority queue frees
+unmatched and marking every queue head dangling. Fixing this drops tree
+reports from 410 to 252 and priority queue reports from 175 to 57.
 
 An element the caller names may be one the callee answers for at another
 index. The callee answers for that element too. Either the two are the
@@ -421,139 +389,127 @@ size check doesn't rule out where the call is.
 `TCP_STATUS_NO_STATUS`, so where it calls `wipe_secure_connection`, the
 connection is always cleared.
 
-A call takes each way the check doesn't rule out on its own, and joins the
-results. A value one way gives then gets no marks from the frees of another
-way, and a place another way doesn't give a value keeps its marks. Merging
-the ways first lost those marks: on the way that freed the object, a place
-still pointing to it looked given a value. `ev_del` frees the watch, or while the loop runs it puts the watch on
-the list of deleted watches. Taken together, the list would hold a freed
-watch. A number or a truth value tested on its own (`if (ev->running)`) is
-a comparison with 0.
+Call sites evaluate each feasible callee path separately and join the
+results. Values assigned on one path receive no dangling marks from frees on
+another path, and untouched places keep their marks. Merging paths before
+applying them lost these marks because a dangling pointer on the freeing path
+looked overwritten. For example, `ev_del` either frees a watch or appends it
+to the deleted-watch list while the loop runs. Merging both paths made the
+list appear to store a freed watch. Testing a boolean or integer directly
+(`if (ev->running)`) counts as comparing against 0.
 
-A pointer a function is given and tests against nullptr is a number
-compared with 0 too, so `group_delete` returning early where `c` or `chat`
-is null is a way of its own. The nullness check knows which arguments can't
-be null where a call is, and the call doesn't take the ways where they are.
-A way into a join keeps the sets of comparisons of each way into it, as
-either may hold: after `if (c == nullptr || chat == nullptr)`, one of them
-is null. A call rules out such a way only where it rules out each set.
+Null pointer checks also count as comparisons against 0, so `group_delete`
+returning early when `c` or `chat` is null forms its own path. The nullness
+check identifies non-null call arguments so callers skip null-only paths. At a
+join, a path keeps the union of incoming comparison sets because either
+condition may hold (after `if (c == nullptr || chat == nullptr)`, at least
+one is null). Callers rule out a joined path only when every set is
+contradicted.
 
-A result can tell which way a call took. `tox_events_add` returns false
-only where the event isn't stored, and callers free the event on false.
-The summary keeps ways apart by the constant they return too. A branch that
-tests the result of a call, as in `if (!tox_events_add(...))`,
-takes only the ways of the call that return a value the test lets through.
-That holds right after the call, so a result kept in a variable first
-doesn't count yet. A way that doesn't name a place another way gives a
-value keeps the value from the start there, which the summary of the way
-says.
+Return values can also distinguish callee paths. `tox_events_add` returns
+false only when the event is not stored, and callers free the event on false.
+Summaries split paths by constant return values too. Branching immediately on
+a call result, as in `if (!tox_events_add(...))`, selects only matching
+callee paths. This applies only directly after the call, not when stored in a
+variable first. Paths that do not touch a place modified by another path
+record that the place keeps its entry value.
 
-A function ending in a loop had no ends before, so its summary was empty:
-the ends are now every block that goes to the exit.
+Previously, functions ending in a loop had no exit blocks and produced empty
+summaries. Now every block branching to the exit counts as an end.
 
-A place only matters while something can reach the object it's in. Before
-a join, each way drops the places in objects it doesn't hold, so the marks
-in an object one way freed and let go of don't come into a way that kept
-it. In `do_gc`, the way that deletes a chat frees its TCP connections and
-clears the chat. The way that keeps the chat then sees nothing of what was
-freed. An object is held when it's:
+A place matters only while its containing object remains reachable. Before a
+join, each path drops places in unreachable objects so marks on a freed and
+discarded object do not pollute a path that kept it. In `do_gc`, the
+chat-deletion path frees TCP connections and clears the chat, leaving the
+retention path unaffected. An object is reachable when it is:
 
--   a variable or a global,
--   an object a caller can name from the parameters or the globals, and
-    not freed,
--   the target of a pointer in a held object: the value of the place, or
-    for a place with no value of its own, the object of the place at the
-    start or after a change to the whole place,
+-   a local variable or global
+-   a live object reachable from caller parameters or globals
+-   the target of a pointer in a reachable object (current value, or the
+    entry/last-overwritten value if unmodified)
 -   pointed to from elements behind a moved index: arrays keep them,
--   an object reached from a held one, as such an object stands for many.
+-   reachable from another reachable object (representing multiple instances)
 
-A freed object isn't held, even if a caller can name it. Summaries leave
-the pointers of callers to it dangling, and each use goes through those.
+Freed objects are never reachable, even when caller-visible. Summaries leave
+caller pointers to them dangling, and uses go through those pointers.
 
 ### Ways kept apart
 
-Most of the reports left come from ways hic joins too early. Each call
-joins the callee's ways straight away, and later tests can't split them
-again:
+Most remaining reports stem from joining paths too early. Call sites join
+callee paths immediately, preventing later branches from splitting them:
 
--   `ev_del` frees a watch, or while the loop runs puts it on the list of
-    deleted watches. Over a loop of kills, the list holds a watch from one
-    pass and another pass frees a watch of the same name. `ev->running` is
-    the same in every pass, so no watch is both.
--   `kill_tcp_relay_connection` gets the connection from
-    `get_tcp_connection`, which checks the index, and later
-    `wipe_tcp_connection` checks it again. hic takes the way where the
-    second check fails, and that way leaves the freed connection in the
-    array.
--   `peer_delete` moves the last peer into the slot of the one it deletes.
-    When the deleted peer is the last one, `chat->peers[chat->num_peers]`
-    clears it instead. hic takes the two indices as two elements, so the
-    freed buffers stay.
+-   `ev_del` either frees a watch or appends it to the deleted-watch list
+    while the loop runs. Across a kill loop, one pass appears to list a watch
+    while another frees the same name. Because `ev->running` stays constant
+    across passes, both cannot happen.
+-   `kill_tcp_relay_connection` calls `get_tcp_connection` to validate the
+    index and fetch the connection, then calls `wipe_tcp_connection` to
+    validate the index again. hic explores the second check failing, leaving
+    the freed connection in the array.
+-   `peer_delete` moves the last peer into the deleted slot. When deleting
+    the last peer, `chat->peers[chat->num_peers]` clears it instead. hic
+    treats the two indices as distinct elements, leaving the freed buffers
+    behind.
 
 We measured them by changing a copy of the C that hic is given. Without the
 list of deleted watches, 57 of the 203 reports go. With the other two written
 plainly as well, 20 more go.
 
-At each point, hic keeps a few ways apart. Each way has facts of its own
-and a set of comparisons:
+At each program point, hic maintains several distinct paths. Every path
+stores its own facts and comparison set:
 
 -   Comparisons are with constants: numbers, and pointers against nullptr.
     Those of parameters and globals go in summaries. Those of the
     function's own variables and call results stay in the function.
--   A call takes each callee way not ruled out, either by the comparisons
-    already made or by the checks of buffer sizes and nullness. Each such
-    way continues the way of the caller, with the comparisons of the callee
-    renamed for it. A constant the callee returns becomes a comparison of
-    the result.
+-   Call sites select every callee path not ruled out by existing
+    comparisons or by size and nullness checks. Each feasible callee path
+    extends the caller path with renamed comparisons. Constant return values
+    become comparisons on the call result.
 -   Branches drop contradicted ways.
 -   Ways with matching comparisons join. So do ways with equal facts.
     Past 8, everything joins, keeping only shared comparisons.
 -   Comparisons of a number end when it changes.
 
-This takes the place of the comparisons kept for the summary, and of the
-ways kept for a test right after a call: both are ways with comparisons.
-In the callers of `ev_del`, the way where the loop runs and the way where it
-doesn't stay apart while nothing changes `ev->running`. `ev_del` only
-changes other fields of the `Ev`.
+This unifies summary comparisons and post-call return tests under one
+mechanism. In callers of `ev_del`, the running and non-running paths stay
+separate as long as nothing modifies `ev->running`. `ev_del` modifies only
+other `Ev` fields.
 
 Two more kinds of comparison cover the other two cases:
 
--   Comparisons of two numbers. `tcp_connections_number` is below
-    `tcp_c->tcp_connections_count` on the way where `get_tcp_connection`
-    returned a connection, which rules out the way of
-    `wipe_tcp_connection` that returns early.
+-   Two-number comparisons: `tcp_connections_number` is below
+    `tcp_c->tcp_connections_count` when `get_tcp_connection` returns a
+    connection, ruling out the early return in `wipe_tcp_connection`.
 -   Indices known to be equal name the same element. On the way where
     `chat->num_peers == peer_number`, `chat->peers[chat->num_peers]` is
     `chat->peers[peer_number]`.
 
-Every run takes one of the ways, and the facts of a way hold on every run
-that made its comparisons, so the ways say all the joined facts said and
-more. A way only goes where its comparisons can't all hold. Each way is
-analysed on its own, so functions with several ways cost more. The limit
-keeps that bounded, and most functions have one way.
+Every execution follows a single path. Path facts apply whenever path
+comparisons match, so keeping paths separate is strictly more precise than
+joining. We drop paths when comparisons contradict. Analysing paths
+separately increases cost, but the 8-path cap bounds it and most functions
+have a single path.
 
-Comparisons with constants are in, and 192 of the 203 are left. A
-comparison keeps ways apart past a join only while nothing in the function
-can change the number. In the TCP server, where every watch is on the one
-`Ev` of the server, the ways of `ev_del` stay apart, and 14 reports go. The
-report in `kill_tcp_relay_connection` is now one in each of the three
-functions calling it, and `tox_iterate_internal` has one more. In group
-chats, each TCP connection reaches the `Ev` through its own field, and hic
-takes each field as a separate `Ev` (3). `kill_tcp_connection`
-clears the connection, which may change `running` as far as hic knows, so
-those reports stay.
+Constant comparisons are implemented, reducing the 203 reports to 192.
+Comparisons keep paths separate across joins only while nothing can modify
+the compared number. In the TCP server, all watches share one `Ev`, so
+`ev_del` paths stay apart and 14 reports disappear. The single
+`kill_tcp_relay_connection` report splits into its three callers, and
+`tox_iterate_internal` adds one. In group chats, each TCP connection reaches
+`Ev` through its own field, which hic treats as distinct `Ev` objects (3).
+`kill_tcp_connection` clears the connection, which may modify `running` as
+far as hic knows, so those reports remain.
 
-The rest is mostly about elements: telling them apart by their contents,
-and entries past a count. `free_accepted_connections` only kills the
-connections with a status, and the one `del_accepted` cleared has none.
-`free_group_secrets` frees the secrets of the entries past the new count.
-Both need facts about all the elements of an array, as `kept-indices.md`
-has for tables.
+The remaining reports mostly involve array elements: distinguishing elements
+by content and handling entries past a count. `free_accepted_connections`
+kills only connections with a status, and the entry cleared by `del_accepted`
+has none. `free_group_secrets` frees secrets past the new count. Both need
+per-element array facts, like the table invariants in `kept-indices.md`.
 
 ### Arrays that move
 
-A reallocation gives new memory a copy of the old, and frees the old
-unless it returns null. hic names the new memory by the call, so after
+Reallocation copies old memory into a new block and frees the old block on
+non-null return. hic names the new block after the call. After
 
 ```c
 GC_Peer *tmp = (GC_Peer *)mem_vrealloc(chat->mem, chat->peers, n, sizeof(GC_Peer));
@@ -569,51 +525,45 @@ buffers in the other one. Over the loops of `do_peer_delete` and
 `load_gc_peers`, which delete and add peers, that's 18 reports in the loop
 of `do_gc`, and 6 more in `kill_accepted`.
 
-In C, the array is the same before and after: the same elements with the
-same values. Only its address changes, so a pointer into it from before is
-invalid, unless the reallocation returned null. hic now takes it so:
+In C, the array keeps the same elements and values before and after
+reallocation. Only the base address changes, invalidating existing element
+pointers unless reallocation returned null. hic now models this directly:
 
--   On a way where the reallocation's free stands, the new memory takes the
-    name of the old, with what's in it. A pointer into the old memory from
-    before the call points into the older one of that name, and is left
-    dangling. That way doesn't know the reallocation didn't return null,
-    so the mark is for good.
--   On a way where the result is null, nothing moved.
--   This is done where ways join and where a function ends, so a test of
-    the result right after the call still sees the call as it is.
--   The summary lists the moved arrays by their places. After the call,
-    pointers in the caller into such an array dangle, but in its place.
+-   When reallocation succeeds, the new memory adopts the old name and its
+    contents. Existing pointers into the old memory point to the retired
+    older name and become permanently dangling.
+-   On the null-result path, nothing moved.
+-   hic settles moves at joins and function exits so immediate null checks
+    still observe the raw call result.
+-   Summaries list moved arrays by place. After the call, caller pointers
+    into a moved array dangle, except the array field itself.
 
-The array then has one name on both ways, and stores through
-`chat->peers` change it.
-We measured it first by having `mem_brealloc` return its argument in a copy
-of the C: 24 of the 227 reports go, and 4 come in `group.c`. Built, it takes
-the 18 of the peers away, but not the 6 of `kill_accepted`, which went in
-that copy only because it never frees the old array.
+Both paths then share one array name. Stores through `chat->peers` update
+that array directly. We first tested this by making `mem_brealloc` return its
+argument in a C copy: 24 of 227 reports disappeared, and 4 appeared in
+`group.c`. The real implementation removes all 18 peer reports, while the 6
+`kill_accepted` reports remain because the real code actually frees the old
+array.
 
-The 4 in `group.c` came from somewhere else. `load_group` starts a
-conference with `*g = empty_group_c`, a global that's only ever given
-zeros, and hic took `g->frozen` to point to the object `empty_group_c.frozen`
-points to. Every conference shared that object, so growing the frozen
-peers of one freed it for all. With the array keeping its name, the mark
-reached `wipe_group_chat`. A global only ever given zeros now gives a
-struct the same as a constant of zeros does, as `assignChanges` already
-takes it, and those pointers point to nothing known. `group_delete` clears
-a chat with `empty_gc_chat` the same way. The global has to be constant:
-one that isn't may get pointers through its address, which went without a
-report at first.
+The 4 `group.c` reports had another cause. `load_group` initialises a
+conference with `*g = empty_group_c`, a zero-initialised global, and hic
+assumed `g->frozen` pointed to `empty_group_c.frozen`. Every conference
+shared that object, so growing one conference's frozen peers freed it for
+all. Keeping the array name let that mark reach `wipe_group_chat`. Constant
+zero-initialised globals now behave like zero literals (matching
+`assignChanges`), with unknown pointer targets. `group_delete` clears chats
+with `empty_gc_chat` the same way. The global must be `const`; non-const
+globals can receive pointers via their address, which was missed at first.
 
 Together, the tree goes from 227 reports to 199, and the snapshot from 1185
 to 1079, with nothing new. On the snapshot, most of those gone were
 copies of `empty_gc_chat`.
 
-toxcore reallocates through `mem_vrealloc`, a function of its own. hic
-settled the move where that function ends. Its summary then only said the
-memory had moved, and the result was new memory with nothing known in it.
-`realloc_groupchats` gave `c->chats` such memory, so the loop of `do_gc`
-had the chats under several names (5 reports). A pointer freed through the
-array before such a call, and read through it after, went without a
-report.
+toxcore reallocates through its wrapper `mem_vrealloc`. Earlier, hic settled
+the move at `mem_vrealloc` exit, so its summary reported only a moved block
+and an unknown new allocation. `realloc_groupchats` stored that result into
+`c->chats`, giving `do_gc` multiple names for the chats array (5 reports) and
+missing pointers freed before and read after reallocation.
 
 -   An end that returns the new memory leaves the move as the reallocation
     made it. The summary reads like that of the C library's `realloc`: the
@@ -629,8 +579,7 @@ report.
 
 ### Entries past the count
 
-`group_delete` drops the chats at the end of the array that no longer hold
-a group:
+`group_delete` drops trailing chat slots that no longer contain a group:
 
 ```c
 free_group_secrets(c, i);
@@ -658,9 +607,8 @@ chat seems to hold freed secrets (14 reports).
 A first try did the first two, and the bound reached `do_gc`. It needs
 three more parts before it takes reports away without losing any:
 
--   The places a function leaves dangling have to carry the bound too.
-    Callers mark the elements from those, and without them a read past
-    the count went without a report.
+-   Leftover dangling places must carry the bound too. Callers use them to
+    mark elements; without bounds, reads past the count were missed.
 -   A callee's uses of the elements need a bound too. `group_delete`
     only frees secrets below the count. Earlier calls freed others past it.
 -   A call that may change the count makes the bound go, and
@@ -668,34 +616,31 @@ three more parts before it takes reports away without losing any:
     where the call only makes the count smaller, which the size check
     would have to say in its summary.
 
-The third part isn't enough in `do_gc`. Its loop calls `do_gc_tcp`, and
-that ends in a callback hic doesn't know. Such a callback may make every
-store of the functions a client can call, and `get_new_group_index` counts
-`num_chats` up. So the bound has to hold whatever stores the count. That's
-a fact about the two fields, like the one the size check has for an array
-and its length. Each store to the count is checked where it is:
+The third part is insufficient in `do_gc`. The loop calls `do_gc_tcp` and
+invokes an unknown callback. That callback can execute any store reachable
+from client-callable functions, including `get_new_group_index` incrementing
+`num_chats`. The bound must therefore hold across all count stores, just like
+array-length invariants in the size check. We check every store to the count:
 
--   A store that makes the count smaller keeps the bound.
+-   Decreasing the count keeps the bound valid.
 -   A store that makes the count larger first has to give the entries
     coming in a value as a whole: `c->chats[new_index] = empty_gc_chat`.
     Otherwise it's reported there.
 
-A probe shows how far that gets in `do_gc`. A read of `c->chats[i]` put
-after `do_gc_tcp` is reported as out of bounds, and one put before it
-isn't: the callback may have stored `num_chats`. Only the reads before
-that call are known to be below the count, and those are 1 of the 7
-reports about secrets in the loop. The loop has 33 more reports about the
-connections of a chat, some of them before the callback. We trace those
-first.
+A probe shows how far that gets in `do_gc`. Reading `c->chats[i]` after
+`do_gc_tcp` is reported out of bounds, while reading before it is safe,
+because the callback may modify `num_chats`. Only reads before that call are
+known to be below the count, covering just 1 of the 7 secret reports in the
+loop. The loop also has 33 reports on chat connections, including some before
+the callback. We trace those first.
 
-We built it as a rule about the shape instead, like the list with flags.
-`free_group_secrets` is a loop from `first` to the count that only frees
-the secrets of each entry. `group_delete` counts an index down from the
-count, calls `free_group_secrets` with the index, and stores the index
-to the count right after. Nothing is called or stored between, so the
-store makes the count no larger. The only other store to the count is
-`++c->num_chats` in `get_new_group_index`. The entry at the count gets
-a value as a whole before that, and no call is between the two.
+We implemented a structural rule instead, similar to flagged lists.
+`free_group_secrets` loops from `first` to the count and frees only each
+entry's secrets. `group_delete` decrements an index from the count, calls
+`free_group_secrets`, and immediately stores that index to the count with no
+intervening calls or stores, so the count never grows. The only other store
+to the count is `++c->num_chats` in `get_new_group_index`, preceded
+immediately by overwriting the new entry as a whole.
 
 Every store to the count has one of the two shapes, so no entry below
 the count holds freed secrets. The call in `group_delete` then leaves
@@ -704,17 +649,15 @@ before the call may point to an entry that left, so the array counts
 as moved there. The reallocation that follows moves it anyway. A read
 past the count is for the size check to report.
 
-A store to the count in another shape switches the rule off, and the
-reports come back. The tree goes from 133 reports to 122, and allocates
-no more.
+Any store to the count outside these shapes disables the rule and restores
+the reports. Tree reports drop from 133 to 122 with no extra allocation.
 
-A chat also keeps `moderation.self_secret_sig_key`, a pointer into its
-own secrets. When entries leave, that pointer leaves with its entry, or
-the secrets stay. hic first knew this by the name of the secrets: the
-memory the same entry held at the start. A new chat gets new secrets from
-`get_new_group_index`, which have no entry in their name. Now hic goes by
-the field. Every store to it is zeros, or a pointer into the memory
-`secrets` of the same chat holds:
+Each chat stores `moderation.self_secret_sig_key`, pointing into its own
+`secrets`. When entries are dropped, either this pointer leaves with its
+entry or the secrets remain live. Initially hic matched the secrets by entry
+name, which failed for fresh secrets allocated in `get_new_group_index`. Now
+hic checks the field directly: every store assigns either zero or a pointer
+into the same chat's `secrets`:
 
 ```c
 chat->moderation.self_secret_sig_key = get_sig_sk(&chat->secrets->self_secret_key);
@@ -728,16 +671,15 @@ every entry of the array. A store of another shape switches this off.
 
 ## 3. Kinds of pointer fields
 
-hic infers the kind of each pointer field from all the stores to it:
+hic infers pointer field kinds from all stores to each field:
 
--   owned: given memory a function allocates, and freed through the field,
--   shared: given only pointers a function is given, and never freed
-    through the field,
+-   owned: stores allocated memory and frees it through the field
+-   shared: stores incoming pointers and never frees through the field
 -   handle: given what one function returns (`ev_add`), and given back to
     another (`ev_del`).
 
-A field stored to in more than one of these ways is unknown, and its uses
-are reported.
+Fields stored in multiple conflicting ways are marked unknown, and hic
+reports their uses.
 
 ### Lists
 
@@ -753,26 +695,27 @@ Two facts tell them apart:
     `p = p->next`) has every node freed through it behind. A node read
     ahead isn't one of those.
 
-Copies count as the variable (`pp = p`), and so does a place used the same
-way (`ev->deleted`). A node freed through a copy is behind the variables
-ahead of it too. Both facts hold for lists that end, which is what toxcore
-has. Owned fields show it: an owned field only gets new memory or what
-another owned field held, so no node is reached twice.
+Variable copies (`pp = p`) and places used identically (`ev->deleted`) count
+as the cursor variable. Nodes freed through a copy stay behind any variable
+ahead of that copy. Both facts hold for acyclic lists, which toxcore uses.
+Owned fields enforce acyclicity because they store only fresh allocations or
+values moved from another owned field, so no node has two parents.
 
-A copy made of the variable also gets what's behind it. In
-`wipe_priority_list`, `pp = p; p = p->next;` comes before
-`mem_delete(mem, pp->data)`. The data freed the turn before was behind `p`
-alone, so `pp->data` might have been it. An object freed through a place
-isn't behind that place, as the place still holds it: a second free
-through it is reported. The tree loses the two reports in `TCP_common.c`.
+Copying a cursor variable also copies its behind-set. In
+`wipe_priority_list`, `pp = p; p = p->next;` runs before
+`mem_delete(mem, pp->data)`. Previously, data freed in the prior iteration
+was behind `p` only, so `pp->data` looked aliased. Objects freed through a
+place are not behind that place because the place still points to them; a
+second free through that place is reported. This removes the two reports in
+`TCP_common.c`.
 
-The check needs three more things for them:
+Three additional rules support list walks:
 
--   A dangling pointer knows the object freed, so a read through a variable
-    can leave out what's behind it, also from a place given a value before.
+-   Dangling pointers record the freed object. Reads through a cursor can
+    therefore exclude behind-nodes even from previously assigned places.
 -   The objects reached along a list are beyond the first, not it.
--   The objects reached through one field are apart from those reached
-    through another: the data of the nodes isn't a node.
+-   Objects reached through different fields are disjoint: node data is not
+    a list node.
 
 Group announces are a list linked both ways (`next_announce`,
 `prev_announce`), with the first in `root_announces`. `remove_announces`
@@ -781,21 +724,19 @@ the list hic can't tell the nodes apart, so after the free any node
 reached from the list may be the one freed: 23 reports, through `do_gca`
 up to `tox_iterate`.
 
-In such a list, the next node points back to a node, so does the
-previous one, and the first has none before it. hic takes two fields as a
-list like that when every store to them, and to the field holding the
-first, has one of two shapes:
+In doubly-linked lists, each neighbour points back to the node and the head
+has no predecessor. hic recognises two fields as a doubly-linked list when
+every store to those fields and the head field matches one of two shapes:
 
--   `add`: a new node gets null as previous, the old first gets the new
-    node as previous, the new node gets the old first as next, and the
-    first is then the new node.
--   `take`: the node before (or the field holding the first) gets the next
-    node, and the node after gets the one before.
+-   `add`: sets the new node previous pointer to null, points the old head
+    previous pointer to the new node, sets the new node next pointer to the
+    old head, and updates the head to the new node.
+-   `take`: points the predecessor (or head field) to the next node and the
+    successor to the predecessor.
 
-Then a node taken out is in no field of the list. A function that takes
-out a node it's given says so in its summary. At a call, the free of that
-node leaves no marks on the places the caller reaches from the list
-through those fields.
+An unlinked node is no longer stored in any list field. Summaries record when
+a function unlinks an argument node. At the call site, freeing that node
+leaves no dangling marks on caller places reached through those list fields.
 
 The TCP priority queue is a list with a field for its last node
 (`priority_queue_end`). `add_priority` adds a node after it, and
@@ -808,8 +749,7 @@ The last node of a queue has no next. hic takes two fields as a queue
 when every store to them is null or part of adding a node:
 
 -   The new node is allocated in the same block and gets null as next.
--   The field for the last node is read and stored through one pointer,
-    which nothing changes on the way.
+-   Code reads and updates the tail field through one unchanged pointer.
 -   The node that was last gets the new node as next, and the field
     then gets the new node. No call and no return comes between the null
     and these two stores.
@@ -826,36 +766,35 @@ without it.
 Nodes leave such a queue from the front. `send_pending_data` walks from
 the first node and frees each node behind its cursor. Then it stores the
 cursor as the first node, and null as the last node where the cursor is
-null. Behind an array that may have moved, the queues of two connections
-share their names. So the nodes a call frees from one queue may be the
-first node of the other: 41 reports.
+null. When the connection array may have moved, queues of distinct
+connections share names, so freeing nodes from one queue appears to free
+another queue's head (41 reports).
 
-Nodes only leave a queue from the front when all of this holds:
+Queue removals stay front-only when all of the following hold:
 
--   Every node added to an empty queue goes to one field, the first, in
-    the same `if` that links it after the last node otherwise.
+-   Adding a node to an empty queue updates the head field inside the same
+    `if` statement that appends to the tail otherwise.
 -   That field gets nothing else but null and the cursor of a walk.
--   A walk reads the first node and moves on by `next` in a loop without
-    a return. Right after the loop it stores the cursor to the field it
-    read, and null to the field for the last node where the cursor is
-    null.
--   A call only gets a node as the copy behind the cursor of a walk, or
-    as a new node right before the function returns without adding it.
--   No node is a parameter or returned, and no other field, global or
-    pointer to a variable holds one.
+-   Each walk reads the head and advances by `next` in a loop without
+    returning. Immediately after the loop, it writes the cursor back to the
+    head field and sets the tail field to null if the cursor is null.
+-   A call may pass a node only as the behind-cursor copy in a walk or as an
+    unlinked fresh node right before returning.
+-   We forbid passing nodes as parameters, returning nodes, or storing nodes
+    in other fields, globals, or address-taken variables.
 
-Then no node is in two queues. Nodes freed through the first field are
-in no first, last or next field once the call returns, unless the summary
-of the callee says one is left. So those frees leave no marks on such
-fields in the caller. A variable of the caller that points at a node
-still gets them.
+No node can then belong to two queues. Nodes freed through the head field
+cannot remain in any head, tail, or next field at function exit unless the
+callee summary records a leftover. These frees therefore do not mark queue
+fields in callers, though caller local variables pointing to a node are still
+marked.
 
-toxcore needed one change for this shape. `wipe_priority_list` took the
-first node and freed the list, and left both ends to its two callers,
-which cleared the connection two calls later. Now it takes the
-connection and sets both ends to null, so it's a walk like the other.
-`tcp_free_recv_partial` takes the connection too. The tree goes from 248
-reports to 192, and allocates no more.
+toxcore needed one change for this shape. `wipe_priority_list` previously
+took the head node and left clearing both ends to its callers two calls
+later. Passing the connection lets `wipe_priority_list` clear both ends
+directly, matching the standard walk shape. `tcp_free_recv_partial` now takes
+the connection too. Tree reports drop from 248 to 192 with no extra
+allocation.
 
 The event loop puts off deleting a watch while it runs. `ev_del` asserts
 that the watch isn't deleted yet. Then the watch gets `deleted` set and
@@ -867,18 +806,18 @@ hic takes two fields and a flag as a list like that where a node is put
 first in one shape. The flag is set, then the node gets the old first as
 next, then the field for the first gets the node.
 
-Every node a field of the list points to has its flag set, as long as
-the rest of the program keeps four rules:
+Every reachable list node must have the flag set, assuming the program
+follows four rules:
 
 -   The flag gets no value but true.
 -   The two fields get nothing else but null, and the next of the first
     node where a sweep frees the first and moves on.
--   Nothing takes the address of a field of the list.
--   No node is stored to whole, and none has its bytes set (`memset`,
-    `memcpy`). A struct with a node in it counts as a node.
+-   No code forms the address of a list field.
+-   We forbid overwriting a node as a whole or writing raw bytes (`memset`,
+    `memcpy`). Any struct containing a node counts as a node.
 
-A node with a clear flag is on no list. Freeing it leaves the fields of
-the list as they are.
+A node with a clear flag cannot be on the list, so freeing that node leaves
+list fields untouched.
 
 For the other lists, hic settles the shape for the whole program, and
 takes none where a statement breaks it. The fault then shows up as
@@ -886,40 +825,39 @@ reports in every caller that reaches the list. Not here. Every call
 takes the list to hold, and a freed node to be off it. The code has to
 show both where it could go wrong:
 
--   A statement that breaks one of the four rules is reported on its own
-    line (`watch->deleted gets a value other than true where its node
-    may be on the list of Ev.deleted`).
--   The call that frees a node has to show the flag is clear: the size
-    check knows it there, as it does past the assert in `ev_del`. A node
-    of new memory is off the list too, in a function where no store and
-    no call may set the flag. A free that shows neither is reported
-    (`watch may still be on a list where it's freed`).
+-   Violating any of the four rules produces a report at the offending line
+    (`watch->deleted gets a value other than true where its node may be on
+    the list of Ev.deleted`).
+-   Freeing a node requires proving the flag is clear, which the size check
+    tracks (for example, past the assert in `ev_del`). Freshly allocated
+    nodes are also off the list if no store or call in the function can set
+    the flag. Otherwise hic reports an error (`watch may still be on a list
+    where it's freed`).
 
 A fault in one function is one report in that function.
 
-The tree goes from 197 reports to 161, and allocates 0.5% more. Three
-reports about the flag are left, all from the size check: the watch
-`ev_del` is given, and the watch at both calls of `ev_mod`.
+Tree reports drop from 197 to 161 with 0.5% more allocation. Three flag
+reports remain from the size check: the watch passed to `ev_del`, and the
+watch at both calls to `ev_mod`.
 
 ### One object through many fields
 
 Every TCP connection holds the `Ev` of its `TCP_Connections`, and the
-`TCP_Connections` of every chat holds the `Ev` of the `Messenger`. hic takes
-each such field as a separate object. `running` read through one
-connection is then another number than through the next, and clearing the
-connection changes it. Over a loop of kills, the ways of `ev_del` join.
+`TCP_Connections` of every chat holds the `Ev` of the `Messenger`. hic
+treats each field as a distinct object. Reading `running` through two
+connections yields different numbers, and clearing a connection invalidates
+the cached value. Across a kill loop, `ev_del` paths therefore join.
 
-A shared field gets its value in one place: the constructor stores a
-parameter (`temp->ev = ev`). Each call of the constructor stores the new
-object in a place under another object, and gives it a field reached from
-that same object:
+Constructors initialise shared fields once from a parameter
+(`temp->ev = ev`). Call sites store the new object inside an outer struct
+while passing a field from that same outer struct:
 
 -   `tcp_con->connection = new_tcp_connection(..., tcp_c->ev, ...)`, where
     `tcp_con` is an element of `tcp_c->tcp_connections`.
--   `chat->tcp_conn = new_tcp_connections(..., m->ev, ...)`, where `chat` is
-    an element of `c->chats` and `m` is `c->messenger`. Only the callers of
-    `init_gc_tcp_connection` say which element `chat` is. hic takes that
-    where every call agrees, as it does for sums callers give.
+-   `chat->tcp_conn = new_tcp_connections(..., m->ev, ...)` with `chat` in
+    `c->chats` and `m` equal to `c->messenger`. Only callers of
+    `init_gc_tcp_connection` know which element `chat` is; hic uses that fact
+    when all callers agree, matching caller-supplied sums.
 
 Each gives two paths from the outer object to the same object:
 `tcp_connections[*].connection->ev` is `ev`, and `chats[*].tcp_conn->ev` is
@@ -937,22 +875,20 @@ the C. That takes 20 reports away, and 31 with what callbacks of the client
 change known. The 13 of the TCP server are another case: the watches are
 deleted inside `ev_run`, where the list does hold them.
 
-hic now finds these pairs from the stores, 69 of them in the tree. A
-local given the address of an element once counts as that element, if
-nothing in the block it's declared in changes the array or the index:
-`chat = &c->chats[i]` in the loop of `do_gc`. So does a parameter of a
-static function where every call gives the same kind of element.
+hic now detects 69 such path pairs from stores in the tree. A local assigned
+an element address once counts as that element if its declaring block never
+modifies the array or index, such as `chat = &c->chats[i]` in `do_gc`. Static
+function parameters work similarly when every caller passes the same element
+kind.
 
-The kills wipe the objects they kill, so we needed two more rules.
-`group_delete` stores `empty_gc_chat` over the chat, and
-`kill_tcp_connection` zeroes the connection.
+Because destructors wipe their targets (`group_delete` writes `empty_gc_chat`
+and `kill_tcp_connection` zeroes the connection), we added two rules:
 
 -   A store of zeros only changes the numbers in the cleared place.
     Nothing is read through the null pointers left there.
--   Fields a constructor stores from its parameters are fixed, and so are
-    fields only stored where the object is made. A number read through
-    one only changes with the object behind it. The field itself still
-    changes, as a wipe clears it.
+-   We treat fields initialised from constructor parameters or written only
+    at allocation as fixed. Numbers read through fixed fields change only
+    when the target object changes; wiping the struct still clears the field.
 
 With these, the tree goes from 290 reports to 258: the 32 of the deleted
 list in `group_chats.c` are gone, and nothing new comes. The snapshot
@@ -964,33 +900,32 @@ clears. The spec for the fixed fields calls `new_messenger` in the loop:
 it stores `ev` in the new object, which changes no `ev` of the objects
 made before.
 
-The friend connections hold the `DHT`, and so does the onion client
-they hold: `fr_c->onion_c->dht` is `fr_c->dht`. `remove_friend_conn`
-shrinks the friends of the DHT through both. Lifetimes named the object a
-pointer points into by the path it was read through. Through one path
-the array was freed, and through the other `friends` still pointed to
-it: 8 reports, up to `tox_iterate`.
+Both friend connections and their onion client reference `DHT`, so
+`fr_c->onion_c->dht` equals `fr_c->dht`. `remove_friend_conn` shrinks the DHT
+friends array through both paths. Lifetimes named targets by access
+path. Freeing the array via one path therefore left `friends` pointing to it
+via the other (8 reports up to `tox_iterate`).
 
-Two changes take them away:
+Two changes eliminate these reports:
 
--   Lifetimes names the object a pointer points into through the shorter
-    path, as it names numbers. It does so for a pointer nothing changed
-    since the function started, in an object the function didn't make.
+-   Lifetimes now names pointer targets using the shorter path, matching
+    numeric expressions. This applies to pointers unmodified since function
+    entry inside pre-existing objects.
 -   A pair can come from two fields of one new object. `new_messenger`
     makes the onion client with `m->dht` and keeps it in a local. It
     then gives `new_friend_connections` that local and `m->dht`. Every
     call of the constructor has to do so, and nothing but a call may
     name the constructor.
 
-A pointer read through one path is now dangling after a free through the
-other. hic missed that before.
+Freeing via either path now invalidates pointers read via the other, fixing a
+previous soundness gap.
 
 A field on the shorter path has to be stored once where its object is
 made, and before the store that makes the pair. If `new_messenger`
 stored `m->dht` again after it made the onion client, the two paths would
 lead to two objects. hic took them for one before, for numbers.
 
-The tree goes from 161 reports to 153, and allocates 0.2% less.
+Tree reports drop from 161 to 153 with 0.2% less allocation.
 
 ## 4. Shared objects outlive what holds them
 
@@ -1010,27 +945,26 @@ toxcore registers itself. We listed every object passed back to a callback
     only gives each back to the function of the client, and never reads
     through it. hic checks that: a field holding one is only passed to a
     callback. The client then decides the life of the object.
--   Objects of toxcore, in about 90 registrations. The holder goes first,
-    or the kill of the object unregisters it. `kill_friend_connections` was
-    the one exception: it left `fr_c` as the object of the new connection
-    handler of `net_crypto`, which `kill_messenger` kills after. It now
-    unregisters it, like the other kills. The kill also removes locked
-    friend connections, so removing their callbacks no longer depends on
-    conferences unlocking first.
--   Event callbacks store no object: the user data comes with each call to
+-   toxcore objects (~90 registrations): either the holder is destroyed first
+    or the object's destructor unregisters the callback.
+    `kill_friend_connections` was the one exception: it left `fr_c`
+    registered as `net_crypto`'s new-connection handler, even though
+    `kill_messenger` destroys `net_crypto` later. It now unregisters the
+    handler like other destructors and removes locked friend connections, so
+    callback cleanup no longer depends on conferences unlocking first.
+-   Event callbacks store no user-data object; callers pass user data to
     `tox_iterate`.
 
-`new_dht` registers the handler for data search responses, and
-`kill_dht` unregisters it, both under `#ifdef CHECK_ANNOUNCE_NODE`. hic
-takes an `#ifdef` as a branch that may go either way. One of the ways
-then registers the handler and frees the `DHT` without unregistering it:
-3 reports. `DHT.h` defines the macro for every build, though.
+`new_dht` registers the data search response handler and `kill_dht`
+unregisters it under `#ifdef CHECK_ANNOUNCE_NODE`. Because hic treats
+`#ifdef` as a two-way branch, one path registers the handler and frees `DHT`
+without unregistering (3 reports). `DHT.h` actually defines this macro for
+every build.
 
-hic now takes the branch a file always has. The macro is defined with no
-value earlier in the file, or in a header the file includes by name. The
-definition is outside every `#if` but the guard of the header, and
-nothing in the program undefines the macro. The tree goes from 153
-reports to 150, and allocates no more.
+hic now takes the branch a file always compiles when a macro is defined
+without a value earlier in the file or in an explicitly included header,
+outside any `#if` other than the header guard, and never undefined. Tree
+reports drop from 153 to 150 with no extra allocation.
 
 `ping_new` registers two handlers with the `DHT` as the object, on the
 way out that returns the new `Ping`. If it returns null, `new_dht`
@@ -1044,15 +978,15 @@ changes take them away:
 -   The ways of a callee stay apart past the test of a local that only
     ever holds the result of that one call. They did so for a parameter
     already.
--   An object a constructor made holds the arguments for the fields the
-    constructor keeps (`ping->net`). `ping_kill` then unregisters the
-    handlers on the `Networking_Core` they were registered on.
+-   Constructed objects retain constructor arguments in fields (`ping->net`).
+    `ping_kill` can then unregister handlers on the exact `Networking_Core`
+    used during registration.
 
-The tree goes from 150 reports to 146, and allocates 0.3% more. Two of
-the 146 are new. Two error paths of `new_messenger` kill the onion client
-before the friend connections holding it, and `kill_messenger` kills
-them the other way round. No friend connection exists on those paths
-yet, so nothing reads the onion client there today.
+Tree reports drop from 150 to 146 with 0.3% more allocation, including two
+new reports. Two error paths in `new_messenger` destroy the onion client
+before friend connections, reversing `kill_messenger`'s order. Because no
+friend connection exists on those paths yet, nothing reads the onion client
+there today.
 
 toxcore now kills them in the same order on every path
 (`messenger-kill-order`). With that the tree is at 144.
@@ -1135,32 +1069,33 @@ A full proof would follow each handle from `ev_add` through every copy of
 the object holding it. toxcore keeps to a simpler shape, which hic checks
 instead:
 
--   Only the constructor sets the owner field (`tcp_server->ev`).
+-   The constructor sets the owner field (`tcp_server->ev`), and no other
+    function writes to it.
 -   Every handle stored in a place under that object comes from the owner
     of the same object: `ev_add(tcp_server->ev, ...)` for a connection in
     `tcp_server`.
--   Every handle given back from under the object goes to that owner.
--   Objects holding handles only move between places under the same
-    object, like `move_secure_connection` moving a connection between the
-    queues of one server.
+-   Every handle released from under that object returns to the same owner.
+-   Any struct containing handles may move only between places under the same
+    parent object, as in `move_secure_connection` moving a connection between
+    server queues.
 
 Code that doesn't keep to this gets reported. Taking the owners from the
 API instead would cost nothing, but would hide a wrong owner and stop
 being true without anyone seeing.
 
-We built this for objects a count keeps track of. `ev_add` makes a watch
-and counts `ev->watches_count` up. `ev_del` counts it down with no test,
-so for the size check the count could wrap, and then it had no bound.
+We implemented this for count-tracked objects. `ev_add` creates a watch and
+increments `ev->watches_count`. `ev_del` decrements the count unconditionally,
+so the size check could not rule out wraparound and lost its bound.
 
 First hic finds the two functions by shape:
 
--   One function counts the field up, once, right before it returns a
-    variable only given new memory. It returns nullptr everywhere else.
--   Another counts the field down, once. Before that it returns where a
-    flag of the object is set. After that it sets the flag in a branch
-    that returns, or ends with a call given the object.
--   Nothing else stores to the count or the flag, and every call of both
-    functions is one the program makes.
+-   The maker increments the count once right before returning a fresh
+    allocation. All other paths return nullptr.
+-   The releaser decrements the count once. If the flag is set, it returns
+    early before decrementing. Afterwards, it sets the flag on a returning
+    branch or finishes by passing the object to a call.
+-   No other code modifies the count or flag, and all calls to both functions
+    are internal to the program.
 
 Then the count is the number of objects made and not let go. The size
 check takes it as at least 1 where one is let go, if that object is one
@@ -1173,16 +1108,16 @@ is left to show:
     (`net->ev` for `net->watch`). Or it's such a field of the struct that
     has the place in an array (`tcp_server->ev` for a connection of
     `tcp_server`).
--   Every store to the field is zeros, or a call of the maker with the
-    same holder.
--   A pointer is under a struct where it's the address of a place in it,
-    a local only given that, or a parameter every call gives such a place
-    for. `kill_tcp_secure_connection(tcp_server, con)` has 13 calls, and
-    each gives a connection of that server.
--   A struct with such an object in it is only stored whole from zeros,
-    or from a place under the same struct. Copying its bytes counts as a
-    store.
--   The call the function letting go ends with frees the object.
+-   Every write to the field must store zero or a maker call using the same
+    holder.
+-   We consider a pointer under a struct when it is the address of a struct
+    place, a local assigned only that address, or a parameter passed such a
+    place by every caller. All 13 callers of
+    `kill_tcp_secure_connection(tcp_server, con)` pass a `tcp_server`
+    connection.
+-   Whole-struct stores for structs containing such objects must copy from
+    zero or from another place under the same struct (including byte copies).
+-   The trailing call in the releaser must free the object.
 
 A statement that breaks one of these is reported on its own line. The
 size check takes the count as it is everywhere else. The list with flags
@@ -1191,16 +1126,15 @@ total `ev_run` returns stays in an `int`.
 
 ## 6. Locals
 
-A pointer to a local in memory that lives on past the function is a fault
-unless the function gives that memory another value before it returns.
+Storing a pointer to a local variable in memory that outlives the function is
+a fault unless the function overwrites that memory before returning.
 `Escape.hs` already finds where such pointers are kept.
 
 ## Order and worth
 
-hic reports nothing about lifetimes today, so this adds reports to the
-tree before it takes any away: a report for each place hic can't show is
-safe. We'd measure that first, on the tree and the snapshot, as a new
-kind of report.
+Because hic currently reports nothing about lifetimes, enabling this check
+first adds reports for every place hic cannot prove safe. We will measure
+this baseline on the tree and snapshot as a new report category.
 
 -   1 and 2: freeing and reallocating in a function and across calls. This
     covers most of what goes wrong, and the 63 element pointers.
@@ -1208,19 +1142,17 @@ kind of report.
 -   5: handles, then `kept-indices.md` on top.
 -   6: locals.
 
-Each step gets specs that fail first, and the seeded-fault check gets a
-kind of seed for each: a use after a free, an element pointer used after a
-reallocation, two kills swapped, a destructor that doesn't unregister its
-callback, a free without a reset.
+Each step starts with failing specs and adds a seeded-fault category:
+use-after-free, element pointer used after reallocation, swapped destructors,
+unregistered callback on destruction, and free without reset.
 
 # Alternatives Considered
 
 ## Taking lifetimes as given
 
-That's what hic does today. It means each proof of buffer sizes and
-nullness holds only if no pointer outlives its object, which nothing
-checks. We write that in `doc/model/trust.md` now, and keep it until this
-is done.
+That is what hic does today. Buffer size and nullness proofs hold only when
+no pointer outlives its target, and nothing currently verifies that property. We document this in
+`doc/model/trust.md` and keep it until lifetime checking is complete.
 
 ## Annotations
 

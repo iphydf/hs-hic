@@ -23,14 +23,19 @@ import           Language.Hic.Refined.BufferSize.Integers (Range (..),
                                                            rangeArith,
                                                            unknownRange)
 import           Language.Hic.TestUtils                   (mustParse,
-                                                           mustParseNodes)
+                                                           mustParseNodes,
+                                                           wrapParamAt)
 import           Test.Hspec
 
 -- | Runs buffer size checking on a single file and returns the formatted
 -- error descriptions.
 sizeErrors :: HasCallStack => [Text] -> IO [Text]
-sizeErrors code = do
-    nodes <- mustParseNodes code
+sizeErrors = sizeErrorsOn id
+
+-- | Like 'sizeErrors', transforming the parsed AST before analysis.
+sizeErrorsOn :: HasCallStack => ([C.Node (C.Lexeme Text)] -> [C.Node (C.Lexeme Text)]) -> [Text] -> IO [Text]
+sizeErrorsOn transform code = do
+    nodes <- transform <$> mustParseNodes code
     return [ describe' (errType ei) | ei <- checkBufferSizes [("test.c", nodes)] ]
 
 -- | Like 'sizeErrors', across multiple translation units under 'OpenWorld'.
@@ -70,8 +75,27 @@ through more =
         ] ++ more)
     ]
 
--- | Like 'filesSizeErrors', with an explicit 'World' describing external
--- callers.
+-- | Fixture counting live @Watch@ objects in @Loop.count@ with the given maker
+-- and releaser, plus a reader converting the count to @int32_t@.
+countedLoop :: Text -> Text -> [Text]
+countedLoop add del =
+    [ "#define MAX_WATCHES 65536"
+    , "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+    , "typedef struct Loop { uint32_t count; bool running; Watch *_Nullable deleted; } Loop;"
+    , add
+    , del
+    , "int32_t loop_count(const Loop *_Nonnull l) { return (int32_t)l->count; }"
+    , "Watch *_Nullable use_add(Loop *_Nonnull l) { return loop_add(l, 1); }"
+    , "void use_del(Loop *_Nonnull l, Watch *_Nullable w) { loop_del(l, w); }"
+    ]
+
+countedAdd :: Text
+countedAdd = "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= MAX_WATCHES) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+
+countedDel :: Text
+countedDel = "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+
+-- | Run 'filesSizeErrors' using an explicit 'World' for external callers.
 filesSizeErrorsIn :: HasCallStack => World -> [(FilePath, [Text])] -> IO [Text]
 filesSizeErrorsIn world files = do
     parsed <- traverse (traverse mustParseNodes) files
@@ -1502,6 +1526,69 @@ spec = describe "Buffer sizes" $ do
             , "Watch *_Nullable use_add(Loop *_Nonnull l) { return loop_add(l, 1); }"
             , "void use_del(Loop *_Nonnull l, Watch *_Nullable w) { loop_del(l, w); }"
             ] `shouldBeShort` ["signed l->count to int32_t, most 4294967295"]
+
+        it "doesn't where the flag test lets a flagged object through" $
+            countedLoop countedAdd
+                "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || !w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            `shouldBeShort` ["signed l->count to int32_t, most 4294967295"]
+
+        it "doesn't where a way out after the decrement neither flags nor lets go" $
+            countedLoop countedAdd
+                "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } if (w->sock < 0) { return; } free(w); }"
+            `shouldBeShort` ["signed l->count to int32_t, most 4294967295"]
+
+        it "doesn't where the flag is toggled rather than set" $
+            countedLoop countedAdd
+                "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } if (w->sock < 0) { w->deleted ^= true; } free(w); }"
+            `shouldBeShort` ["signed l->count to int32_t, most 4294967295"]
+
+        it "doesn't where an object with the flag is overwritten whole" $
+            (countedLoop countedAdd countedDel ++ ["void watch_reset(Watch *_Nonnull w) { const Watch z = {0}; *w = z; }"])
+            `shouldBeShort` ["signed l->count to int32_t, most 4294967295"]
+
+        it "doesn't where the holder of the count is overwritten whole" $
+            (countedLoop countedAdd countedDel ++ ["void loop_reset(Loop *_Nonnull l) { const Loop z = {0}; *l = z; }"])
+            `shouldBeShort` ["signed l->count to int32_t, most 4294967295"]
+
+        it "doesn't where the count can wrap around to 0" $
+            [ "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint8_t count; bool running; Watch *_Nullable deleted; uint8_t slots[255]; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; l->slots[l->count] = 1; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            , "Watch *_Nullable use_add(Loop *_Nonnull l) { return loop_add(l, 1); }"
+            , "void use_del(Loop *_Nonnull l, Watch *_Nullable w) { loop_del(l, w); }"
+            ] `shouldBeShort` ["index l->slots[l->count]: has 255, 0..255"]
+
+        it "knows a count of objects can't wrap where making one checks it first" $
+            [ "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint8_t count; bool running; Watch *_Nullable deleted; uint8_t slots[255]; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= 255) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; l->slots[l->count] = 1; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            , "Watch *_Nullable use_add(Loop *_Nonnull l) { return loop_add(l, 1); }"
+            , "void use_del(Loop *_Nonnull l, Watch *_Nullable w) { loop_del(l, w); }"
+            ] `shouldBeShort` []
+
+        let watches bound extra =
+                [ "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+                , "typedef struct Loop { uint8_t count; bool running; Watch *_Nullable deleted; uint8_t slots[255]; } Loop;"
+                , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= " <> bound <> ") { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+                , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; l->slots[l->count] = 1; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+                , "Watch *_Nullable use_add(Loop *_Nonnull l) { return loop_add(l, 1); }"
+                , "void use_del(Loop *_Nonnull l, Watch *_Nullable w) { loop_del(l, w); }"
+                ] ++ extra
+
+        it "doesn't where a struct holding the count's struct is overwritten whole" $
+            watches "255"
+                [ "typedef struct Outer { Loop loop; int x; } Outer;"
+                , "void reset(Outer *_Nonnull o) { const Outer z = {0}; *o = z; }"
+                ] `shouldBeShort` ["index l->slots[l->count]: has 255, 0..255"]
+
+        it "doesn't where a call writes over the count's struct" $
+            watches "255" ["void reset(Loop *_Nonnull l) { memset(l, 0, sizeof(Loop)); }"]
+                `shouldBeShort` ["index l->slots[l->count]: has 255, 0..255"]
+
+        it "doesn't where the bound tested is more than the count can hold" $
+            watches "300" [] `shouldBeShort` ["index l->slots[l->count]: has 255, 0..255"]
 
         it "knows a field divided by a number from what the field is ever given" $
             [ "typedef int32_t wait_cb(void *_Nullable self, int32_t max);"
@@ -3260,6 +3347,95 @@ spec = describe "Buffer sizes" $ do
             , "    return 1;"
             , "}"
             ] `shouldBeShort` ["save_peer#2 vs #3: unknown, up to 4294967295", "past data + peer_size: unknown, 1..129"]
+
+        describe "loop sum soundness" $ do
+            it "doesn't synthesize a loop sum when an unsigned counter can underflow" $
+                [ "void bad(void) {"
+                , "    uint8_t buf[8];"
+                , "    uint8_t rem = 5;"
+                , "    for (uint32_t i = 0; i < 100; ++i) {"
+                , "        buf[i] = 0;"
+                , "        --rem;"
+                , "    }"
+                , "}"
+                ] `shouldBeShort` ["index buf[i]: has 8, 0..99"]
+
+            it "keeps the loop sum when the unsigned decrement is guarded against underflow" $
+                [ "void ok(void) {"
+                , "    uint8_t buf[8];"
+                , "    uint8_t rem = 5;"
+                , "    for (uint32_t i = 0; i < 100 && rem > 0; ++i) {"
+                , "        buf[i] = 0;"
+                , "        --rem;"
+                , "    }"
+                , "}"
+                ] `shouldBeShort` []
+
+            it "doesn't synthesize a loop sum when a narrower unsigned counter can overflow" $
+                [ "void bad(void) {"
+                , "    uint8_t buf[256];"
+                , "    uint8_t b = 0;"
+                , "    for (uint32_t i = 0; i < 300; ++i) {"
+                , "        buf[i] = 0;"
+                , "        ++b;"
+                , "    }"
+                , "}"
+                ] `shouldBeShort` ["index buf[i]: has 256, 0..299"]
+
+            it "keeps the loop sum for a narrower unsigned counter when the trip count prevents wraparound" $
+                [ "void ok(void) {"
+                , "    uint8_t buf[200];"
+                , "    uint8_t b = 0;"
+                , "    for (uint32_t i = 0; i < 200; ++i) {"
+                , "        buf[b] = 0;"
+                , "        assert(b == i);"
+                , "        ++b;"
+                , "    }"
+                , "}"
+                ] `shouldBeShort` []
+
+            it "doesn't treat side effects inside &&, ||, ?:, or sizeof as unconditional loop steps" $
+                [ "void bad_and(void) {"
+                , "    uint8_t buf[8];"
+                , "    uint32_t rem = 5;"
+                , "    for (uint32_t i = 0; i < 100; ++i) {"
+                , "        buf[i] = 0;"
+                , "        if (0 && --rem) { break; }"
+                , "    }"
+                , "}"
+                , "void bad_or(void) {"
+                , "    uint8_t buf[9];"
+                , "    uint32_t rem = 5;"
+                , "    for (uint32_t i = 0; i < 100; ++i) {"
+                , "        buf[i] = 0;"
+                , "        if (1 || --rem) { continue; }"
+                , "    }"
+                , "}"
+                , "void bad_ternary(bool flag) {"
+                , "    uint8_t buf[10];"
+                , "    uint32_t rem = 5;"
+                , "    for (uint32_t i = 0; i < 100; ++i) {"
+                , "        buf[i] = 0;"
+                , "        const uint32_t t = flag ? --rem : 0;"
+                , "        if (t > 1000) { break; }"
+                , "    }"
+                , "}"
+                , "size_t bad_sizeof(int32_t x) {"
+                , "    uint8_t buf[11];"
+                , "    uint32_t rem = 5;"
+                , "    size_t s = sizeof(x + 1);"
+                , "    for (uint32_t i = 0; i < 100; ++i) {"
+                , "        buf[i] = 0;"
+                , "        s += sizeof(--rem);"
+                , "    }"
+                , "    return s;"
+                , "}"
+                ] `shouldBeShort`
+                [ "index buf[i]: has 8, 0..99"
+                , "index buf[i]: has 9, 0..99"
+                , "index buf[i]: has 10, 0..99"
+                , "index buf[i]: has 11, 0..99"
+                ]
 
         it "knows a count added to with what a call gives back of what's left is at most what there was room for" $
             [ "typedef struct Node { uint8_t pk[32]; } Node;"
@@ -5328,7 +5504,7 @@ spec = describe "Buffer sizes" $ do
 
         it "knows an offset moved a record for each one counted is so many records" $
             [ "typedef struct Rec { bool used; uint8_t a[12]; } Rec;"
-            , "uint32_t f(const Rec *recs, uint32_t num_recs) {"
+            , "uint32_t f(const Rec *recs, uint16_t num_recs) {"
             , "  uint32_t num = 0;"
             , "  uint32_t off = 0;"
             , "  for (uint32_t i = 0; i < num_recs; ++i) {"
@@ -5342,9 +5518,25 @@ spec = describe "Buffer sizes" $ do
             , "}"
             ] `shouldBeShort` []
 
-        it "reports an assert of another size for the records counted" $
+        it "doesn't assume a scaled offset can't wrap when the trip count is unbounded" $
             [ "typedef struct Rec { bool used; uint8_t a[12]; } Rec;"
             , "uint32_t f(const Rec *recs, uint32_t num_recs) {"
+            , "  uint32_t num = 0;"
+            , "  uint32_t off = 0;"
+            , "  for (uint32_t i = 0; i < num_recs; ++i) {"
+            , "    if (recs[i].used) {"
+            , "      off += 12;"
+            , "      ++num;"
+            , "    }"
+            , "  }"
+            , "  assert(num < 400000000);"
+            , "  return off;"
+            , "}"
+            ] `shouldBeShort` ["assert num < 400000000"]
+
+        it "reports an assert of another size for the records counted" $
+            [ "typedef struct Rec { bool used; uint8_t a[12]; } Rec;"
+            , "uint32_t f(const Rec *recs, uint16_t num_recs) {"
             , "  uint32_t num = 0;"
             , "  uint32_t off = 0;"
             , "  for (uint32_t i = 0; i < num_recs; ++i) {"
@@ -5360,7 +5552,7 @@ spec = describe "Buffer sizes" $ do
 
         it "reports such an assert where a way round counts without moving the offset" $
             [ "typedef struct Rec { bool used; uint8_t a[12]; } Rec;"
-            , "uint32_t f(const Rec *recs, uint32_t num_recs) {"
+            , "uint32_t f(const Rec *recs, uint16_t num_recs) {"
             , "  uint32_t num = 0;"
             , "  uint32_t off = 0;"
             , "  for (uint32_t i = 0; i < num_recs; ++i) {"
@@ -6560,3 +6752,44 @@ spec = describe "Buffer sizes" $ do
                         (setLinear "s" (Just ("u", 0))
                             (setRange "z" (Range (Just 0) (Just 10)) noFacts)))
             lowerLin facts (Lin (Map.fromList [("a", 1), ("z", 1)]) 0) `shouldBe` Nothing
+
+    describe "annotated parameter wrappers" $ do
+        let placeCode =
+                [ "typedef struct Item { uint8_t *data; uint32_t data_length; } Item;"
+                , "typedef struct Box { Item items[4]; } Box;"
+                , "static Item *slot(Box *a, Box *b) { return &b->items[0]; }"
+                ]
+
+        it "reports OOB on a returned place when an earlier parameter uses NonNullParam" $
+            sizeErrorsOn (wrapParamAt "slot" 0 C.NonNullParam)
+                (placeCode ++
+                [ "uint8_t bad(Box *a, Box *b) { if (a->items[0].data_length < 100) { return 0; } Item *it = slot(a, b); return it->data[50]; }"
+                ]) >>= (`shouldMatchList` ["index it->data[50]: has 0, 50..50"])
+
+        it "tracks a returned place when an earlier parameter uses NullableParam" $
+            sizeErrorsOn (wrapParamAt "slot" 0 C.NullableParam)
+                (placeCode ++
+                [ "uint8_t ok(Box *a, Box *b) { if (b->items[0].data_length < 100) { return 0; } Item *it = slot(a, b); return it->data[50]; }"
+                ]) >>= (`shouldMatchList` [])
+
+        it "does not treat a nullable array of nonnull elements as a nonnull parameter" $
+            [ "static void callee(int *_Nonnull arr[], uint32_t flag) { if (arr == nullptr) { assert(flag == 0); } }"
+            , "void bad(int *_Nonnull arr[]) { callee(arr, 5); }"
+            ] `shouldBeShort` ["callee asserts 5 == 0"]
+
+        it "treats a nonnull array parameter and a nonnull owner parameter as nonnull" $
+            [ "static void callee(const uint8_t *p, uint32_t flag) { if (p == nullptr) { assert(flag == 0); } }"
+            , "void ok_array(const uint8_t arr[_Nonnull 4]) { callee(arr, 5); }"
+            , "void ok_owner(uint8_t *_Nonnull owner p) { callee(p, 5); }"
+            ] `shouldBeShort` []
+
+        it "checks snprintf and memchr buffer sizes" $
+            [ "int bad_snprintf(char buf[_Nonnull 8]) { return snprintf(buf, 16, \"hi\"); }"
+            , "int ok_snprintf(char buf[_Nonnull 8]) { return snprintf(buf, 8, \"hi\"); }"
+            , "int ok_snprintf_null(void) { return snprintf(nullptr, 0, \"hi\"); }"
+            , "const void *bad_memchr(const uint8_t buf[_Nonnull 4]) { return memchr(buf, 0, 8); }"
+            , "const void *ok_memchr(const uint8_t buf[_Nonnull 4]) { return memchr(buf, 0, 4); }"
+            ] `shouldBeShort`
+            [ "snprintf#1 vs #2: has 8, up to 16"
+            , "memchr#1 vs #3: has 4, up to 8"
+            ]

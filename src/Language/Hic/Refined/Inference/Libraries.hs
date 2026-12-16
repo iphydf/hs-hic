@@ -35,6 +35,62 @@ libraryDecls = map (foldFix (Fix . first (fmap windowsName))) $ either (error . 
     , "    cmp_writer *_Nonnull write;"
     , "};"
     , "void cmp_init(cmp_ctx_t *_Nonnull ctx, void *buf, cmp_reader *_Nonnull read, cmp_skipper *_Nonnull skip, cmp_writer *_Nonnull write);"
+    -- C standard library (<string.h>, <stdlib.h>, <stdio.h>):
+    -- C99/C11 requires valid (non-null) pointers for mem*/str* functions even
+    -- when the byte count is 0 (7.24.1p2).
+    , "void *_Nonnull memcpy(void *_Nonnull dst, const void *_Nonnull src, size_t n);"
+    , "void *_Nonnull memmove(void *_Nonnull dst, const void *_Nonnull src, size_t n);"
+    , "void *_Nonnull memset(void *_Nonnull dst, int c, size_t n);"
+    , "int memcmp(const void *_Nonnull s1, const void *_Nonnull s2, size_t n);"
+    , "void *_Nullable memchr(const void *_Nonnull s, int c, size_t n);"
+    , "size_t strlen(const char *_Nonnull s);"
+    , "size_t strnlen(const char *_Nonnull s, size_t maxlen);"
+    , "char *_Nullable strchr(const char *_Nonnull s, int c);"
+    , "char *_Nullable strrchr(const char *_Nonnull s, int c);"
+    , "char *_Nullable strstr(const char *_Nonnull haystack, const char *_Nonnull needle);"
+    , "char *_Nullable strpbrk(const char *_Nonnull s, const char *_Nonnull accept);"
+    , "size_t strspn(const char *_Nonnull s, const char *_Nonnull accept);"
+    , "size_t strcspn(const char *_Nonnull s, const char *_Nonnull reject);"
+    , "int strcmp(const char *_Nonnull s1, const char *_Nonnull s2);"
+    , "int strncmp(const char *_Nonnull s1, const char *_Nonnull s2, size_t n);"
+    , "char *_Nonnull strcpy(char *_Nonnull dst, const char *_Nonnull src);"
+    , "char *_Nonnull strncpy(char *_Nonnull dst, const char *_Nonnull src, size_t n);"
+    , "char *_Nonnull strcat(char *_Nonnull dst, const char *_Nonnull src);"
+    , "char *_Nonnull strncat(char *_Nonnull dst, const char *_Nonnull src, size_t n);"
+    , "char *_Nullable strdup(const char *_Nonnull s);"
+    , "typedef int qsort_cmp_cb(const void *a, const void *b);"
+    , "void qsort(void *_Nonnull base, size_t nmemb, size_t size, qsort_cmp_cb *_Nonnull compar);"
+    , "void *_Nullable bsearch(const void *_Nonnull key, const void *_Nonnull base, size_t nmemb, size_t size, qsort_cmp_cb *_Nonnull compar);"
+    , "int atoi(const char *_Nonnull nptr);"
+    , "long atol(const char *_Nonnull nptr);"
+    , "long strtol(const char *_Nonnull nptr, char *_Nullable *_Nullable endptr, int base);"
+    , "unsigned long strtoul(const char *_Nonnull nptr, char *_Nullable *_Nullable endptr, int base);"
+    , "long long strtoll(const char *_Nonnull nptr, char *_Nullable *_Nullable endptr, int base);"
+    , "unsigned long long strtoull(const char *_Nonnull nptr, char *_Nullable *_Nullable endptr, int base);"
+    , "double strtod(const char *_Nonnull nptr, char *_Nullable *_Nullable endptr);"
+    , "char *_Nullable getenv(const char *_Nonnull name);"
+    , "void *_Nullable malloc(size_t size);"
+    , "void *_Nullable calloc(size_t nmemb, size_t size);"
+    , "void *_Nullable realloc(void *_Nullable ptr, size_t size);"
+    , "void free(void *_Nullable ptr);"
+    -- <stdio.h>: snprintf/vsnprintf allow dst == nullptr when n == 0 (C99 7.19.6.5p2),
+    -- so dst nullability is enforced via paired length in Env.builtinFunctions.
+    , "int snprintf(char *_Nullable s, size_t n, const char *_Nonnull format, ...);"
+    , "int vsnprintf(char *_Nullable s, size_t n, const char *_Nonnull format, va_list ap);"
+    , "int sprintf(char *_Nonnull s, const char *_Nonnull format, ...);"
+    , "int printf(const char *_Nonnull format, ...);"
+    , "int fprintf(void *_Nonnull stream, const char *_Nonnull format, ...);"
+    , "int sscanf(const char *_Nonnull s, const char *_Nonnull format, ...);"
+    , "int puts(const char *_Nonnull s);"
+    , "int fputs(const char *_Nonnull s, void *_Nonnull stream);"
+    , "void *_Nullable fopen(const char *_Nonnull pathname, const char *_Nonnull mode);"
+    , "int fclose(void *_Nonnull stream);"
+    , "size_t fread(void *_Nullable ptr, size_t size, size_t nmemb, void *_Nonnull stream);"
+    , "size_t fwrite(const void *_Nullable ptr, size_t size, size_t nmemb, void *_Nonnull stream);"
+    , "int fseek(void *_Nonnull stream, long offset, int whence);"
+    , "long ftell(void *_Nonnull stream);"
+    , "int feof(void *_Nonnull stream);"
+    , "int ferror(void *_Nonnull stream);"
     -- POSIX: an IPv6 address is 16 bytes (also used for multicast group
     -- membership in @ipv6_mreq@).
     , "struct in6_addr {"
@@ -52,14 +108,15 @@ libraryDecls = map (foldFix (Fix . first (fmap windowsName))) $ either (error . 
     , "};"
     -- POSIX: address returned by @getaddrinfo@. Headers declare @ai_addr@ as
     -- @struct sockaddr *@, but @ai_addrlen@ is a byte count covering all
-    -- address families, so it is typed as @uint8_t *@ here.
+    -- address families, and POSIX guarantees every returned entry has a
+    -- non-null @ai_addr@, so it is typed as @uint8_t *_Nonnull@ here.
     , "struct addrinfo {"
     , "    int ai_flags;"
     , "    int ai_family;"
     , "    int ai_socktype;"
     , "    int ai_protocol;"
     , "    uint32_t ai_addrlen;"
-    , "    uint8_t *ai_addr;"
+    , "    uint8_t *_Nonnull ai_addr;"
     , "    char *ai_canonname;"
     , "    struct addrinfo *ai_next;"
     , "};"
@@ -142,9 +199,8 @@ callbackLengths = Map.fromList
     , ("cmp_writer", [(1, 2)])
     ]
 
--- | Maps OS struct names to @(bufferField, lengthField)@ pairs whose names do
--- not match hic's automatic pairing heuristics (e.g. @getaddrinfo@'s
--- @ai_addr@/@ai_addrlen@).
+-- | Map OS struct names to @(bufferField, lengthField)@ pairs that miss
+-- automatic pairing heuristics (e.g. @ai_addr@/@ai_addrlen@ in @getaddrinfo@).
 fieldLengths :: Map Text [(Text, Text)]
 fieldLengths = Map.fromList
     [ ("addrinfo", [("ai_addr", "ai_addrlen")])

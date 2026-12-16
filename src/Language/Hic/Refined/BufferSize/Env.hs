@@ -55,6 +55,10 @@ module Language.Hic.Refined.BufferSize.Env
     , typesIn
     , stringBytes
     , subnodes
+    , topSubnodes
+    , unaryFields
+    , structsWithin
+    , structsAround
     , zeroInitialiser
     , isNullptr
     , stripped
@@ -76,6 +80,8 @@ import qualified Data.Text                                as T
 import           Language.Cimple                          (Lexeme (..),
                                                            NodeF (..))
 import qualified Language.Cimple                          as C
+import           Language.Hic.Core.AstUtils               (getParamName,
+                                                           unwrapParam)
 import           Language.Hic.Refined.BufferSize.Facts    (Lin)
 import           Language.Hic.Refined.BufferSize.Integers
 import           Language.Hic.Refined.BufferSize.Paths    (Step)
@@ -123,14 +129,14 @@ data Signature = Signature
 data Env = Env
     { envConstants    :: Map Text Range
     , envConstForms   :: Map Text (C.Node (Lexeme Text))
-      -- ^ Defining AST expression for each @#define@ whose value varies across
-      -- platforms (@lo /= hi@).
+      -- ^ Defining AST expression for a @#define@ with platform-dependent
+      -- values (@lo /= hi@).
     , envEnums        :: Map Text IntType
       -- ^ Enum types (keyed by tag and typedef name) mapped to their
       -- underlying 'IntType'.
     , envConstTypes   :: Map Text IntType
     , envTypeSizes    :: Map Text Range
-      -- ^ Byte size ranges of structs, unions, typedefs, and enums.
+      -- ^ Byte size ranges of structs, unions, typedefs and enums.
     , envStructs      :: Map Text (Map Text CType)
     , envFieldOrder   :: Map Text [Text]
       -- ^ Struct field names in declaration order (present only when every
@@ -151,8 +157,8 @@ data Env = Env
       -- ^ Minimum number of elements guaranteed in a function's returned
       -- pointer.
     , envReturnsSized :: Map Text Lin
-      -- ^ Minimum element count of a function's non-null return value as a
-      -- linear expression over its integer parameters (@#k@).
+      -- ^ Minimum element count of a non-null return value as a linear
+      -- expression over integer parameters (@#k@).
     , envReturnsInto  :: Map Text (Int, Lin)
       -- ^ Functions returning a pointer offset into parameter @k@ (0-based) by
       -- a linear expression over integer parameters (@#k@), whenever non-null.
@@ -167,8 +173,8 @@ data Env = Env
       -- index @k@ to constant @d@ such that any non-negative result is
       -- @>= param_k + d@.
     , envBelow        :: Map Text Int
-      -- ^ Unsigned-returning function whose result is strictly less than
-      -- parameter @k@ (0-based) when @param_k >= 1@, or 0 otherwise.
+      -- ^ Unsigned-returning function returning less than parameter @k@
+      -- (0-based) when @param_k >= 1@ or 0 otherwise.
     , envAtMostUnless :: Map Text (Integer, Map Int Integer)
       -- ^ Like 'envAtMost' for unsigned-returning functions, except when the
       -- return value equals the stored sentinel for "none" (typically the
@@ -188,8 +194,7 @@ data Env = Env
       -- places guaranteed when a function reports success (returns @true@ or
       -- 0).
     , envReturnsPlace :: Map Text ParamPlace
-      -- ^ Parameter-rooted location whose address a pointer-returning function
-      -- returns whenever non-null.
+      -- ^ Parameter-rooted location returned by address on non-null return.
     , envCallPlaces   :: Map Text [ParamPlace]
       -- ^ Paired length/count places accessed through a function's parameters,
       -- instantiated at call sites so call summaries can refer to them.
@@ -213,14 +218,13 @@ data Env = Env
       -- ^ Negative return ranges for functions that otherwise return
       -- non-negative values converted to their return type.
     , envAllocSizes   :: Map Text [Int]
-      -- ^ Allocator functions (via @GNU_ALLOC_SIZE@ or builtins): 1-based
-      -- parameter indices whose product gives the allocated byte size.
+      -- ^ Allocator functions (@GNU_ALLOC_SIZE@ or builtins) with 1-based
+      -- parameter indices that multiply to the byte size.
     , envZeroed       :: Set.Set Text
-      -- ^ Functions whose returned memory is guaranteed zero-initialised
-      -- whenever non-null.
+      -- ^ Functions that always return zero-initialised memory when non-null.
     , envZeroConsts   :: Set.Set Text
-      -- ^ Constant definitions whose initialisers are all zeros (used to
-      -- zero-assign structs).
+      -- ^ Constant definitions with all-zero initialisers (used to zero-assign
+      -- structs).
     , envComparators  :: Map Text Integer
       -- ^ Comparator functions passed exclusively to @qsort@: minimum element
       -- byte size across all call sites.
@@ -246,9 +250,8 @@ data Env = Env
       -- ^ Range of values ever stored into each integer field
       -- @(struct, field)@.
     , envFollowed     :: Set.Set Text
-      -- ^ Structs whose entire lifetime is tracked from creation to release:
-      -- their fields do not implicitly start at zero and only ever take values
-      -- recorded in 'envFieldRanges'.
+      -- ^ Structs tracked from creation to release. Fields do not implicitly
+      -- start at zero and only receive values recorded in 'envFieldRanges'.
     , envFields       :: Map (Text, Text) Integer
       -- ^ Minimum element count pointed to by each pointer field
       -- @(struct, field)@ across all stores.
@@ -264,8 +267,8 @@ data Env = Env
       -- ^ Defined functions mapped to 0-based indices of pointer parameters
       -- they may retain past a call.
     , envClosed       :: Set.Set Text
-      -- ^ Static functions whose call sites are all visible in the program,
-      -- plus closed function types from 'envThrough'.
+      -- ^ Static functions with all call sites visible in the program plus
+      -- closed function types from 'envThrough'.
     , envThrough      :: Map Text [Text]
       -- ^ Closed function types mapped to the candidate functions used with
       -- that type (invoked only by name or through the type); indirect calls
@@ -276,8 +279,8 @@ data Env = Env
     , envUnnamed      :: Set.Set Text
       -- ^ Functions never called by name and never referenced as a value.
     , envHolds        :: Map Text (Set.Set Int)
-      -- ^ 0-based indices of parameters from which a function only reads
-      -- pointers without storing through them.
+      -- ^ 0-based indices of pointer parameters that a function only reads and
+      -- never writes through.
     , envGiven        :: Map Text (Map Int Range)
       -- ^ Hull of integer argument ranges passed across all callers of a
       -- closed function (0-based parameter position).
@@ -314,9 +317,8 @@ data Env = Env
       -- ^ Minimum byte length (including NUL terminator) of each string
       -- @#define@.
     , envHeldPuts     :: Map Text (Map (Int, Text) [Int])
-      -- ^ For each function and @(paramIdx, arrayField)@, parameter indices
-      -- whose values may be inserted into the lookup-table array; absent
-      -- functions may write arbitrary values.
+      -- ^ Parameter indices inserted into lookup-table @(paramIdx, arrayField)@
+      -- per function. Absent functions may write arbitrary values.
     , envHeldReturns  :: Map Text HeldReturn
       -- ^ Functions returning a lookup-table array element or negative
       -- sentinels.
@@ -332,11 +334,10 @@ data Env = Env
       -- ^ Value ranges written through write-only integer pointer parameters
       -- (0-based position) when a function reports success.
     , envStores       :: Map Text (Map Int (Range, Map Int Integer))
-      -- ^ For integer pointer parameters (0-based position) that a function
-      -- only stores/reads through or compares with @nullptr@:
-      -- @(range, maxAboveParam)@ bounding written values absolutely and
-      -- relative to integer parameters. After a call, the pointee holds either
-      -- such a value or its prior value.
+      -- ^ Bounds @(range, maxAboveParam)@ on values written through an integer
+      -- pointer parameter (0-based) that a function only reads, writes or
+      -- compares with @nullptr@. After a call, the pointee contains a bounded
+      -- value or retains the prior value.
     }
 
 -- | A struct buffer field paired with its element-capacity/length field. When
@@ -367,9 +368,8 @@ data Registered = Registered
       -- ^ Functions assigned by name to a callback field; their companion
       -- objects may hold arbitrary values.
     , rdKept      :: Map Text (Set.Set Text)
-      -- ^ Companion fields written only from parameters alongside a callback
-      -- registration, so values stored at registration persist for that
-      -- callback.
+      -- ^ Companion fields written only from parameters during callback
+      -- registration. Values stored at registration persist for that callback.
     }
 
 noneRegistered :: Registered
@@ -387,9 +387,9 @@ data HeldReturn = HeldReturn
     }
     deriving (Show, Eq)
 
--- | Lookup-table field @hiField@ of struct @hiStruct@ whose integer array
--- @hiArray@ supplies indices into paired buffer @hiBuffer@ (with length
--- @hiLength@) of the same struct.
+-- | Lookup-table field @hiField@ in @hiStruct@. The integer array @hiArray@
+-- supplies indices into paired buffer @hiBuffer@ (length @hiLength@) in the
+-- same struct.
 data HeldIndex = HeldIndex
     { hiStruct :: Text
     , hiField  :: Text
@@ -415,7 +415,7 @@ data ConstDef
       -- ^ Enumerator without an explicit value: 1 greater than the previous
       -- enumerator, or 0 if first.
 
--- | Origin of a constant's C type.
+-- | Origin of a constant C type.
 data ConstKind
     = Defined
       -- ^ @#define@ macro: type inferred from its value expression.
@@ -581,8 +581,7 @@ collectEnvOf nodes =
             }
         typedefs = Map.fromList (concatMap (typedefsOf env0) nodes)
         env1 = env0 { envTypedefs = typedefs }
-        -- Infer each constant's 'IntType', resolving referenced constants up
-        -- to @depth@.
+        -- Infer the 'IntType' of constants up to @depth@ references.
         constT :: Int -> Text -> Maybe IntType
         constT d name
             | d <= 0 = Nothing
@@ -727,14 +726,14 @@ constDefs (Fix node) = case node of
     go prev ((name, mValue):rest) =
         (name, maybe (ConstAfter prev) (ConstExpr Enumerated) mValue) : go (Just name) rest
 
--- | Extract an enumerator's name and optional value expression.
+-- | Extract enumerator name and optional value expression.
 enumeratorOf :: C.Node (Lexeme Text) -> [(Text, Maybe (C.Node (Lexeme Text)))]
 enumeratorOf (Fix n) = case n of
     Enumerator (L _ _ name) mValue -> [(name, mValue)]
     Commented _ e                  -> enumeratorOf e
     _                              -> []
 
--- | Constant definitions whose initialisers are all zeros.
+-- | Constant definitions with all-zero initialisers.
 zeroConstsOf :: C.Node (Lexeme Text) -> [Text]
 zeroConstsOf (Fix node) = case node of
     ConstDefn _ _ (L _ _ name) e | zeroInitialiser e -> [name]
@@ -750,10 +749,10 @@ zeroInitialiser (Fix n) = case n of
     LiteralExpr C.Bool (L _ _ "false") -> True
     _                                  -> isNullptr (Fix n)
 
--- | Functions guaranteed to return zero-initialised memory (or @nullptr@):
--- standard zeroing allocators ('Platform.returnsZeros'), functions forwarding
--- their result, and functions that @memset@ their entire allocated buffer to 0
--- before returning it without mutating or leaking it first.
+-- | Functions returning zero-initialised memory or @nullptr@: zeroing
+-- allocators ('Platform.returnsZeros'), forwarding wrappers and functions that
+-- @memset@ the full buffer to 0 before returning without mutating or leaking
+-- the pointer.
 zeroedFunctions :: Map Text [Int] -> [C.Node (Lexeme Text)] -> Set.Set Text
 zeroedFunctions allocSizes nodes = grow (Set.filter Platform.returnsZeros (Map.keysSet allocSizes))
   where
@@ -767,8 +766,8 @@ zeroedFunctions allocSizes nodes = grow (Set.filter Platform.returnsZeros (Map.k
             -- Locals initialised directly from a function call.
             given = Map.fromList [ (v, call) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just rhs)) <- stmts, Just call <- [callOf rhs] ]
             assigned = [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- concatMap subnodes stmts ]
-            -- Return 'True' if @v@'s pointee may be written or passed to any
-            -- call other than its full @memset@.
+            -- Return 'True' if @v@ may be written or passed to any call besides
+            -- a full @memset@.
             filledIn v = or
                 [ case e of
                     AssignExpr lhs _ _ -> rootedAt v lhs
@@ -824,8 +823,8 @@ zeroedFunctions allocSizes nodes = grow (Set.filter Platform.returnsZeros (Map.k
         BinaryExpr a C.BopNe (Fix (LiteralExpr C.ConstId (L _ _ "nullptr"))) -> isVar v a
         _                                                                   -> False
 
--- | Functions annotated with @GNU_ALLOC_SIZE@ ('AttrAllocSize') and the
--- 1-based argument positions whose product gives the allocated byte size.
+-- | Functions with @GNU_ALLOC_SIZE@ ('AttrAllocSize') mapped to 1-based
+-- argument positions that multiply to the allocated byte size.
 allocSizesOf :: C.Node (Lexeme Text) -> [(Text, [Int])]
 allocSizesOf (Fix node) = case node of
     AttrAllocSize ls decl ->
@@ -935,8 +934,7 @@ enumType values
 isIntegerType :: Env -> CType -> Bool
 isIntegerType env = isJust . integerType env
 
--- | Parse a declaration's base type and pointer depth, stripping qualifiers
--- (without array dimensions).
+-- | Parse base type and pointer depth without qualifiers or array dimensions.
 typeOfDecl :: C.Node (Lexeme Text) -> CType
 typeOfDecl (Fix node) = case node of
     TyStd (L _ _ n)         -> CType n 0 []
@@ -961,10 +959,8 @@ declType env = declTypeWith env (const unknownRange)
 -- | Like 'declType', using @sizeofExpr@ to resolve @sizeof(expr)@ inside array
 -- dimensions.
 declTypeWith :: Env -> (C.Node (Lexeme Text) -> Range) -> C.Node (Lexeme Text) -> Maybe (Text, CType)
-declTypeWith env sizeofExpr (Fix node) = case node of
+declTypeWith env sizeofExpr p = case unFix (unwrapParam p) of
     VarDecl ty (L _ _ name) dims -> Just (name, (typeOfDecl ty) { ctDims = map (dimOf (envConstRangeWith env sizeofExpr)) dims })
-    NonNullParam d               -> declTypeWith env sizeofExpr d
-    NullableParam d              -> declTypeWith env sizeofExpr d
     _                            -> Nothing
 
 -- | Evaluate the range of a constant expression in 'Env'.
@@ -1022,9 +1018,8 @@ fieldBuildsOf (Fix node) = case node of
         PreprocIfndef (L _ _ x) thens e -> concatMap (member ((x, False) : build)) thens ++ member ((x, True) : build) e
         _                               -> concatMap (member build) (toList m)
 
--- | Struct field names in declaration order for structs whose members are all
--- plain field declarations (no preprocessor guards or nested anonymous
--- blocks).
+-- | Field names in declaration order for structs with only plain field
+-- declarations (no preprocessor guards or nested anonymous blocks).
 fieldOrderOf :: C.Node (Lexeme Text) -> [(Text, [Text])]
 fieldOrderOf (Fix node) = case node of
     Struct (L _ _ name) members -> [ (name, order) | Just order <- [concat <$> traverse member members] ]
@@ -1069,8 +1064,8 @@ fieldAllocsOf env (Fix node) = case node of
     FunctionDefn _ (Fix (FunctionPrototype _ _ params)) body ->
         let types = typesIn env params body
             stmts = subnodes body
-            -- Locals assigned a counted allocation:
-            -- @(countVar, elemTypePred, maybeStride)@.
+            -- Find locals assigned a counted allocation: @(countVar,
+            -- elemTypePred, maybeStride)@.
             allocs = Map.fromList
                 ([ (v, c) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just e)) <- stmts, Just c <- [allocated e] ]
                  ++ [ (v, c) | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) C.AopEq e) <- stmts, Just c <- [allocated e] ])
@@ -1146,8 +1141,8 @@ ownedFieldsOf env nodes =
         FunctionDefn _ (Fix (FunctionPrototype _ _ params)) body ->
             let types = typesIn env params body
                 stmts = subnodes body
-                -- Locals only ever assigned or initialised with fresh
-                -- allocations, @nullptr@, or @0@.
+                -- Find locals initialised or assigned only with fresh
+                -- allocations, @nullptr@ or @0@.
                 locals = Set.fromList [ v | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) _) <- stmts ]
                 givenOnlyFresh = locals `Set.difference` Set.fromList (
                     [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) op rhs) <- stmts, op /= C.AopEq || not (fresh Set.empty rhs) ]
@@ -1177,8 +1172,8 @@ ownedFieldsOf env nodes =
             VarExpr (L _ _ v) -> Set.member v vars
             LiteralExpr C.Int (L _ _ "0") -> True
             _ -> False
-    -- Pointer fields initialised positionally with anything other than a fresh
-    -- allocation, @nullptr@, or @0@.
+    -- Find pointer fields initialised positionally with anything besides a new
+    -- allocation, @nullptr@ or @0@.
     initialised (Fix node) = case node of
         VarDeclStmt (Fix (VarDecl ty _ [])) (Just (Fix (InitialiserList es))) -> listed (ctName (resolveType env (typeOfDecl ty))) es
         _ -> []
@@ -1323,10 +1318,9 @@ returnsExprOf env (Fix node) = case node of
     FunctionDefn{} -> []
     _ -> concatMap (returnsExprOf env) (toList node)
   where
-    param (Fix (NonNullParam d))          = param d
-    param (Fix (NullableParam d))         = param d
-    param (Fix (VarDecl ty (L _ _ p) [])) = Just (p, ty)
-    param _                               = Nothing
+    param p = case unFix (unwrapParam p) of
+        VarDecl ty (L _ _ name) [] -> Just (name, ty)
+        _                          -> Nothing
     isAssert (Fix (ExprStmt (Fix (FunctionCall (Fix (VarExpr (L _ _ "assert"))) [c])))) = changesNothing c
     isAssert _ = False
 
@@ -1369,17 +1363,13 @@ preconditionsOf :: [C.Node (Lexeme Text)] -> Map Text [Precondition]
 preconditionsOf nodes = Map.fromListWith (++)
     [ (name, pcs)
     | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) (Fix (CompoundStmt body))) <- concatMap subnodes nodes
-    , let ps = mapMaybe param params
+    , let ps = mapMaybe getParamName params
           changed = Set.fromList [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- concatMap subnodes body, o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] ]
               <> Set.fromList [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- concatMap subnodes body ]
           pcs = leading ps changed [] Set.empty True body
     , not (null pcs)
     ]
   where
-    param (Fix (NonNullParam d))        = param d
-    param (Fix (NullableParam d))       = param d
-    param (Fix (VarDecl _ (L _ _ p) _)) = Just p
-    param _                             = Nothing
     -- Walk leading statements; @clean@ is 'True' while no prior statement has
     -- had side effects (allowing pointer/field reads in @assert@s).
     leading _ _ _ _ _ [] = []
@@ -1421,28 +1411,28 @@ changesNothing x = null [ () | Fix n <- subnodes x, case n of
 
 paramsOf :: Env -> [C.Node (Lexeme Text)] -> [Maybe Param]
 paramsOf env params =
-    let declared = [ (x, nonnull p) | p <- params, isDecl p, Just x <- [declType env p] ]
+    let declared = [ (x, nonnull p) | p <- params, Just x <- [declType env p] ]
         named = map fst declared
         lengths = map Just (drop 1 named) ++ [Nothing]
     in [ Just (Param ty ((i + 1 <$ lengthParam name ty next) <|> countParam named name ty <|> mostParam named name ty) (i + 1 <$ outLengthParam ty next) nn)
        | (i, ((name, ty), nn), next) <- zip3 [0 ..] declared lengths ]
        ++ [ Nothing | any isEllipsis params ]
   where
-    unwrap (Fix (NonNullParam d))  = unwrap d
-    unwrap (Fix (NullableParam d)) = unwrap d
-    unwrap d                       = d
     nonnull (Fix p) = case p of
-        NonNullParam _  -> True
-        NullableParam _ -> False
-        VarDecl ty _ _  -> nonnullType ty
-        _               -> False
+        NonNullParam _                                    -> True
+        NullableParam _                                   -> False
+        Commented _ d                                     -> nonnull d
+        VarDecl _ _ (Fix (DeclSpecArray C.Nonnull _) : _) -> True
+        VarDecl _ _ (_ : _)                               -> False
+        VarDecl ty _ []                                   -> nonnullType ty
+        _                                                 -> False
     nonnullType (Fix t) = case t of
         TyNonnull _ -> True
         TyConst x   -> nonnullType x
+        TyOwner x   -> nonnullType x
+        TyForce x   -> nonnullType x
+        TyBitwise x -> nonnullType x
         _           -> False
-    isDecl p = case unFix (unwrap p) of
-        VarDecl{} -> True
-        _         -> False
     isEllipsis (Fix Ellipsis) = True
     isEllipsis _              = False
     -- Fixed-size arrays already carry their length; pointers named @*_ptr@ are
@@ -1485,8 +1475,8 @@ paramsOf env params =
             [ j | (j, (n, nty)) <- zip [0 ..] named, n `elem` ["max_" <> name, "max_num_" <> name], isIntegerType env nty ]
         | otherwise = Nothing
 
--- | Return 'True' for array types and non-@void@ pointer types (whose counts
--- measure elements rather than raw bytes).
+-- | Return 'True' for arrays and non-@void@ pointers, because counts measure
+-- elements rather than raw bytes.
 isCountedType :: Env -> CType -> Bool
 isCountedType env ty = case ctDims ty of
     _ : _ -> True
@@ -1497,8 +1487,8 @@ isCountedType env ty = case ctDims ty of
 isCountOf :: Text -> Text -> Bool
 isCountOf x n = n == "num_" <> x || n == x <> "_count"
 
--- | Return 'True' for integer arrays, integer pointers, or @void *@ buffers
--- (excludes pointers to structs, which are not paired with bare byte sizes).
+-- | Return 'True' for integer arrays, integer pointers or @void *@ buffers.
+-- Struct pointers do not pair with bare byte sizes.
 isBufferType :: Env -> CType -> Bool
 isBufferType env ty = case ctDims ty of
     _ : ds -> isIntegerType env ty { ctDims = ds }
@@ -1520,6 +1510,9 @@ builtinFunctions = Map.fromList
     , ("memmove", Signature voidPtr [buffer 2, buffer 2, size])
     , ("memcmp", Signature (CType "int" 0 []) [buffer 2, buffer 2, size])
     , ("memset", Signature voidPtr [buffer 2, Just (Param (CType "int" 0 []) Nothing Nothing False), size])
+    , ("memchr", Signature voidPtr [buffer 2, Just (Param (CType "int" 0 []) Nothing Nothing False), size])
+    , ("snprintf", Signature (CType "int" 0 []) [charBuf 1, size, constCharPtr, Nothing])
+    , ("vsnprintf", Signature (CType "int" 0 []) [charBuf 1, size, constCharPtr, Just (Param (CType "va_list" 0 []) Nothing Nothing False)])
     , ("malloc", Signature voidPtr [size])
     , ("calloc", Signature voidPtr [size, size])
     , ("realloc", Signature voidPtr [Just (Param voidPtr Nothing Nothing False), size])
@@ -1527,11 +1520,14 @@ builtinFunctions = Map.fromList
     ]
   where
     voidPtr = CType "void" 1 []
+    charPtr = CType "char" 1 []
     buffer len = Just (Param voidPtr (Just len) Nothing False)
+    charBuf len = Just (Param charPtr (Just len) Nothing False)
+    constCharPtr = Just (Param charPtr Nothing Nothing False)
     size = Just (Param (CType "size_t" 0 []) Nothing Nothing False)
 
--- | Standard and Win32 allocators mapped to the 1-based parameter positions
--- whose product gives the allocated byte size.
+-- | Map standard and Win32 allocators to 1-based parameter positions that
+-- multiply to the allocated byte size.
 builtinAllocSizes :: Map Text [Int]
 builtinAllocSizes = Map.fromList [("malloc", [1]), ("calloc", [1, 2]), ("realloc", [2]), ("HeapAlloc", [3])]
 
@@ -1610,6 +1606,66 @@ subnodes :: C.Node (Lexeme Text) -> [C.Node (Lexeme Text)]
 subnodes n = go n []
   where
     go x rest = x : foldr go rest (unFix x)
+
+-- | All AST nodes outside 'FunctionDefn' bodies (top-level declarations and
+-- initialisers).
+topSubnodes :: C.Node (Lexeme Text) -> [C.Node (Lexeme Text)]
+topSubnodes n = go n []
+  where
+    go x rest = case unFix x of
+        FunctionDefn{} -> rest
+        node           -> x : foldr go rest node
+
+-- | Struct fields referenced under one of the given unary operators across
+-- function bodies (using each function's local type map) and top-level
+-- declarations outside functions (using 'envGlobals').
+unaryFields
+    :: Env
+    -> [C.UnaryOp]
+    -> (Map Text CType -> C.Node (Lexeme Text) -> [(Text, Text)])
+    -> [(Map Text CType, C.Node (Lexeme Text))]
+    -> [C.Node (Lexeme Text)]
+    -> Set.Set (Text, Text)
+unaryFields env ops fieldIn fnBodies nodes = Set.fromList
+    (concatMap (\(types, body) -> scan types (subnodes body)) fnBodies
+     ++ scan (envGlobals env) (concatMap topSubnodes nodes))
+  where
+    scan types ns =
+        [ field
+        | Fix (UnaryExpr o x) <- ns
+        , o `elem` ops
+        , field <- fieldIn types x
+        ]
+
+-- | Get @sts@ and the structs inside them at any depth. A struct in an array
+-- field counts. Writing one of @sts@ whole writes all of these.
+structsWithin :: Env -> Set.Set Text -> Set.Set Text
+structsWithin env = closeOver (\st -> [ inner | (outer, inner) <- embedded env, outer == st ])
+
+-- | Return @sts@ and all enclosing structs at any depth that embed them in a
+-- field or array field.
+structsAround :: Env -> Set.Set Text -> Set.Set Text
+structsAround env = closeOver (\st -> [ outer | (outer, inner) <- embedded env, inner == st ])
+
+-- | List @(outer, inner)@ pairs where @outer@ embeds @inner@ in a field or
+-- array field.
+embedded :: Env -> [(Text, Text)]
+embedded env =
+    [ (outer, ctName u)
+    | (outer, fields) <- Map.toList (envStructs env)
+    , ft <- Map.elems fields
+    , let u = resolveType env ft
+    , ctPointers u == 0
+    , Map.member (ctName u) (envStructs env)
+    ]
+
+-- | Repeatedly apply @next@ to all members until the set stops growing.
+closeOver :: (Text -> [Text]) -> Set.Set Text -> Set.Set Text
+closeOver next = go
+  where
+    go set =
+        let set' = set <> Set.fromList (concatMap next (Set.toList set))
+        in if set' == set then set else go set'
 
 isNullptr :: C.Node (Lexeme Text) -> Bool
 isNullptr (Fix node) = case node of

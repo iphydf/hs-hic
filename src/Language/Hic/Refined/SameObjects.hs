@@ -2,11 +2,11 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE StrictData        #-}
 
--- | Identifies access paths that refer to the same object. For example, every
--- TCP connection holds the @Ev@ of its owning @TCP_Connections@, so
+-- | Identify access paths that refer to the same object. For example, a TCP
+-- connection stores the @Ev@ from the owning @TCP_Connections@. Thus
 -- @tcp_c->tcp_connections[i].connection->ev@ refers to the same object as
--- @tcp_c->ev@. Any value read through the longer path equals the value read
--- through the shorter path and changes only where the shorter path does.
+-- @tcp_c->ev@. Values read through the longer path match the shorter path and
+-- change only when the shorter path changes.
 module Language.Hic.Refined.SameObjects
     ( Same (..)
     , Alias (..)
@@ -18,6 +18,10 @@ module Language.Hic.Refined.SameObjects
       -- * Whole-program analysis helpers
     , Fn (..)
     , functions
+    , changedIn
+    , declCount
+    , declCounts
+    , hasControl
     , Stores (..)
     , storesOf
     , fieldOf
@@ -26,12 +30,14 @@ module Language.Hic.Refined.SameObjects
     , onlyValue
     , returns
     , fieldsOn
+    , smallerPath
     ) where
 
 import           Control.Monad                           (foldM)
 import           Data.Fix                                (Fix (..), unFix)
 import           Data.List                               (partition, sortOn,
                                                           tails)
+import qualified Data.Map.Lazy                           as LazyMap
 import           Data.Map.Strict                         (Map)
 import qualified Data.Map.Strict                         as Map
 import           Data.Maybe                              (fromMaybe, isJust,
@@ -43,14 +49,17 @@ import qualified Data.Text                               as T
 import           Language.Cimple                         (Lexeme (..),
                                                           NodeF (..))
 import qualified Language.Cimple                         as C
-import           Language.Hic.Core.AstUtils              (getLexeme)
+import           Language.Hic.Core.CFG                   (CFG, CFGNode (..),
+                                                          buildCFG)
 import           Language.Hic.Refined.BufferSize.Env     (CType (..), Env (..),
                                                           ParamPlace (..),
                                                           declType, isConstType,
                                                           isNullptr,
                                                           resolveType, stripped,
-                                                          subnodes, typeOfExpr,
-                                                          typesIn)
+                                                          subnodes, topSubnodes,
+                                                          typeOfDecl,
+                                                          typeOfExpr, typesIn,
+                                                          unaryFields)
 import           Language.Hic.Refined.BufferSize.Paths   (Path (..), Step (..),
                                                           pathVars, readPathOf)
 import qualified Language.Hic.Refined.Inference.Platform as Platform
@@ -106,9 +115,7 @@ data SameFacts = SameFacts
       -- to.
     }
 
-------------------------------------------------------------------------------
--- Functions and their variables
-------------------------------------------------------------------------------
+-- Functions and variables
 
 data Fn = Fn
     { fnName    :: Text
@@ -117,8 +124,8 @@ data Fn = Fn
     , fnTypes   :: Map Text CType
     , fnBody    :: Node
     , fnChanged :: Set Text
-      -- ^ Variables modified after declaration (assigned, incremented, or
-      -- decremented) or address-taken with @&@.
+      -- ^ Find variables assigned, incremented, decremented or address-taken
+      -- with @&@ after declaration.
     }
 
 functions :: Env -> [Node] -> [Fn]
@@ -139,6 +146,31 @@ changedIn body = Set.fromList $
     [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- subnodes body ]
     ++ [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- subnodes body, o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] ]
 
+-- | Count the declarations of @v@ in @body@, in any block.
+declCount :: Node -> Text -> Int
+declCount body v = Map.findWithDefault 0 v (declCounts body)
+
+-- | Count the declarations of each local in @body@, in any block.
+declCounts :: Node -> Map Text Int
+declCounts body = Map.fromListWith (+)
+    [ (v, 1) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) _) <- subnodes body ]
+
+-- | Check whether @s@ has a call, a jump (@return@, @break@, @continue@,
+-- @goto@) or a label anywhere in it.
+hasControl :: Node -> Bool
+hasControl s = not $ null
+    [ ()
+    | Fix n <- subnodes s
+    , case n of
+        FunctionCall{} -> True
+        Return{}       -> True
+        Break          -> True
+        Continue       -> True
+        Goto{}         -> True
+        Label{}        -> True
+        _              -> False
+    ]
+
 -- | Initializer expression of a local declared once with an initializer and
 -- never modified or address-taken.
 onlyValue :: Fn -> Text -> Maybe Node
@@ -148,9 +180,7 @@ onlyValue fn v
         [e] -> Just e
         _   -> Nothing
 
-------------------------------------------------------------------------------
--- Paths and their types
-------------------------------------------------------------------------------
+-- Paths and types
 
 anyIndex :: Step -> Step
 anyIndex s
@@ -174,8 +204,8 @@ pathStep env t0 step = case step of
   where
     t = resolveType env t0
 
--- | Types along a path, starting with the initial type and ending with the
--- type after the last step.
+-- | Compute all types along a path from the initial type through the final
+-- step.
 typesAlong :: Env -> Maybe CType -> [Step] -> [Maybe CType]
 typesAlong env = scanl (\mt s -> mt >>= \t -> pathStep env t s)
 
@@ -268,11 +298,12 @@ paramAliases env returned fns nodes = Map.fromList
     [ (fnName fn, Map.fromList found)
     | fn <- fns, fnStatic fn, Set.notMember (fnName fn) escaping
     , let calls = Map.findWithDefault [] (fnName fn) callsTo
-          found = [ (p, Address (Path (fnParams fn !! i) (Deref : steps)))
+          found = [ (p, Address (Path q (Deref : steps)))
                   | not (null calls)
-                  , (j, p) <- zip [0 ..] (fnParams fn)
+                  , (j, p) <- zip [0 :: Int ..] (fnParams fn)
                   , Just (i, steps) <- [agreed [ placeIn caller args j | (caller, args) <- calls ]]
                   , i /= j
+                  , Just q <- [lookup i (zip [0 ..] (fnParams fn))]
                   ]
     , not (null found)
     ]
@@ -317,23 +348,27 @@ paramAliases env returned fns nodes = Map.fromList
 type Store = (Fn, Node, Node)
 
 data Stores = Stores
-    { stByField   :: Map Field [Store]
+    { stByField     :: Map Field [Store]
       -- ^ Direct assignments to a struct field, keyed by @(struct, field)@.
-    , stThrough   :: Map (Text, Int) [Store]
+    , stThrough     :: Map (Text, Int) [Store]
       -- ^ Assignments through a pointer dereference or array subscript, keyed
       -- by @(resolvedTypeName, pointerDepth)@ of the LHS.
-    , stAddressed :: Set Field
-      -- ^ Fields whose address is taken (@&@) or that are incremented or
-      -- decremented (@++@/@--@).
-    , stWhole     :: Map Text [Store]
+    , stAddressed   :: Set Field
+      -- ^ Find fields with address taken (@&@), incremented or decremented
+      -- (@++@/@--@).
+    , stInitialised :: Map Field [(Maybe Text, Node)]
+      -- ^ Non-zero field values from initialiser lists and compound literals
+      -- (not recorded in 'stByField', which only scans 'AssignExpr'), tagged
+      -- with the enclosing function name or 'Nothing' at file scope.
+    , stWhole       :: Map Text [Store]
       -- ^ Whole-struct assignments, keyed by struct name.
-    , stCopied    :: Set Text
+    , stCopied      :: Set Text
       -- ^ Structs copied whole from a non-zero value, either by struct
       -- assignment or by a byte-copy call (e.g. @memcpy@/@memmove@).
-    , stZeros     :: Set Text
+    , stZeros       :: Set Text
       -- ^ @const@ globals initialized solely to zero/null and never assigned
       -- to.
-    , stFresh     :: Map Text (Set Text)
+    , stFresh       :: Map Text (Set Text)
       -- ^ Per-function non-parameter locals that are never address-taken and
       -- are only initialized or assigned freshly allocated memory or @nullptr@.
     }
@@ -347,12 +382,12 @@ storesOf env fns nodes = Stores
             | s@(fn, lhs, _) <- all', isThrough lhs
             , Just t <- [resolveType env <$> typeOfExpr env (fnTypes fn) lhs]
             ]
-        , stAddressed = Set.fromList
-            [ field
-            | fn <- fns
-            , Fix (UnaryExpr o x) <- subnodes (fnBody fn)
-            , o `elem` [C.UopAddress, C.UopIncr, C.UopDecr]
-            , Just field <- [fieldOf env (fnTypes fn) x]
+        , stAddressed = unaryFields env [C.UopAddress, C.UopIncr, C.UopDecr]
+            (\types x -> maybe [] pure (fieldOf env types x)) [ (fnTypes fn, fnBody fn) | fn <- fns ] nodes
+        , stInitialised = Map.fromListWith (++)
+            [ (field, [(mFn, val)])
+            | (mFn, ns) <- (Nothing, concatMap topSubnodes nodes) : [ (Just (fnName fn), subnodes (fnBody fn)) | fn <- fns ]
+            , (field, val) <- initScan ns
             ]
         , stWhole = whole
         , stCopied = Set.fromList $
@@ -374,7 +409,7 @@ storesOf env fns nodes = Stores
         | n <- nodes
         , (ty, g, e) <- [ (ty, g, e) | Fix (ConstDefn _ ty (L _ _ g) e) <- subnodes n ]
             ++ [ (ty, g, e) | Fix (VarDeclStmt (Fix (VarDecl ty (L _ _ g) [])) (Just e)) <- n : concat [ ns | Fix (Group ns) <- [n] ] ]
-        -- A non-@const@ global could be mutated indirectly through its address.
+        -- Indirect writes through a pointer can mutate a non-@const@ global.
         , isConstType ty
         , zeros e
         , Set.notMember g stored
@@ -402,6 +437,34 @@ storesOf env fns nodes = Stores
     allocated e = case stripped e of
         Fix (FunctionCall (Fix (VarExpr (L _ _ f))) _) -> Map.member f (envAllocSizes env)
         e'                                             -> isNullptr e'
+    initScan ns = concat
+        [ case node of
+            ConstDefn _ ty _ e                                      -> initOf e (typeOfDecl ty) e
+            VarDeclStmt d (Just e) | Just (_, ty) <- declType env d -> initOf e ty e
+            -- Every compound literal in @ns@ is visited directly here, so
+            -- 'initOf' does not recurse into nested compound literals.
+            CompoundLiteral ty e                                    -> initList orig (typeOfDecl ty) [e]
+            _                                                       -> []
+        | orig@(Fix node) <- ns
+        ]
+    initOf orig ty e
+        | zeroIn zeroGlobals e = []
+        | otherwise = case unFix (stripped e) of
+            InitialiserList es -> initList orig ty es
+            _                  -> []
+    initList orig ty es
+        | not (null (ctDims t)) = concatMap (initOf orig t { ctDims = drop 1 (ctDims t) }) es
+        | ctPointers t == 0, Just fields <- Map.lookup (ctName t) (envStructs env) =
+            case Map.lookup (ctName t) (envFieldOrder env) of
+                Just order -> concat
+                    [ [ ((ctName t, f), e') | not (zeroIn zeroGlobals e') ] ++ initOf e' ft e'
+                    | (f, e') <- zip order es
+                    , Just ft <- [Map.lookup f fields]
+                    ]
+                Nothing -> [ ((ctName t, f), orig) | not (all (zeroIn zeroGlobals) es), f <- Map.keys fields ]
+        | otherwise = []
+      where
+        t = resolveType env ty
 
 -- | Returns @(structName, fieldName)@ for a direct (@.@) or pointer (@->@)
 -- struct member access.
@@ -417,8 +480,8 @@ fieldOf env types e = case unFix e of
         Just (st, f)
     _ -> Nothing
 
--- | Returns 'True' if an expression is @nullptr@, @0@, a zero initializer or
--- compound literal, or a zero-initialized @const@ global.
+-- | Return 'True' for @nullptr@, @0@, zero initialisers, zero compound literals
+-- or zero-initialised @const@ globals.
 isZero :: Stores -> Node -> Bool
 isZero = zeroIn . stZeros
 
@@ -429,11 +492,12 @@ zeroIn globals e = case stripped e of
 
 zeros :: Node -> Bool
 zeros e = case stripped e of
-    e' | isNullptr e'                   -> True
-    Fix (LiteralExpr C.Int (L _ _ "0")) -> True
-    Fix (InitialiserList es)            -> all zeros es
-    Fix (CompoundLiteral _ es)          -> zeros es
-    _                                   -> False
+    e' | isNullptr e'                        -> True
+    Fix (LiteralExpr C.Int (L _ _ "0"))      -> True
+    Fix (LiteralExpr C.Bool (L _ _ "false")) -> True
+    Fix (InitialiserList es)                 -> all zeros es
+    Fix (CompoundLiteral _ es)               -> zeros es
+    _                                        -> False
 
 ------------------------------------------------------------------------------
 -- Fields
@@ -454,28 +518,30 @@ keptParam stores (fn, lhs, rhs) = case (lhs, stripped rhs) of
         , Set.notMember p (fnChanged fn), returns fn v -> lookup p (zip (fnParams fn) [0 ..])
     _ -> Nothing
 
--- | Finds fields that are only written by constructors (from an unchanged
--- parameter) or cleared to zero/null, with no address taken and no
--- whole-struct copy. Maps each field to the @(constructorName, paramIndex)@
--- pairs that initialize it.
+-- | Find fields written only by constructors from an unchanged parameter or
+-- cleared to zero/null. Exclude address-taken fields, non-zero initialisers,
+-- and whole-struct copies. Map fields to @(constructorName, paramIndex)@
+-- initialiser pairs.
 keptFields :: Stores -> Map Field [(Text, Int)]
 keptFields stores = Map.fromList
     [ (field, made)
     | (field@(st, _), ss) <- Map.toList (stByField stores)
     , Set.notMember field (stAddressed stores)
+    , Map.notMember field (stInitialised stores)
     , Set.notMember st (stCopied stores)
     , let made = [ (fnName fn, k) | s@(fn, _, rhs) <- ss, not (isZero stores rhs), Just k <- [keptParam stores s] ]
     , not (null made)
     , all (\s@(_, _, rhs) -> isZero stores rhs || isJust (keptParam stores s)) ss
     ]
 
--- | Fields that are never address-taken and are written only through freshly
--- allocated locals.
+-- | Fields that are never address-taken, have no non-zero initialisers, and
+-- are written only through freshly allocated locals.
 madeFields :: Stores -> Set Field
 madeFields stores = Set.fromList
     [ field
     | (field, ss) <- Map.toList (stByField stores)
     , Set.notMember field (stAddressed stores)
+    , Map.notMember field (stInitialised stores)
     , all fresh ss
     ]
   where
@@ -483,9 +549,7 @@ madeFields stores = Set.fromList
         Fix (PointerAccess (Fix (VarExpr (L _ _ v))) _) -> Set.member v (Map.findWithDefault Set.empty (fnName fn) (stFresh stores))
         _                                                -> False
 
-------------------------------------------------------------------------------
--- Paths to the same object
-------------------------------------------------------------------------------
+-- Equivalent object paths
 
 -- | Finds pairs of paths from a struct instance that refer to the same object.
 -- Combines pairs from 'withinNew' with pairs inferred across all stores to
@@ -496,16 +560,19 @@ madeFields stores = Set.fromList
 -- are ignored.
 sameObjects :: Env -> Map Text ParamPlace -> Map Text (Map Text Alias) -> Stores -> Map Field [(Text, Int)] -> Set Field -> [Fn] -> [Same]
 sameObjects env returned params stores keptBy made fns = Set.toList $ Set.unions $
-    Set.fromList (withinNew env stores keptBy made fns) :
+    Set.fromList (withinNew env cfgOf stores keptBy made fns) :
     [ foldr1 Set.intersection sets
     | (field, ss) <- Map.toList (stByField stores)
     , isPointerField field
     , Set.notMember field (stAddressed stores)
-    , Just given <- [traverse (pairsOf env stores made kept aliases) ss]
+    , Map.notMember field (stInitialised stores)
+    , Just given <- [traverse (pairsOf env cfgOf stores made kept aliases) ss]
     , let sets = [ set | Just set <- given ]
     , not (null sets)
     ]
   where
+    cfgs = LazyMap.fromList [ ((fnName fn, fnBody fn), buildFnCFG fn) | fn <- fns ]
+    cfgOf fn = LazyMap.findWithDefault Map.empty (fnName fn, fnBody fn) cfgs
     kept = Map.fromListWith (++) [ (c, [(f, k)]) | ((_, f), ctors) <- Map.toList keptBy, (c, k) <- ctors ]
     aliases fn = Map.findWithDefault Map.empty (fnName fn) aliasesByFn
     aliasesByFn = Map.fromList
@@ -517,10 +584,10 @@ sameObjects env returned params stores keptBy made fns = Set.toList $ Set.unions
 -- @Just Nothing@ for a zero/null store (ignored when intersecting across
 -- stores), @Just (Just ps)@ when valid equivalences are found, or 'Nothing' if
 -- the stored value cannot be verified.
-pairsOf :: Env -> Stores -> Set Field -> Map Text [(Text, Int)] -> (Fn -> Map Text Alias) -> Store -> Maybe (Maybe (Set Same))
-pairsOf env stores made kept aliasesOf (fn, lhs, rhs)
+pairsOf :: Env -> (Fn -> CFG Text) -> Stores -> Set Field -> Map Text [(Text, Int)] -> (Fn -> Map Text Alias) -> Store -> Maybe (Maybe (Set Same))
+pairsOf env cfgOf stores made kept aliasesOf (fn, lhs, rhs)
     | isZero stores rhs = Just Nothing
-    | otherwise = Just . Set.fromList <$> nonEmpty (filter (\s -> holds env stores made s && settled env stores fn lhs s) (direct ++ given ++ back))
+    | otherwise = Just . Set.fromList <$> nonEmpty (filter (\s -> holds env stores made s && settled env cfgOf stores fn lhs s) (direct ++ given ++ back))
   where
     aliases = aliasesOf fn
     object e = do
@@ -554,10 +621,13 @@ pairsOf env stores made kept aliasesOf (fn, lhs, rhs)
         , r' == r, Map.notMember r' aliases
         ]
     -- Unwrap a constructor call, following single-assignment locals.
-    madeBy e = case stripped e of
-        Fix (FunctionCall (Fix (VarExpr (L _ _ c))) args)   -> Just (c, args)
-        Fix (VarExpr (L _ _ v)) | Just e' <- onlyValue fn v -> madeBy e'
-        _                                                   -> Nothing
+    madeBy = go Set.empty
+      where
+        go seen e = case stripped e of
+            Fix (FunctionCall (Fix (VarExpr (L _ _ c))) args) -> Just (c, args)
+            Fix (VarExpr (L _ _ v))
+                | Set.notMember v seen, Just e' <- onlyValue fn v -> go (Set.insert v seen) e'
+            _ -> Nothing
     nonEmpty = \case
         [] -> Nothing
         xs -> Just xs
@@ -572,8 +642,8 @@ pairsOf env stores made kept aliasesOf (fn, lhs, rhs)
 -- Onion_Client *onion_c = new_onion_client(..., m->dht, ...);
 -- fr_c = new_friend_connections(..., onion_c, m->dht, ...);
 -- @
-withinNew :: Env -> Stores -> Map Field [(Text, Int)] -> Set Field -> [Fn] -> [Same]
-withinNew env stores keptBy made fns =
+withinNew :: Env -> (Fn -> CFG Text) -> Stores -> Map Field [(Text, Int)] -> Set Field -> [Fn] -> [Same]
+withinNew env cfgOf stores keptBy made fns =
     [ s
     | (st, fields) <- Map.toList byStruct
     , (a, ctorsA) <- fields
@@ -584,7 +654,7 @@ withinNew env stores keptBy made fns =
     , map fst ctorsA == map fst ctorsB
     , let s = Same st [Field a, Deref, Field z] [Field b]
     , holds env stores made s
-    , once stores (st, b)
+    , once cfgOf stores (st, b)
     , and [ agree c i j ctorsZ | ((c, i), (_, j)) <- zip ctorsA ctorsB ]
     ]
   where
@@ -614,22 +684,139 @@ withinNew env stores keptBy made fns =
             && all (`Set.notMember` fnChanged fn) (pathVars given)
             && not (null fields)
             && all (`Set.member` made) fields
-            && all (once stores) fields
-            -- No store in the caller modifies the shared argument after the
-            -- first constructor call.
-            && and [ startsBefore lhs made2 | f <- fields, (fn', lhs, _) <- Map.findWithDefault [] f (stByField stores), fnName fn' == fnName fn ]
+            && all (once cfgOf stores) fields
+            -- Every store to the shared argument must run before the first
+            -- constructor call (or before the fresh object escapes if written
+            -- in another function).
+            && and
+                [ if sameFn fn' fn then dominates (cfgOf fn') lhs made2 else writtenBeforeEscape env (cfgOf fn') stores fn' lhs
+                | f <- fields, (fn', lhs, _) <- Map.findWithDefault [] f (stByField stores) ]
             )
 
+sameFn :: Fn -> Fn -> Bool
+sameFn a b = fnName a == fnName b && fnBody a == fnBody b
+
+buildFnCFG :: Fn -> CFG Text
+buildFnCFG fn = buildCFG (Fix (FunctionDefn C.Static (Fix (FunctionPrototype (Fix (TyStd (L z C.IdStdType "void"))) (L z C.IdVar (fnName fn)) [])) (fnBody fn)))
+  where
+    z = C.AlexPn 0 0 0
+
+isAssume :: Node -> Bool
+isAssume (Fix (ExprStmt (Fix (FunctionCall (Fix (VarExpr (L _ _ f))) [_])))) =
+    f `elem` ["__tokstyle_assume_true", "__tokstyle_assume_false"]
+isAssume _ = False
+
+stmtLocs :: Bool -> CFG Text -> Node -> [(Int, Int)]
+stmtLocs includeAssume cfg target =
+    [ (bid, idx)
+    | (bid, blk) <- Map.toList cfg
+    , (idx, st) <- zip [0 ..] (cfgStmts blk)
+    , includeAssume || not (isAssume st)
+    , target `elem` subnodes st
+    ]
+
+reachableFrom :: CFG Text -> Set Int -> [Int] -> Set Int
+reachableFrom cfg blocked = go Set.empty
+  where
+    go seen [] = seen
+    go seen (b : bs)
+        | Set.member b seen || Set.member b blocked = go seen bs
+        | otherwise =
+            let succs = maybe [] cfgSuccs (Map.lookup b cfg)
+            in go (Set.insert b seen) (succs ++ bs)
+
+dominatesLoc :: CFG Text -> (Int, Int) -> (Int, Int) -> Bool
+dominatesLoc cfg (bx, ix) (by, iy)
+    | bx == by  = ix < iy
+    | otherwise = bx == 0 || Set.notMember by (reachableFrom cfg (Set.singleton bx) [0])
+
+-- | Return 'True' if every occurrence of @y@ in @cfg@ is strictly dominated by
+-- an occurrence of @x@ (ignoring synthetic branch assumptions).
+dominates :: CFG Text -> Node -> Node -> Bool
+dominates cfg x y =
+    not (null xs) && not (null ys) && all (\py -> any (\px -> dominatesLoc cfg px py) xs) ys
+  where
+    xs = stmtLocs False cfg x
+    ys = stmtLocs False cfg y
+
+-- | Return 'True' if @lhs@ writes a field of a fresh local @v@ and strictly
+-- dominates every CFG statement where @v@ (or an address inside it) may
+-- escape @fn@. Any use of @v@ counts as an escape except reading or writing
+-- a non-array place reached through @v->@, comparing @v@ with @==@ or @!=@,
+-- testing it alone, measuring it with @sizeof@, assigning to @v@ itself, and
+-- passing it where the callee only releases it.
+writtenBeforeEscape :: Env -> CFG Text -> Stores -> Fn -> Node -> Bool
+writtenBeforeEscape env cfg stores fn lhs = case stripped lhs of
+    Fix (PointerAccess (Fix (VarExpr (L _ _ v))) _)
+        | Set.member v (Map.findWithDefault Set.empty (fnName fn) (stFresh stores))
+        , not (null xs) ->
+            all (\py -> any (\px -> dominatesLoc cfg px py) xs) (escapeLocs v)
+    _ -> False
+  where
+    xs = stmtLocs False cfg lhs
+    escapeLocs v =
+        [ (bid, idx)
+        | (bid, blk) <- Map.toList cfg
+        , (idx, st) <- zip [0 ..] (cfgStmts blk)
+        , stmtEscapes v st
+        ]
+    stmtEscapes v st = case unFix (stripped st) of
+        UnaryExpr C.UopNot x -> not (isVar v x) && leaks v st
+        _                    -> not (isVar v st) && leaks v st
+    leaks v e@(Fix n)
+        | Just indices <- placeOf v e = isArrayExpr e || any (leaks v) indices
+        | otherwise = case n of
+            VarExpr (L _ _ w) -> w == v
+            UnaryExpr C.UopAddress x -> mentions v x || leaks v x
+            UnaryExpr C.UopNot x | isVar v x -> False
+            BinaryExpr a op b | op `elem` [C.BopEq, C.BopNe], isVar v a || isVar v b ->
+                (not (isVar v a) && leaks v a) || (not (isVar v b) && leaks v b)
+            AssignExpr l _ r | isVar v l -> leaks v r
+            SizeofExpr _ -> False
+            FunctionCall callee@(Fix (VarExpr (L _ _ f))) args ->
+                leaks v callee || or [ leaks v a | (k, a) <- zip [0 ..] args, not (isVar v a && Platform.onlyReleases f k) ]
+            _ -> any (leaks v) n
+    -- A place reached through @v->@ (then @.@, @[]@ or @->@), with the index
+    -- expressions along the way.
+    placeOf v (Fix n) = case n of
+        PointerAccess x _ | isVar v x -> Just []
+        PointerAccess x _             -> placeOf v x
+        MemberAccess x _              -> placeOf v x
+        ArrayAccess x i               -> (i :) <$> placeOf v x
+        ParenExpr x                   -> placeOf v x
+        _                             -> Nothing
+    isVar v x = case unFix (stripped x) of
+        VarExpr (L _ _ w) -> w == v
+        _                 -> False
+    mentions v x = case unFix x of
+        VarExpr (L _ _ w)      -> w == v
+        ParenExpr y            -> mentions v y
+        CastExpr _ y           -> mentions v y
+        PointerAccess y _      -> mentions v y
+        MemberAccess y _       -> mentions v y
+        ArrayAccess y _        -> mentions v y
+        UnaryExpr C.UopDeref y -> mentions v y
+        _                      -> False
+    isArrayExpr node = maybe False (not . null . ctDims) (typeOfExpr env (fnTypes fn) node)
+
 -- | Returns 'True' if every function that stores a non-zero value to @field@
--- does so at a single site outside any loop body or @for@-loop step.
-once :: Stores -> Field -> Bool
-once stores field = all single (Map.elems byFn)
+-- does so at a single site outside any loop body, @for@-loop step, or
+-- backward-@goto@ CFG cycle.
+once :: (Fn -> CFG Text) -> Stores -> Field -> Bool
+once cfgOf stores field = all single (Map.elems byFn)
   where
     byFn = Map.fromListWith (++)
         [ (fnName fn, [(fn, lhs)]) | (fn, lhs, rhs) <- Map.findWithDefault [] field (stByField stores), not (isZero stores rhs) ]
     single = \case
-        [(fn, lhs)] -> not (or [ lhs `elem` subnodes body | body <- loops (fnBody fn) ])
+        [(fn, lhs)] -> not (or [ lhs `elem` subnodes body | body <- loops (fnBody fn) ]) && not (inGotoLoop fn lhs)
         _           -> False
+    inGotoLoop fn lhs
+        | hasGoto (fnBody fn) =
+            let cfg = cfgOf fn
+                locs = stmtLocs False cfg lhs
+            in any (\(bx, _) -> Set.member bx (reachableFrom cfg Set.empty (maybe [] cfgSuccs (Map.lookup bx cfg)))) locs
+        | otherwise = False
+    hasGoto body = not $ null [ () | Fix n <- subnodes body, case n of { Goto{} -> True; Label{} -> True; _ -> False } ]
     loops body = concat
         [ case n of
             WhileStmt _ b   -> [b]
@@ -638,20 +825,21 @@ once stores field = all single (Map.elems byFn)
             _               -> []
         | Fix n <- subnodes body ]
 
--- | Checks that every field along 'saShort' is written at most once per
--- function outside loops ('once'), and that any store to it in @fn@ appears
--- earlier in the file than @at@.
-settled :: Env -> Stores -> Fn -> Node -> Same -> Bool
-settled env stores fn at (Same st _ short) = and
-    [ once stores f && and [ startsBefore lhs at | (fn', lhs, _) <- Map.findWithDefault [] f (stByField stores), fnName fn' == fnName fn ]
+-- | Check that every field along 'saShort' is written at most once per function
+-- outside loops ('once'). Every store must strictly dominate @at@ in @fn@ or
+-- dominate every escape of the fresh object in another function.
+settled :: Env -> (Fn -> CFG Text) -> Stores -> Fn -> Node -> Same -> Bool
+settled env cfgOf stores fn at (Same st _ short) = and
+    [ once cfgOf stores f && and
+        [ if sameFn fn' fn then dominates (cfgOf fn') lhs at else writtenBeforeEscape env (cfgOf fn') stores fn' lhs
+        | (fn', lhs, _) <- Map.findWithDefault [] f (stByField stores) ]
     | f <- fieldsOn env st short ]
 
--- | Returns 'True' if the first AST node starts at an earlier source offset
--- than the second.
-startsBefore :: Node -> Node -> Bool
-startsBefore x y = fromMaybe False ((<) <$> offset x <*> offset y)
-  where
-    offset e = (\(L (C.AlexPn o _ _) _ _) -> o) <$> getLexeme e
+-- | Check whether the steps of the first path come before those of the
+-- second: fewer steps first, then in 'Step' order. Canonical names are the
+-- smallest in this order.
+smallerPath :: Path -> Path -> Bool
+smallerPath (Path _ a) (Path _ b) = (length a, a) < (length b, b)
 
 -- | Struct fields traversed by @steps@ starting from an instance of @st@,
 -- paired with their enclosing struct name.
@@ -659,10 +847,9 @@ fieldsOn :: Env -> Text -> [Step] -> [Field]
 fieldsOn env st steps =
     [ (s, f) | (Just s, Field f) <- zip (map (>>= structName env) (typesAlong env (Just (CType st 0 [])) steps)) steps ]
 
--- | Checks whether an equivalence pair holds: every field along 'saShort' is
--- in @made@, no struct along 'saLong' is copied whole, and every indexed array
--- field along 'saLong' only receives fresh memory, @nullptr@, or a
--- reallocation of the same place.
+-- | Verify an equivalence pair: all 'saShort' fields are in @made@, no 'saLong'
+-- struct is copied whole and indexed 'saLong' array fields only receive new
+-- memory, @nullptr@ or in-place reallocations.
 holds :: Env -> Stores -> Set Field -> Same -> Bool
 holds env stores made (Same st long short) =
     all (`Set.member` made) (fieldsAlong short)
@@ -681,20 +868,43 @@ holds env stores made (Same st long short) =
     throughPointers mt = case resolveType env <$> mt of
         Just t  -> Map.findWithDefault [] (ctName t, ctPointers t) (stThrough stores)
         Nothing -> []
-    -- Accept @nullptr@, fresh allocation, or reallocation of the same place
-    -- (any argument of the same type must be @lhs@ itself), following
-    -- single-assignment locals.
-    reallocated (fn, lhs, rhs) = case stripped rhs of
-        Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) | Map.member f (envAllocSizes env) ->
-            all (\a -> not (sameType fn a lhs) || readPathOf (stripped a) == readPathOf lhs) args
-        Fix (VarExpr (L _ _ v)) | Just e <- onlyValue fn v -> reallocated (fn, lhs, e)
-        e -> isNullptr e
-    -- Arguments whose type cannot be resolved are assumed not to have @lhs@'s
-    -- type.
-    sameType fn a b = case (typeOfExpr env (fnTypes fn) (stripped a), typeOfExpr env (fnTypes fn) b) of
-        (Just ta, Just tb) -> key ta == key tb
-        _                  -> False
-    key t = let t' = resolveType env t in (ctName t', ctPointers t')
+    -- Accept @nullptr@, fresh allocation, or reallocation of the same place,
+    -- following single-assignment locals with a cycle guard. Size arguments
+    -- (1-based in 'envAllocSizes') are skipped; every other argument must be
+    -- @lhs@ itself (with a readable path), @nullptr@, a non-pointer literal or
+    -- @sizeof@, or a known non-@void *@ type distinct from @lhs@ (without
+    -- opaque casts).
+    reallocated = go Set.empty
+      where
+        go seen (fn, lhs, rhs) = case stripped rhs of
+            Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args)
+                | Just sizeArgs <- Map.lookup f (envAllocSizes env) ->
+                    all (\(i, a) -> (i + 1) `elem` sizeArgs || safeArg fn lhs a) (zip [0 ..] args)
+            Fix (VarExpr (L _ _ v))
+                | Set.notMember v seen, Just e <- onlyValue fn v -> go (Set.insert v seen) (fn, lhs, e)
+            e -> isNullptr e
+        safeArg fn lhs a =
+            let a' = stripped a
+                target = readPathOf lhs
+            in (isJust target && readPathOf a' == target)
+                || isNullptr a'
+                || nonPointerExpr a'
+                || (not (any (opaqueCast fn) (subnodes a'))
+                    && case (typeOfExpr env (fnTypes fn) a', typeOfExpr env (fnTypes fn) lhs) of
+                        (Just ta, Just tb) -> not (isVoidPtr ta) && key ta /= key tb
+                        _                  -> False)
+        nonPointerExpr e = case unFix e of
+            LiteralExpr C.Int _  -> True
+            LiteralExpr C.Bool _ -> True
+            SizeofType{}         -> True
+            SizeofExpr{}         -> True
+            _                    -> False
+        opaqueCast fn (Fix (CastExpr _ x)) = case typeOfExpr env (fnTypes fn) (stripped x) of
+            Nothing -> True
+            Just t  -> isVoidPtr t
+        opaqueCast _ _ = False
+        isVoidPtr t = let t' = resolveType env t in ctName t' == "void" && (ctPointers t' > 0 || not (null (ctDims t')))
+        key t = let t' = resolveType env t in (ctName t', ctPointers t', ctDims t')
 
 ------------------------------------------------------------------------------
 -- Canonicalizing paths
@@ -724,30 +934,32 @@ sameFacts env returned nodes = SameFacts
     kept = keptFields stores
     made = madeFields stores
 
--- | Rewrites a path to its canonical (shortest equivalent) form within a
--- function, given its name, variable types, and body.
+-- | Rewrite a path to the shortest equivalent form using the function name,
+-- variable types and body.
 canonicalFor :: Env -> SameFacts -> Text -> Map Text CType -> Node -> Path -> Path
 canonicalFor env sf name types body = canonicalWith env types (sfSames sf) aliases
   where
     aliases = aliasesIn env (sfReturned sf) (Map.findWithDefault Map.empty name (sfParams sf)) (Fn name False [] types body (changedIn body))
 
--- | Rewrites a path to a shorter equivalent form. Expands root aliases first
--- and then repeatedly replaces any matching 'saLong' sub-path with 'saShort'.
--- If no 'Same' pair matches, returns the original path unchanged (discarding
--- the alias expansion).
+-- | Rewrites a path to its smallest equivalent form. Expands root aliases
+-- first and then repeatedly replaces a matching 'saLong' sub-path with
+-- 'saShort' while the path gets smaller ('smallerPath'). Each step makes the
+-- path smaller, so rewriting ends, and both sides of a symmetric pair get the
+-- same name. If no 'Same' pair matches, returns the original path unchanged
+-- (discarding the alias expansion).
 canonicalWith :: Env -> Map Text CType -> Map Text [Same] -> Map Text Alias -> Path -> Path
 canonicalWith env types byStruct aliases p = fromMaybe p (rewritten (substitute aliases p))
   where
-    rewritten q = (\q' -> fromMaybe q' (rewritten q')) <$> shorter q
-    shorter (Path r steps) = case
+    rewritten q = case filter (`smallerPath` q) (shorter q) of
+        q' : _ -> Just (fromMaybe q' (rewritten q'))
+        []     -> Nothing
+    shorter (Path r steps) =
         [ Path r (before ++ saShort s ++ drop (length (saLong s)) after)
         | (before, after) <- zip (map (`take` steps) [0 ..]) (tails steps)
         , Just st <- [structName env =<< (Map.lookup r types >>= \t -> foldM (pathStep env) t before)]
         , s <- Map.findWithDefault [] st byStruct
         , matches (saLong s) after
-        ] of
-        q : _ -> Just q
-        []    -> Nothing
+        ]
     matches long after = length long <= length after && and (zipWith step long after)
     step a b = case a of
         Index "*" True -> isIndex b

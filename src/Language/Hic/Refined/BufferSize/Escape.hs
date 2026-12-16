@@ -2,10 +2,10 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE StrictData        #-}
 
--- | Escape analysis for pointer arguments: determines which pointer parameters
--- a function may retain past a call (by storing, returning, or passing them to
--- a function that may retain them). A variable whose address is only passed to
--- non-retaining functions can only be modified during those calls.
+-- | Escape analysis for pointer arguments. Determine which pointer parameters a
+-- function may retain past a call by storing, returning or forwarding them to
+-- retaining callees. Passing a variable address only to non-retaining functions
+-- limits modifications to those calls.
 module Language.Hic.Refined.BufferSize.Escape
     ( Keeps
     , Targets
@@ -50,8 +50,8 @@ mayKeep keeps through f i = case f of
         [] -> True
         gs -> any (\g -> maybe True (Set.member i) (Map.lookup g keeps)) gs
 
--- | Candidate target functions for an indirect call expression @f@, looked up
--- via @targetsFor@ from the expression's type in @types@.
+-- | Find candidate target functions for indirect call @f@ via @targetsFor@
+-- using the type in @types@.
 throughWith :: Env -> (Text -> [Text]) -> Map Text CType -> C.Node (Lexeme Text) -> [Text]
 throughWith env targetsFor types f = maybe [] (targetsFor . ctName) (typeOfExpr env types f)
 
@@ -75,8 +75,8 @@ keptParams env targets nodes = go (Map.fromList [ (name, Set.empty) | (name, _, 
                 ]
         in if keeps' == keeps then keeps else go keeps'
 
--- | Variables whose pointer value may escape in a function body (via
--- assignments, initialisers, returns, or calls that may retain the argument).
+-- | Collect variables with pointer values that may escape a function body via
+-- assignments, initialisers, returns or retaining calls.
 keptIn :: Keeps -> (C.Node (Lexeme Text) -> [Text]) -> C.Node (Lexeme Text) -> Set Text
 keptIn keeps through = go
   where
@@ -103,11 +103,11 @@ roots (Fix node) = case node of
     UnaryExpr C.UopAddress x   -> maybe Set.empty (Set.singleton . pathRoot) (pathOf x)
     _                          -> Set.empty
 
--- | Variables whose own storage address may escape: either passed to a call
--- that may retain it, or used anywhere other than directly as a non-retained
--- call argument. Taking the address of a pointee (e.g. @&p->f@ or @&p[i]@ for
--- a pointer @p@) does not escape @p@ itself. An array decays to its address
--- everywhere except when directly indexed or inside @sizeof@.
+-- | Collect variables with escaping storage addresses: passed to a retaining
+-- call or used outside a direct non-retained call argument. Referencing a
+-- pointee address (@&p->f@ or @&p[i]@ for pointer @p@) does not escape @p@. An
+-- array decays to a pointer address everywhere except direct indexing or
+-- @sizeof@.
 addressesKept :: (Text -> Bool) -> (Text -> Bool) -> Keeps -> (C.Node (Lexeme Text) -> [Text]) -> C.Node (Lexeme Text) -> Set Text
 addressesKept isPointer isArray keeps through = go
   where

@@ -1,21 +1,28 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.Refined.HandlersSpec (spec) where
 
+import           Data.Fix                            (Fix (..))
 import qualified Data.Map.Strict                     as Map
 import qualified Data.Set                            as Set
 import           Data.Text                           (Text)
+import           Language.Cimple                     (NodeF (..))
 import           Language.Hic.Refined.BufferSize     (returnedPlaces)
-import           Language.Hic.Refined.BufferSize.Env (collectEnv)
-import           Language.Hic.Refined.Handlers       (Handlers (..), handlersOf)
-import           Language.Hic.Refined.SameObjects    (SameFacts (..), sameFacts)
+import           Language.Hic.Refined.BufferSize.Env (collectEnv, subnodes)
+import           Language.Hic.Refined.Handlers       (Handlers (..), handlersOf,
+                                                      ownerOf)
+import           Language.Hic.Refined.SameObjects    (Fn (..), SameFacts (..),
+                                                      functions, sameFacts)
 import           Language.Hic.TestUtils              (mustParseNodes)
 import           Test.Hspec
 
-handlers :: [Text] -> IO Handlers
-handlers code = do
+handlersWith :: Maybe (Set.Set Text) -> [Text] -> IO Handlers
+handlersWith outside code = do
     nodes <- mustParseNodes code
     let env = collectEnv nodes
-    return (handlersOf env (sfBacks (sameFacts env (returnedPlaces nodes) nodes)) nodes)
+    return (handlersOf env outside (sfBacks (sameFacts env (returnedPlaces nodes) nodes)) nodes)
+
+handlers :: [Text] -> IO Handlers
+handlers = handlersWith Nothing
 
 -- | Fixture defining @Conns@ with a callback field, two owning structs
 -- (@Crypto@ and @Chat@), and @crypto_init@ registering @crypto_data@.
@@ -93,3 +100,87 @@ spec = describe "Handlers" $ do
             , "int con_id(const Con *_Nonnull con) { return con->id; }"
             ]
         hdCarriers hd `shouldBe` Map.fromList [("con_parent", 0), ("get_slot", 0)]
+
+    describe "soundness regressions" $ do
+        it "does not mark a function as a carrier when it returns a different owner" $ do
+            hd <- handlers (conns [chatInit, "Conns *_Nullable pick(Conns *_Nonnull unused, Crypto *_Nonnull c) { return c->conns; }"])
+            Map.lookup "pick" (hdCarriers hd) `shouldBe` Nothing
+
+        it "drops callback handlers when the callback field's address is taken" $ do
+            hdBody <- handlers (conns [chatInit, "void take_addr(Conns *_Nonnull c) { data_cb **p = &c->data_callback; *p = &chat_data; }"])
+            Map.lookup ("Conns", "data_callback") (hdCallbacks hdBody) `shouldBe` Nothing
+            hdTop <- handlers (conns [chatInit, "static Conns g_conns = {nullptr};", "static void *gp = &g_conns.data_callback;"])
+            Map.lookup ("Conns", "data_callback") (hdCallbacks hdTop) `shouldBe` Nothing
+
+        it "drops callback handlers and owners when structs or enclosing wrappers are copied" $ do
+            hdDirect <- handlers (conns [chatInit, "void copy_conns(Conns *_Nonnull a, const Conns *_Nonnull b) { *a = *b; }"])
+            Map.lookup ("Conns", "data_callback") (hdCallbacks hdDirect) `shouldBe` Nothing
+            hdWrap <- handlers (conns
+                [ chatInit
+                , "typedef struct Wrap { Conns inner; } Wrap;"
+                , "void copy_wrap(Wrap *_Nonnull a, const Wrap *_Nonnull b) { *a = *b; }"
+                ])
+            Map.lookup ("Conns", "data_callback") (hdCallbacks hdWrap) `shouldBe` Nothing
+            hdOwnerWrap <- handlers (conns
+                [ chatInit
+                , "typedef struct WrapChat { Chat ch; } WrapChat;"
+                , "void copy_chat(WrapChat *_Nonnull a, const WrapChat *_Nonnull b) { *a = *b; }"
+                ])
+            Map.member ("Chat", "conns") (hdOwners hdOwnerWrap) `shouldBe` False
+
+        it "drops callback handlers when the field has a non-zero initialiser" $ do
+            hd <- handlers (conns [chatInit, "void sneak(void) { Conns tmp = { &chat_data, nullptr }; if (tmp.data_callback != nullptr) { return; } }"])
+            Map.lookup ("Conns", "data_callback") (hdCallbacks hd) `shouldBe` Nothing
+
+        it "drops callback handlers when the setter escapes via a global table" $ do
+            hd <- handlers (conns
+                [ chatInit
+                , "typedef void set_cb(Conns *_Nonnull c, data_cb *_Nullable cb, void *_Nullable object);"
+                , "typedef struct Setter_Table { set_cb *_Nonnull fn; } Setter_Table;"
+                , "static const Setter_Table tbl = { set_data_callback };"
+                ])
+            Map.lookup ("Conns", "data_callback") (hdCallbacks hd) `shouldBe` Nothing
+
+        it "drops callback handlers when a non-static setter is callable from outside" $ do
+            hd <- handlersWith (Just (Set.singleton "set_data_callback")) (conns [chatInit])
+            Map.lookup ("Conns", "data_callback") (hdCallbacks hd) `shouldBe` Nothing
+
+        it "does not treat globals as local variables in valuesOf" $ do
+            hd <- handlers (conns
+                [ chatInit
+                , "static Conns *_Nullable g_conns = nullptr;"
+                , "void store_crypto(Crypto *_Nonnull cr) { g_conns = cr->conns; }"
+                , "void reg_global(Chat *_Nonnull ch) { g_conns = ch->conns; set_data_callback(g_conns, &chat_data, ch); }"
+                ])
+            Map.lookup ("Conns", "data_callback") (hdCallbacks hd) `shouldBe` Nothing
+
+        it "does not step through pointer-to-pointer deref or pointer-array indexing in ownerOf" $ do
+            hd <- handlers (conns
+                [ chatInit
+                , "Conns *_Nullable via_pp(Conns *_Nullable *_Nonnull pp) { return *pp; }"
+                , "Conns *_Nullable via_arr(Conns *_Nullable arr[_Nonnull 4], uint32_t i) { if (i >= 4) { return nullptr; } return arr[i]; }"
+                ])
+            Map.lookup "via_pp" (hdCarriers hd) `shouldBe` Nothing
+            Map.lookup "via_arr" (hdCarriers hd) `shouldBe` Nothing
+
+        it "does not carry an unrelated struct's owner across a back-pointer field" $ do
+            let code = conns
+                    [ chatInit
+                    , "typedef struct Con { void *_Nullable parent; } Con;"
+                    , "typedef struct Slot { Con *_Nullable con; } Slot;"
+                    , "typedef struct Hub { Slot slots[4]; } Hub;"
+                    , "typedef struct Other { Con *_Nullable con; } Other;"
+                    , "Con *_Nullable new_con(void *_Nullable parent) { Con *temp = (Con *)calloc(1, sizeof(Con)); if (temp == nullptr) { return nullptr; } temp->parent = parent; return temp; }"
+                    , "void add_slot(Hub *_Nonnull h, uint32_t i) { if (i >= 4) { return; } Slot *slot = &h->slots[i]; slot->con = new_con(h); }"
+                    , "void *_Nullable con_parent(const Con *_Nonnull con) { return con->parent; }"
+                    , "void other_init(Other *_Nonnull o, Crypto *_Nonnull cr) { Con *c = new_con(cr->conns); if (c == nullptr) { return; } o->con = c; }"
+                    , "void sneak_reg(Other *_Nonnull o) { Conns *c = (Conns *)o->con->parent; if (c != nullptr) { set_data_callback(c, &chat_data, nullptr); } }"
+                    , "void *via_carrier(Other *_Nonnull o) { return con_parent(o->con); }"
+                    ]
+            nodes <- mustParseNodes code
+            let env = collectEnv nodes
+                hd = handlersOf env Nothing (sfBacks (sameFacts env (returnedPlaces nodes) nodes)) nodes
+            Map.lookup ("Conns", "data_callback") (hdCallbacks hd) `shouldBe` Nothing
+            case [ (fn, e) | fn <- functions env nodes, fnName fn == "via_carrier", Fix (Return (Just e)) <- subnodes (fnBody fn) ] of
+                [(fn, e)] -> ownerOf env hd Nothing fn e `shouldBe` Nothing
+                _         -> expectationFailure "expected return in via_carrier"

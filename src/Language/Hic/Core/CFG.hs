@@ -428,8 +428,8 @@ buildStmt currNodeId stmt@(Fix s') = dtrace ("buildStmt processing: " <> T.unpac
         let exitNodeId' = againNodeId + 1
         let afterNodeId = exitNodeId' + 1
 
-        -- On back-edges, the body enters via againNode where the condition
-        -- holds. Breaks jump to afterNodeId, bypassing exitNode's assumeFalse.
+        -- Back-edges enter via againNode where the condition is true. Breaks
+        -- jump to afterNodeId and skip exitNode assumeFalse.
         let bodyNode = CFGNode bodyNodeId [] [] []
         let condNode = CFGNode condNodeId [] [againNodeId, exitNodeId'] [cond]
         let againNode = CFGNode againNodeId [condNodeId] [bodyNodeId] [assumeOf True cond]

@@ -146,30 +146,28 @@ data TypeError (p :: Phase)
       -- parameter: function name, 1-based argument index, elements required,
       -- and known element count.
     | ArgumentTooSmall Text Int Integer (Maybe Integer)
-      -- ^ Integer call argument cannot be proved to meet the function's
-      -- minimum (e.g., a length sizing its buffers): function name, 1-based
-      -- argument index, required lower bound, and known lower bound.
+      -- ^ Integer call argument fails the function minimum (e.g. a buffer
+      -- length): function name, 1-based argument index, required lower bound
+      -- and known lower bound.
     | ArgumentTooBig Text Int Integer (Maybe Integer)
       -- ^ Integer call argument cannot be proved within the function's maximum
       -- (e.g., a length copied into an internal buffer): function name,
       -- 1-based argument index, required upper bound, and known upper bound.
     | PointeeTooBig Text Int Integer (Maybe Integer)
-      -- ^ Integer pointed to by a call argument cannot be proved within the
-      -- function's entry maximum (e.g., an existing count it increments):
-      -- function name, 1-based argument index, required upper bound, and known
-      -- upper bound.
+      -- ^ Pointed-to integer fails the function entry maximum (e.g. an
+      -- incremented count): function name, 1-based argument index, required
+      -- upper bound and known upper bound.
     | ArgumentsUnbalanced Text [(Integer, Int)] Integer (Maybe Integer)
-      -- ^ Integer call arguments cannot be proved to satisfy a linear
-      -- inequality required by the callee: function name, (coefficient,
-      -- 1-based argument index) terms and constant whose sum must be >= 0, and
-      -- known lower bound of that sum.
+      -- ^ Integer call arguments fail a callee linear inequality: function
+      -- name, (coefficient, 1-based argument index) terms and constant that
+      -- must sum to >= 0 and known lower bound.
     | SignedOverflow (Maybe Integer) (Maybe Integer) Integer Integer
       -- ^ Signed arithmetic result cannot be proved to fit in its type
       -- (undefined behavior): known result bounds (min, max) and type bounds
       -- (min, max).
     | AssertMayFail Text
-      -- ^ Integer assertion whose condition cannot be proved at this point:
-      -- condition expression as written.
+      -- ^ Unproved integer assertion at this point: condition expression as
+      -- written.
     | PreconditionMayFail Text Text
       -- ^ Call site cannot be proved to satisfy a callee entry assertion:
       -- callee name and asserted condition with arguments substituted for
@@ -257,7 +255,7 @@ data NullUse
       -- ^ Passed to a @_Nonnull@ parameter: function name and 1-based argument
       -- index.
     | StoredIn Text
-      -- ^ Stored into a @_Nonnull@ location, as written.
+      -- ^ Value stored into a @_Nonnull@ target expression.
     | ReturnedFrom Text
       -- ^ Returned from a function with a @_Nonnull@ return type.
     | UsedBy Text
@@ -289,8 +287,7 @@ data ListBreak
     | StoresLink
       -- ^ Link field is assigned a node not pushed onto the list.
     | TakesAddress
-      -- ^ Address of a list field is taken, or the field is incremented or
-      -- decremented.
+      -- ^ List field used with address-of, increment or decrement.
     | Overwrites
       -- ^ Entire node struct is overwritten by assignment.
     deriving (Show, Eq, Ord, Generic)

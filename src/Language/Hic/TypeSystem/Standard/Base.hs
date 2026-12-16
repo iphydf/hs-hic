@@ -1355,7 +1355,7 @@ collectDefinitions = mapM_ collectDef
     collectEnumNames _                         = []
 
     getParamType :: Node (Lexeme Text) -> Node (Lexeme Text)
-    -- Array parameters decay to pointers, keeping the nullability from their
+    -- Array parameters decay to pointers and retain nullability from the
     -- outermost brackets.
     getParamType (Fix (VarDecl ty _ arrs)) = bracketNullability arrs (foldr (\_ t -> Fix (TyPointer t)) ty arrs)
     getParamType (Fix (CallbackDecl (L _ _ ty) _)) = Fix (TyFunc (L (C.AlexPn 0 0 0) C.IdVar ty))

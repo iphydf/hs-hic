@@ -131,7 +131,7 @@ unsafeGetTag _ _ = 0
 unsafeGetId :: Int -> MappingRefinements -> Word32
 unsafeGetId idx r = IntMap.findWithDefault 0 idx (mrRefinements r)
 
--- | Keys modified since the last 'clearChanged'.
+-- | Set of keys modified after 'clearChanged'.
 changedKeys :: MappingRefinements -> IntSet
 changedKeys = mrChanged
 

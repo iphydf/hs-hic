@@ -6,7 +6,7 @@ last_revision: 2026-12-15
 state: DRAFT
 ---
 
-Callbacks of different objects, and the handlers each can reach.
+This design tracks which handlers can be invoked through object callback fields.
 
 # Objective
 
@@ -26,7 +26,7 @@ the loop in `do_gc` seems to move the array it walks.
     registered on objects with the same owner, where hic can show the owner.
 -   hic infers owners and registrations from the code. No annotations, and
     no names of toxcore in hic.
--   hic keeps every handler of the type for a call with no owner shown.
+-   If no owner is known at a call site, hic retains all handlers of that type.
 
 ## Non-goals
 
@@ -48,8 +48,8 @@ Three places register handlers on a `TCP_Connections`:
 -   The onion client puts `handle_tcp_onion` on `nc_get_tcp_c(onion_c->c)`,
     the object of net_crypto.
 
-`new_tcp_connections` is called in two places, and each result goes into
-one field: `Net_Crypto.tcp_c` and `GC_Chat.tcp_conn`.
+Two callers invoke `new_tcp_connections` and assign the result to
+`Net_Crypto.tcp_c` and `GC_Chat.tcp_conn`.
 
 The call doesn't go straight through that field. It takes two hops:
 
@@ -67,8 +67,8 @@ static int tcp_conn_data_callback(void *object, ...)
 }
 ```
 
-The first hop has one handler, so the type is enough. The second needs two
-facts about objects:
+The first hop only has one handler, so the function pointer type suffices.
+The second hop requires two object facts:
 
 -   `conn->data_callback_object` is `conn` itself. Every registration is
     `routing_data_handler(con, &tcp_conn_data_callback, con)`.
@@ -77,7 +77,7 @@ facts about objects:
     `tcp_con->connection = new_tcp_connection(..., tcp_c, ...)` for a
     `tcp_con` in `tcp_c->tcp_connections`.
 
-hic has these today:
+Current support in hic:
 
 -   `SameObjects` finds pairs of paths from one object to the same object,
     such as `tcp_c->tcp_connections[i].connection->ev` and `tcp_c->ev`. It
@@ -96,8 +96,8 @@ We ran probes before writing this:
     four other pieces of the `recv_partial` work in place, the tree has no
     reports left, at 1.5% less allocation than before. With the handlers
     in, three reports stay.
--   Taking them out only where `Effects` looks up targets is enough. The
-    check of lifetimes uses no targets of its own.
+-   Filtering them out during `Effects` target lookup is sufficient.
+    Lifetimes checking uses no separate callback targets.
 -   The probe is wider than this design. The object of net_crypto loses
     the two handlers too.
 
@@ -116,16 +116,15 @@ We ran probes before writing this:
 
 ## 1. Owner fields
 
-An owner field is a pointer field that only ever holds an object made for
-it. Every store to it is null, or a local that only ever holds the result
-of one constructor and goes nowhere else. A constructor is a function
-returning new memory it filled in, as `SameObjects` already has them
-(`sfKeeps`). The struct with the field is only copied whole from zeros or
-as a move, and nothing takes the address of the field.
+An owner field is a pointer field that only ever stores objects created for
+it. Every store writes either null or a local variable storing a single
+constructor result that does not escape. A constructor returns freshly
+allocated and initialised memory (`SameObjects` tracks these in `sfKeeps`).
+The enclosing struct is only copied whole from zeroed memory or moved, and
+nothing takes the field address.
 
-The owner of an object is the field it was stored in. Objects of two owner
-fields are different objects: each was made by its own call of the
-constructor.
+An object's owner is the owner field storing it. Distinct owner fields always
+store distinct objects because each comes from a separate constructor call.
 
 For toxcore this gives `GC_Chat.tcp_conn` and `Net_Crypto.tcp_c` as the
 owners of `TCP_Connections`.
@@ -148,33 +147,33 @@ A `TCP_Client_Connection` has no owner field of its own. It's made for a
 slot in the array of one `TCP_Connections` and points back to it. Two new
 pairs for `SameObjects` say so:
 
--   `x->a = make(..., x, ...)` where the constructor keeps the argument in
-    field `f`: then `x->a->f` is `x`. That's the pair we have for
-    `make(x->b)`, with the object itself as the argument.
+-   `x->a = make(..., x, ...)` where the constructor stores the argument in
+    field `f` implies `x->a->f == x`. This extends the existing `make(x->b)`
+    rule to pass `x` directly.
 -   `set(x, h, x)` at every call of a setter storing its third parameter to
     `x->g`: then `x->g` is `x`.
 
-With these, hic knows the owner of the object a callback gets:
-`tcp_c->tcp_connections[i].connection->custom_object` is `tcp_c`, and
+With these rules, hic knows the callback owner:
+`tcp_c->tcp_connections[i].connection->custom_object` is `tcp_c` and
 `conn->data_callback_object` is `conn`.
 
 ## 4. Summaries by owner
 
-A function works on an owned object when a parameter is a pointer to a
-struct with owners, or to a struct only reached from one (design idea 3),
-and the function never changes that parameter. `Effects` gives such a
-function one summary for each owner, and one for no known owner.
+A function operates on an owned object when an unmodified parameter points
+to a struct with owners or a struct reachable only from an owned struct
+(design idea 3). `Effects` computes a separate summary per owner plus a
+fallback summary for unknown owners.
 
-The argument of a call gives the owner:
+Call arguments determine the owner:
 
--   a path ending in an owner field has that owner;
--   a parameter of the caller with an owner, or a path from it staying
-    inside the object (design idea 3), has that owner;
--   anything else has no known owner.
+-   a path ending in an owner field carries that owner;
+-   an owned caller parameter or an internal path from it (design idea 3)
+    propagates the same owner;
+-   all other expressions have an unknown owner.
 
-A call through a callback field of a parameter with an owner reaches the
-handlers of that owner (design idea 2). The handlers are summarised for the
-owner of their own arguments the same way, so the owner carries over both
+Calling a callback field on an owned parameter only invokes handlers
+registered for that owner (design idea 2). We summarise those handlers for
+their argument owners in the same way. This propagates ownership across both
 hops.
 
 `do_gc_tcp` calls `do_tcp_connections(chat->log, chat->tcp_conn, userdata)`.
@@ -186,10 +185,10 @@ that owner. In it, `tcp_c->tcp_data_callback` only reaches
 
 1.  Owner fields and the table of handlers by owner, printed for the tree.
     We check it by hand against the three registrations.
-2.  The two pairs for `SameObjects`, with specs.
-3.  Summaries by owner in `Effects`, with specs that fail first: a small
-    program with two owners and a loop like the one in `do_gc`, and the same with a
-    registration hic can't place, which must still report.
+2.  Add both new pairs and unit tests to `SameObjects`.
+3.  Add per-owner summaries to `Effects` with failing-first tests: a small
+    two-owner `do_gc`-style loop and a variant with an unattributed
+    registration that must still report.
 4.  The tree with the four other pieces. The probe says no reports. The
     design keeps the handlers of net_crypto on its own object, so this run
     tests whether that is enough.
@@ -202,15 +201,15 @@ handler on `chat->tcp_conn` must bring the report back.
 
 ## Doing nothing
 
-One report stays (`tox.c` 1274), and the four other pieces of that work
-don't land: each alone adds reports.
+The report at `tox.c` 1274 remains, blocking the four other pieces because
+each introduces new reports on its own.
 
 ## Which objects a pointer may point to, for the whole program
 
-An analysis of the whole program could say which owners a pointer may have
-at each call. Without keeping callers apart, `tcp_c` in
-`tcp_conn_data_callback` has both owners, and nothing is gained. Design
-idea 4 keeps callers apart, only for the functions that need it.
+Whole-program points-to analysis could track possible owners at each call.
+Without separating callers, `tcp_c` in `tcp_conn_data_callback` merges both
+owners and gains nothing. Design idea 4 separates callers only for functions
+that need it.
 
 ## Paths in the summaries
 
@@ -233,6 +232,6 @@ changes C that is fine as it is.
     allocation than before the first step.
 -   Should owner fields replace `onceFields` where both apply, or stay a
     separate set?
--   A struct with one owner field gains nothing. We skip those for now:
-    only an owner of a struct with more than one gets summaries of its
-    own.
+-   A struct with a single owner field gains nothing. We skip single-owner
+    structs and only generate per-owner summaries when a struct has multiple
+    owners.

@@ -36,10 +36,10 @@ data ProductState = ProductState
     }
     deriving (Show, Generic)
 
--- | Ignores 'psOrigin' and 'psFile' (diagnostic metadata only), so identical
--- sub-problems reached from different constraints share memoization entries.
--- 'Ord' compares field by field without tuple allocation, as this is the
--- solver's hottest comparison.
+-- | Ignore 'psOrigin' and 'psFile' (diagnostic metadata only). Identical
+-- sub-problems from different constraints then share memoisation entries. 'Ord'
+-- compares field by field without tuple allocation, because this is the hottest
+-- solver comparison.
 instance Eq ProductState where
     a == b = compare a b == EQ
 

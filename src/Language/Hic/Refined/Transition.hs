@@ -905,7 +905,7 @@ stepPtrTarget env pol oneWay idL idR pL0 pR0 gamma dL dR parentVar loc mFile ref
                 _                  -> (pL0, pR0)
     in case (pL, pR) of
         (TargetObject oL, TargetObject oR) -> do
-            -- Pointers to Bottom never reach here: stepReference has already
+            -- Pointers to Bottom never arrive here. stepReference already
             -- collapsed them to Bottom or flagged a Nonnull contradiction.
             (newRefs, states) <- refineParams env pol oneWay gamma dL dR parentVar loc mFile refs [Covariant] [oL] [oR]
             case states of
@@ -915,10 +915,10 @@ stepPtrTarget env pol oneWay idL idR pL0 pR0 gamma dL dR parentVar loc mFile ref
             if length aL /= length aR
             then return (Nothing, refs)
             else do
-                -- Function parameters are contravariant: under PMeet (checking
-                -- L against expected type R), swap sides and stay in PMeet so
-                -- R's parameter flows into L's; under PJoin, flip polarity to
-                -- meet what both functions accept.
+                -- Function parameters are contravariant. Under PMeet (checking
+                -- L against R), swap sides and stay in PMeet so the R parameter
+                -- flows into L. Under PJoin, flip polarity to meet the types
+                -- both functions accept.
                 (refs1, aStates) <- case pol of
                     PMeet -> refineParams env { teRefineL = teRefineR env, teRefineR = teRefineL env } pol oneWay gamma dR dL parentVar loc mFile refs (replicate (length aL) Covariant) aR aL
                     PJoin -> refineParams env pol oneWay gamma dL dR parentVar loc mFile refs (replicate (length aL) Contravariant) aL aR

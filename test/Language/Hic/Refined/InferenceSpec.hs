@@ -536,8 +536,8 @@ spec = do
                 ]
 
         it "checks what's assigned to a declared pointer against its declaration" $ do
-            -- slot keeps its declared type rather than being bound to its
-            -- initial nullptr, so assigning an address later does not conflict.
+            -- slot retains the declared type instead of binding to the initial
+            -- nullptr. Assigning an address later does not conflict.
             shouldHaveNoRefinedErrors
                 [ "struct Entry { int32_t x; };"
                 , "void f(struct Entry *bucket) {"

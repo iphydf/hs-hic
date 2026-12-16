@@ -86,8 +86,8 @@ rangeArith op (Range alo ahi) (Range blo bhi) = case op of
     -- Masking to low bits when all values in the range share their high bits.
     C.BopBitAnd | Just m <- exact blo bhi, Just r <- lowBits m alo ahi -> r
     C.BopBitAnd | Just m <- exact alo ahi, Just r <- lowBits m blo bhi -> r
-    -- Bitwise OR with a constant whose bits lie strictly above the range
-    -- reduces to addition.
+    -- Bitwise OR with a constant strictly above the range bits reduces to
+    -- addition.
     C.BopBitOr | Just c <- exact alo ahi, Just r <- below c blo bhi -> r
     C.BopBitOr | Just c <- exact blo bhi, Just r <- below c alo ahi -> r
     -- Remainder of a non-negative dividend by a positive divisor, or masking
@@ -99,7 +99,7 @@ rangeArith op (Range alo ahi) (Range blo bhi) = case op of
             (x, y)           -> x <|> y)
     C.BopBitAnd | Just k <- exact blo bhi, k >= 0 -> Range (Just 0) (Just k)
     C.BopBitAnd | Just k <- exact alo ahi, k >= 0 -> Range (Just 0) (Just k)
-    -- Integer division by a positive divisor, truncated toward zero as in C.
+    -- C-style integer division toward zero with a positive divisor.
     C.BopDiv | Just b1 <- blo, b1 > 0, maybe True (>= b1) bhi, Just a1 <- alo, Just a2 <- ahi ->
         Range (Just (if a1 >= 0 then maybe 0 (a1 `quot`) bhi else a1 `quot` b1))
               (Just (if a2 >= 0 then a2 `quot` b1 else maybe 0 (a2 `quot`) bhi))

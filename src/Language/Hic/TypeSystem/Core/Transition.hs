@@ -141,8 +141,8 @@ stepTransition :: (Eq tid, Show tid, Eq a, Show a, Ord a)
                -> RigidNodeF tid a
                -> RigidNodeF tid (a, a, ProductState)
 stepTransition ps lookupNode getQuals terminals identical nL nR =
-    -- If this level is const (or becomes const under PJoin because either side
-    -- is const), shield its QualState when all enclosing levels allow it.
+    -- Shield QualState when all enclosing levels allow shielding and this level
+    -- is const or becomes const under PJoin.
     let joinedConst = psPolarity ps == PJoin && QConst' `elem` [nodeQual nL, nodeQual nR]
         constState n q = if nodeQual n == QConst' || joinedConst then fromMaybe q (shield q) else q
         ps' = ps { psQualL = constState nL (psQualL ps), psQualR = constState nR (psQualR ps) }
@@ -315,9 +315,9 @@ stepValueStructure ps@ProductState{..} lookupNode getQuals terminals cL cR sL sR
                     identL = tL == tR || isTerminal' tL || isNeutral' tR
                     identR = tR == tL || isTerminal' tR || isNeutral' tL
                 in if canJoin then Just (VPointer (tL, tR, resState) resN resO, identL, identR)
-                   -- In PJoin, pointers whose targets cannot join at an
-                   -- invariant level join to a pointer to Conflict (matching
-                   -- the join of any pointer with a pointer to Conflict).
+                   -- In PJoin, pointers with unjoinable targets at an invariant
+                   -- level join to a Conflict pointer (matching any join with a
+                   -- Conflict pointer).
                    else if psPolarity == PJoin then Just (VPointer (top, top, resState) resN resO, False, False)
                    else Nothing
 

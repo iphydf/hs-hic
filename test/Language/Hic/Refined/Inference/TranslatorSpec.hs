@@ -123,8 +123,8 @@ spec = do
                 other -> expectationFailure $ "Expected a pointer, got " ++ show other
 
         it "takes a reference with fewer arguments than parameters as to any instance" $ do
-            -- Matches what the type system emits for a reference within a
-            -- mutually recursive group of types.
+            -- Matches the type system output for a reference in a mutually
+            -- recursive type group.
             let (nid, st) = runState (translateType (ref "Outer" [param 2])) (snd translated)
             case Map.lookup nid (tsNodes st) of
                 Just (AnyRigidNodeF (RObject (VNominal _ args) _)) -> args `shouldBe` []

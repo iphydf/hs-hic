@@ -15,8 +15,8 @@ import           Language.Hic.TypeSystem.Core.Qualification       (Constness (..
 import           Language.Hic.TypeSystem.Core.Transition.Types
 import           Language.Hic.TypeSystem.Core.Transition.Variance
 
--- | Predicate for the lattice identity of a state's polarity, using @0@ for
--- Bottom ('PJoin') and @1@ for Top ('PMeet').
+-- | Test for the polarity lattice identity: @0@ is Bottom ('PJoin') and @1@ is
+-- Top ('PMeet').
 identity :: ProductState -> Int -> Bool
 identity ps = (== if psPolarity ps == PJoin then 0 else 1)
 

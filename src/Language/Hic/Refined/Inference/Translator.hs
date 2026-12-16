@@ -53,10 +53,10 @@ translateRegistry ts = do
         TS.FuncDescr{} -> True
         _              -> False
 
--- | Compute a boolean mask for each struct, union, and function typedef
--- marking which of its type-system parameters belong to its own storage.
--- Parameters of pointed-to structs are excluded because each pointed-to object
--- has its own parameter instance (read through the pointer as skolems).
+-- | Compute a boolean mask per struct, union and function typedef marking
+-- parameters that belong to local storage. Exclude parameters of pointed-to
+-- structs, because pointed-to objects have separate parameter instances read as
+-- skolems.
 ownParams :: TS.TypeSystem -> Map.Map Text [Bool]
 ownParams ts = Map.mapMaybe (fmap (mask Set.empty) . storage) ts
   where
@@ -97,20 +97,18 @@ isStruct ts = \case
         _                     -> False
     _ -> False
 
--- | Filter a type reference's arguments down to the parameters marked as own.
--- In mutually recursive type groups, a reference may carry fewer arguments
--- than its target's final parameter list (reflecting the parameters present
--- when the reference was resolved); on a length mismatch, return @[]@ so the
--- reference stands for an arbitrary instance.
+-- | Filter type reference arguments to own parameters. In mutually recursive
+-- type groups, a reference may have fewer arguments than the final target
+-- parameter list. On length mismatch, return @[]@ to represent an arbitrary
+-- instance.
 knownArgs :: [Bool] -> [a] -> [a]
 knownArgs own args
     | length own == length args = [ arg | (True, arg) <- zip own args ]
     | otherwise                 = []
 
--- | Translate a pointer's pointee type. A pointed-to struct or union is a
--- separate object whose parameters are read as skolems upon field access
--- ('memberOf'), so it is translated as an unparameterized 'VNominal'
--- representing any instance.
+-- | Translate a pointee type. A pointed-to struct or union is a separate object
+-- with parameters read as skolems on field access ('memberOf'). Translate it as
+-- an unparameterised 'VNominal' representing any instance.
 translatePointee :: TS.TypeInfo 'TS.Global -> State TranslatorState Word32
 translatePointee inner = do
     ts <- gets tsTypeSystem
@@ -121,7 +119,7 @@ translatePointee inner = do
             register $ AnyRigidNodeF (RObject (VNominal (fmap translateTemplateIdGlobal name) []) (Quals (TS.QConst `Set.member` ftQuals) False))
         _ -> translateType inner
 
--- | Filter a nominal type's arguments to its own parameters (per 'ownParams').
+-- | Filter nominal type arguments to own parameters per 'ownParams'.
 ownArgs :: Text -> [a] -> State TranslatorState [a]
 ownArgs name args = do
     masks <- gets tsOwnParams
@@ -213,11 +211,10 @@ translateType'' physical ty = do
     let ty' = TS.resolveRef (tsTypeSystem st) ty
 
     let fresh = isFreshCandidate ty'
-    -- Only cache types free of void and anonymous templates: each void* gets a
-    -- fresh template, whereas a struct's parameters belong to its definition
-    -- and can be shared.
-    -- Also don't cache if we are forcing physical constancy, as it might
-    -- conflict with a non-physical cache entry.
+    -- Cache only types without void or anonymous templates. Every void* needs a
+    -- new template, whereas struct parameters belong to the definition and can
+    -- be shared. Skip caching when forcing physical constancy, because that can
+    -- conflict with a non-physical entry.
     mId <- if fresh || physical then return Nothing else gets (Map.lookup ty' . tsCache)
     case mId of
         Just nid -> return nid
@@ -279,10 +276,9 @@ translateType' ty = do
                     let typedef = TS.templateIdBaseName (C.lexemeText name)
                     case TS.lookupType typedef (tsTypeSystem st) of
                         Just (TS.FuncDescr _ params ret args) -> do
-                            -- Instantiate the typedef's formal parameters with
-                            -- the reference's arguments, matching either the
-                            -- full parameter list or the own-parameter subset
-                            -- (see knownArgs).
+                            -- Instantiate typedef formal parameters with
+                            -- reference arguments for either the full parameter
+                            -- list or the own-parameter subset (see knownArgs).
                             let own = maybe params (\m -> [ p | (True, p) <- zip m params ]) (Map.lookup typedef (tsOwnParams st))
                                 bound | length params == length refArgs = zip params refArgs
                                       | length own == length refArgs    = zip own refArgs

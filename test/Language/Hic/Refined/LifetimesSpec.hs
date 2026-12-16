@@ -2378,6 +2378,107 @@ spec = describe "Lifetimes" $ do
             , "void net_kill(Net *_Nullable n) { if (n == nullptr) { return; } loop_del(n->ev, n->watch); free(n); }"
             ] `shouldReport` ["count NotLetGo w"]
 
+        it "reports a function letting objects go that frees them only sometimes" $
+            [ "#define MAX_WATCHES 65536"
+            , "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint32_t count; bool running; Watch *_Nullable deleted; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= MAX_WATCHES) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void maybe_free(Watch *_Nonnull w) { if (w->sock > 100) { free(w); } }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } maybe_free(w); }"
+            , "typedef struct Net { Loop *_Nonnull ev; Watch *_Nullable watch; int sock; } Net;"
+            , "Net *_Nullable net_new(Loop *_Nonnull ev, int sock) { Net *n = (Net *)calloc(1, sizeof(Net)); if (n == nullptr) { return nullptr; } n->ev = ev; n->sock = sock; n->watch = loop_add(ev, sock); return n; }"
+            , "void net_kill(Net *_Nullable n) { if (n == nullptr) { return; } loop_del(n->ev, n->watch); free(n); }"
+            ] `shouldReport` ["count NotLetGo w", "on list w"]
+
+        it "reports an object let go from two different holders" $
+            [ "#define MAX_WATCHES 65536"
+            , "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint32_t count; bool running; Watch *_Nullable deleted; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= MAX_WATCHES) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            , "typedef struct Net { Loop *_Nonnull ev; Loop *_Nonnull ev2; Watch *_Nullable watch; int sock; } Net;"
+            , "Net *_Nullable net_new(Loop *_Nonnull ev, Loop *_Nonnull ev2, int sock) { Net *n = (Net *)calloc(1, sizeof(Net)); if (n == nullptr) { return nullptr; } n->ev = ev; n->ev2 = ev2; n->sock = sock; n->watch = loop_add(ev, sock); return n; }"
+            , "void net_kill2(Net *_Nullable n) { if (n == nullptr) { return; } loop_del(n->ev2, n->watch); free(n); }"
+            , "void net_kill(Net *_Nullable n) { if (n == nullptr) { return; } loop_del(n->ev, n->watch); free(n); }"
+            ] `shouldReport` ["count OtherHolder n->watch"]
+
+        it "reports it whichever of the two comes first" $
+            [ "#define MAX_WATCHES 65536"
+            , "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint32_t count; bool running; Watch *_Nullable deleted; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= MAX_WATCHES) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            , "typedef struct Net { Loop *_Nonnull ev; Loop *_Nonnull ev2; Watch *_Nullable watch; int sock; } Net;"
+            , "Net *_Nullable net_new(Loop *_Nonnull ev, Loop *_Nonnull ev2, int sock) { Net *n = (Net *)calloc(1, sizeof(Net)); if (n == nullptr) { return nullptr; } n->ev = ev; n->ev2 = ev2; n->sock = sock; n->watch = loop_add(ev, sock); return n; }"
+            , "void net_kill(Net *_Nullable n) { if (n == nullptr) { return; } loop_del(n->ev, n->watch); free(n); }"
+            , "void net_kill2(Net *_Nullable n) { if (n == nullptr) { return; } loop_del(n->ev2, n->watch); free(n); }"
+            ] `shouldReport` ["count OtherHolder n->watch"]
+
+        it "reports an object made where the holder kept beside it is set only on one way" $
+            [ "#define MAX_WATCHES 65536"
+            , "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint32_t count; bool running; Watch *_Nullable deleted; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= MAX_WATCHES) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            , "typedef struct Net { Loop *_Nonnull ev; Watch *_Nullable watch; int sock; } Net;"
+            , "Net *_Nullable net_new(Loop *_Nonnull ev, Loop *_Nonnull ev2, int sock) { Net *n = (Net *)calloc(1, sizeof(Net)); if (n == nullptr) { return nullptr; } if (sock > 0) { n->ev = ev; } else { n->ev = ev2; } n->sock = sock; n->watch = loop_add(ev, sock); return n; }"
+            , "void net_kill(Net *_Nullable n) { if (n == nullptr) { return; } loop_del(n->ev, n->watch); free(n); }"
+            ] `shouldReport` ["count OtherHolder n->watch"]
+
+        it "reports objects whose holder is also put in its field by an initialiser" $
+            [ "#define MAX_WATCHES 65536"
+            , "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint32_t count; bool running; Watch *_Nullable deleted; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= MAX_WATCHES) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            , "typedef struct Net { Loop *_Nonnull ev; Watch *_Nullable watch; int sock; } Net;"
+            , "Net *_Nullable net_new(Loop *_Nonnull ev, int sock) { Net *n = (Net *)calloc(1, sizeof(Net)); if (n == nullptr) { return nullptr; } n->ev = ev; n->sock = sock; n->watch = loop_add(ev, sock); return n; }"
+            , "void net_kill(Net *_Nullable n) { if (n == nullptr) { return; } loop_del(n->ev, n->watch); free(n); }"
+            , "void net_fake(Loop *_Nonnull ev, Watch *_Nullable w) { Net local = { ev, w, 0 }; loop_del(local.ev, local.watch); }"
+            ] `shouldReport` ["count NotCounted n->watch", "count NotCounted local.watch"]
+
+        it "reports objects whose holder is put in its field by a non-expanded initialiser" $
+            [ "#define MAX_WATCHES 65536"
+            , "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint32_t count; bool running; Watch *_Nullable deleted; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= MAX_WATCHES) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            , "typedef struct Net { Loop *_Nonnull ev; Watch *_Nullable watch; int sock; } Net;"
+            , "Loop *_Nonnull get_loop(void);"
+            , "Net *_Nullable net_new(Loop *_Nonnull ev, int sock) { Net *n = (Net *)calloc(1, sizeof(Net)); if (n == nullptr) { return nullptr; } n->ev = ev; n->sock = sock; n->watch = loop_add(ev, sock); return n; }"
+            , "void net_kill(Net *_Nullable n) { if (n == nullptr) { return; } loop_del(n->ev, n->watch); free(n); }"
+            , "void net_fake(Watch *_Nullable w) { Net local = { get_loop(), w, 0 }; loop_del(local.ev, local.watch); }"
+            ] `shouldReport` ["count NotCounted n->watch", "count NotCounted local.watch"]
+
+        it "reports a counted object placed in an owned field by a non-expanded initialiser" $
+            [ "#define MAX_WATCHES 65536"
+            , "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint32_t count; bool running; Watch *_Nullable deleted; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= MAX_WATCHES) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            , "typedef struct Net { Loop *_Nullable ev; Watch *_Nullable watch; int sock; } Net;"
+            , "Watch *_Nullable get_watch(void);"
+            , "Net *_Nullable net_new(Loop *_Nonnull ev, int sock) { Net *n = (Net *)calloc(1, sizeof(Net)); if (n == nullptr) { return nullptr; } n->ev = ev; n->sock = sock; n->watch = loop_add(ev, sock); return n; }"
+            , "void net_kill(Net *_Nullable n) { if (n == nullptr) { return; } if (n->ev != nullptr) { loop_del(n->ev, n->watch); } free(n); }"
+            , "void net_fake(void) { Net local = { nullptr, get_watch(), 0 }; }"
+            ] `shouldReport` ["count NotCounted get_watch()"]
+
+        it "reports a struct with such an object copied inside a struct holding it" $
+            [ "#define MAX_WATCHES 65536"
+            , "typedef struct Watch { int sock; bool deleted; struct Watch *_Nullable next_deleted; } Watch;"
+            , "typedef struct Loop { uint32_t count; bool running; Watch *_Nullable deleted; } Loop;"
+            , "static Watch *_Nullable loop_add(Loop *_Nonnull l, int sock) { if (l->count >= MAX_WATCHES) { return nullptr; } Watch *w = (Watch *)calloc(1, sizeof(Watch)); if (w == nullptr) { return nullptr; } w->sock = sock; ++l->count; return w; }"
+            , "static void loop_del(Loop *_Nonnull l, Watch *_Nullable w) { if (w == nullptr || w->deleted) { return; } --l->count; if (l->running) { w->deleted = true; w->next_deleted = l->deleted; l->deleted = w; return; } free(w); }"
+            , "typedef struct Conn { Watch *_Nullable watch; int status; } Conn;"
+            , "typedef struct Server { Loop *_Nonnull ev; Conn incoming[8]; Conn confirmed[8]; } Server;"
+            , "typedef struct Wrap { Conn c; } Wrap;"
+            , "Server *_Nullable server_new(Loop *_Nonnull ev) { Server *s = (Server *)calloc(1, sizeof(Server)); if (s == nullptr) { return nullptr; } s->ev = ev; return s; }"
+            , "static void conn_kill(Server *_Nonnull s, Conn *_Nonnull c) { if (c->status == 0) { return; } loop_del(s->ev, c->watch); c->watch = nullptr; c->status = 0; }"
+            , "int server_accept(Server *_Nonnull s, uint32_t i, int sock) { if (i >= 8) { return -1; } Conn *c = &s->incoming[i]; conn_kill(s, c); c->watch = loop_add(s->ev, sock); if (c->watch == nullptr) { return -1; } c->status = 1; return 0; }"
+            , "void server_kill(Server *_Nullable s) { if (s == nullptr) { return; } for (uint32_t i = 0; i < 8; ++i) { conn_kill(s, &s->incoming[i]); conn_kill(s, &s->confirmed[i]); } free(s); }"
+            , "void wrap_copy(Wrap *_Nonnull a, const Wrap *_Nonnull b) { *a = *b; }"
+            ] `shouldReport` ["count MayMove *a"]
+
     describe "places that go with their object" $ do
         it "reports a place left on a way that keeps its object, where another way frees the object" $
             [ "typedef struct Inner { int *_Nullable q; } Inner;"
@@ -2582,3 +2683,197 @@ spec = describe "Lifetimes" $ do
 
         it "reports what a variable keeps of one element once a later round frees it" $
             chats [ "int run(Sess *_Nonnull s) { int r = 0; const uint8_t *keep = nullptr; for (uint32_t i = 0; i < s->n; ++i) { Chat *c = &s->chats[i]; if (c->state == 0) { continue; } if (keep != nullptr) { r += *keep; } if (c->state != 1) { fill(c); } if (c->tc != nullptr && c->tc->n != 0 && c->tc->slots[0].con != nullptr) { keep = c->tc->slots[0].con->buf; } if (c->state == 4) { del(s, c); } } return r; }" ] `shouldReport` ["deref keep"]
+
+    describe "linked list, queue, flagged list, and trim invariants" $ do
+        let dlist addFn takeFn extra =
+                [ "void free(void *_Nullable p);"
+                , "typedef struct Node { struct Node *_Nullable prev; struct Node *_Nullable next; int dead; } Node;"
+                , "typedef struct List { Node *_Nullable root; } List;"
+                , addFn
+                , takeFn
+                , "void sweep(List *_Nonnull l) { Node *n = l->root; while (n != nullptr) { if (n->dead != 0) { Node *gone = n; n = n->next; take(l, gone); continue; } n = n->next; } }"
+                ] ++ extra
+            dlistAdd = "Node *_Nullable add(List *_Nonnull l) { Node *n = (Node *)calloc(1, sizeof(Node)); if (n == nullptr) { return nullptr; } n->prev = nullptr; if (l->root != nullptr) { l->root->prev = n; } n->next = l->root; l->root = n; return n; }"
+            dlistTake = "static void take(List *_Nonnull l, Node *_Nonnull n) { if (n->prev != nullptr) { n->prev->next = n->next; } else { l->root = n->next; } if (n->next != nullptr) { n->next->prev = n->prev; } free(n); }"
+            dlistBroken =
+                [ "deref n"
+                , "deref n"
+                , "use take (*l->root->next)->next"
+                , "use take l->root->next"
+                , "use take l->root->next->next"
+                , "take#2 gone"
+                , "deref n"
+                , "left sweep l->root"
+                , "left sweep l->root->next"
+                , "left sweep l->root->next->next"
+                , "left sweep l->root->prev->next"
+                , "left sweep l->root->next->prev->next"
+                , "left sweep (*l->root->next)->next"
+                ]
+
+        it "rejects a doubly linked list with an extra matching store elsewhere in the same function" $
+            dlist dlistAdd
+                "static void take(List *_Nonnull l, Node *_Nonnull n) { if (n->dead == 7) { l->root = n->next; return; } if (n->prev != nullptr) { n->prev->next = n->next; } else { l->root = n->next; } if (n->next != nullptr) { n->next->prev = n->prev; } free(n); }"
+                [] `shouldReport` dlistBroken
+
+        it "rejects a doubly linked list unlink with a return between the two link updates" $
+            dlist dlistAdd
+                "static void take(List *_Nonnull l, Node *_Nonnull n) { if (n->prev != nullptr) { n->prev->next = n->next; } else { l->root = n->next; } if (n->dead == 7) { return; } if (n->next != nullptr) { n->next->prev = n->prev; } free(n); }"
+                [] `shouldReport` dlistBroken
+
+        it "rejects a doubly linked list prepend whose link store is conditional" $
+            dlist
+                "Node *_Nullable add(List *_Nonnull l, int c) { Node *n = (Node *)calloc(1, sizeof(Node)); if (n == nullptr) { return nullptr; } n->prev = nullptr; if (l->root != nullptr) { l->root->prev = n; } if (c != 0) { n->next = l->root; } l->root = n; return n; }"
+                dlistTake [] `shouldReport` dlistBroken
+
+        it "rejects a doubly linked list prepend that omits setting prev to nullptr" $
+            dlist
+                "Node *_Nullable add(List *_Nonnull l) { Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return nullptr; } if (l->root != nullptr) { l->root->prev = n; } n->next = l->root; l->root = n; return n; }"
+                dlistTake [] `shouldReport` dlistBroken
+
+        it "rejects a doubly linked list when an enclosing struct array of nodes is copied" $
+            dlist dlistAdd dlistTake
+                [ "typedef struct Wrap { Node nodes[2]; } Wrap;"
+                , "void copy_wrap(Wrap *_Nonnull a, const Wrap *_Nonnull b) { *a = *b; }"
+                ] `shouldReport` dlistBroken
+
+        it "rejects a doubly linked list when an enclosing struct holding the holder is copied" $
+            dlist dlistAdd dlistTake
+                [ "typedef struct Wrap { List list; } Wrap;"
+                , "void copy_wrap(Wrap *_Nonnull a, const Wrap *_Nonnull b) { *a = *b; }"
+                ] `shouldReport` dlistBroken
+
+        it "rejects a doubly linked list when an enclosing struct array of nodes is wiped" $
+            dlist dlistAdd dlistTake
+                [ "typedef struct Wrap { Node nodes[2]; } Wrap;"
+                , "void wipe_wrap(Wrap *_Nonnull w) { memset(w, 0, sizeof(Wrap)); }"
+                ] `shouldReport` dlistBroken
+
+        it "rejects a doubly linked list with a non-zero initialiser list containing a call" $
+            dlist dlistAdd dlistTake
+                [ "Node *_Nullable mk(void);"
+                , "void sneaky(void) { List tmp = { mk() }; }"
+                ] `shouldReport` dlistBroken
+
+        let queueProg sendFn addFn extra =
+                [ "typedef struct Node { struct Node *_Nullable next; int sent; } Node;"
+                , "typedef struct Conn { Node *_Nullable first; Node *_Nullable last; } Conn;"
+                , sendFn
+                , addFn
+                , "static int write(Conn *_Nonnull c) { if (send(c) == -1) { return add(c) ? 1 : 0; } return 1; }"
+                , "typedef struct Server { Conn *_Nullable cons; uint32_t n; } Server;"
+                , "void touch(Server *_Nonnull sv);"
+                , "int handle(Server *_Nonnull sv, uint32_t i) { touch(sv); if (sv->cons == nullptr || i >= sv->n) { return -1; } return write(&sv->cons[i]); }"
+                ] ++ extra
+            queueSend = "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+            queueAdd = "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; return true; }"
+            queueBroken = ["left handle sv->cons[i].last->next", "left handle (*sv->cons)->next"]
+
+        it "rejects a queue with an extra matching first-pointer store elsewhere in the same function" $
+            queueProg queueSend
+                "static bool add(Conn *_Nonnull c) { Node *p = c->last; Node *n = (Node *)malloc(sizeof(Node)); if (n == nullptr) { return false; } n->sent = 0; n->next = nullptr; if (p != nullptr) { p->next = n; } else { c->first = n; } c->last = n; if (p != nullptr) { c->first = n; } return true; }"
+                [] `shouldReport` queueBroken
+
+        it "rejects a queue when a walk cursor has its address taken" $
+            queueProg
+                "static int send(Conn *_Nonnull c) { Node *p = c->first; while (p != nullptr) { Node **q = &p; if (p->sent == 0) { break; } Node *pp = p; p = p->next; free(pp); } c->first = p; if (p == nullptr) { c->last = nullptr; return 0; } return -1; }"
+                queueAdd [] `shouldReport` queueBroken
+
+        it "rejects a queue when an enclosing struct array of nodes is copied" $
+            queueProg queueSend queueAdd
+                [ "typedef struct Wrap { Node nodes[2]; } Wrap;"
+                , "void copy_wrap(Wrap *_Nonnull a, const Wrap *_Nonnull b) { *a = *b; }"
+                ] `shouldReport` queueBroken
+
+        it "rejects a queue with a non-zero initialiser list containing a call" $
+            queueProg queueSend queueAdd
+                [ "Node *_Nullable mk(void);"
+                , "void sneaky(void) { Conn tmp = { mk(), nullptr }; }"
+                ] `shouldReport` queueBroken
+
+        let flist delFn sweepFn extra =
+                [ "typedef struct Ev_Watch Ev_Watch;"
+                , "struct Ev_Watch { int sock; bool deleted; Ev_Watch *_Nullable next_deleted; };"
+                , "typedef struct Ev { uint32_t watches_count; bool running; Ev_Watch *_Nullable deleted; } Ev;"
+                , delFn
+                , sweepFn
+                ] ++ extra
+            flistDel = "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+            flistSweep = "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+
+        it "reports an extra matching flagged-list store elsewhere in the same function" $
+            flist
+                "void ev_del(Ev *_Nonnull ev, Ev_Watch *_Nonnull watch) { assert(!watch->deleted); --ev->watches_count; if (ev->watches_count == 9) { ev->deleted = watch; return; } if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; } free(watch); }"
+                flistSweep [] `shouldReport` ["breaks ev->deleted"]
+
+        it "reports taking the address of a flagged-list field at file scope" $
+            flist flistDel flistSweep
+                [ "static Ev_Watch g_watch = {0};"
+                , "static void *g_ptr = &g_watch.deleted;"
+                ] `shouldReport` ["breaks &g_watch.deleted"]
+
+        it "reports wiping a struct containing an array of flagged-list nodes" $
+            flist flistDel flistSweep
+                [ "typedef struct Tray { Ev_Watch ws[2]; } Tray;"
+                , "void tray_wipe(Tray *_Nonnull t) { memset(t, 0, sizeof(Tray)); }"
+                ] `shouldReport` ["breaks t"]
+
+        it "reports a flagged-list link initialised via a non-expanded initialiser list" $
+            flist flistDel flistSweep
+                [ "Ev_Watch *_Nullable mk(void);"
+                , "void sneaky(void) { Ev_Watch w = { 0, true, mk() }; }"
+                ] `shouldReport` ["breaks mk()"]
+
+        it "reports a flagged-list sweep store matched by path outside the sweep loop" $
+            flist flistDel
+                "void ev_sweep(Ev *_Nonnull ev, Ev_Watch *_Nonnull other) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } Ev_Watch *next = other; ev->deleted = next; }"
+                [] `shouldReport` ["breaks ev->deleted"]
+
+        it "rejects a doubly linked list with a non-zero compound literal initialiser" $
+            dlist dlistAdd dlistTake
+                [ "void sneaky(Node *_Nonnull other) { List tmp = (List){ other }; }"
+                ] `shouldReport` dlistBroken
+        it "only exempts the head argument of a flagged-list sweep call" $
+            flist flistDel
+                "void ev_sweep(Ev *_Nonnull ev, Ev_Watch *_Nonnull other) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free_two(ev->deleted, other); ev->deleted = next; } }"
+                [ "static void free_two(void *_Nonnull a, void *_Nonnull b) { free(a); free(b); }" ]
+                `shouldReport` ["free_two#2 other", "on list other"]
+
+        let countedBox addFn delFn extra =
+                [ "typedef struct Item { int *_Nullable data; int used; } Item;"
+                , "typedef struct Box { Item *_Nullable items; uint32_t num_items; } Box;"
+                , "static const Item empty_item = {nullptr};"
+                , "static void free_items(const Box *_Nonnull b, uint32_t first) { for (uint32_t i = first; i < b->num_items; ++i) { free(b->items[i].data); } }"
+                , "static bool resize(Box *_Nonnull b, uint32_t n) { if (n == 0) { free(b->items); b->items = nullptr; return true; } Item *temp = (Item *)realloc(b->items, n * sizeof(Item)); if (temp == nullptr) { return false; } b->items = temp; return true; }"
+                , addFn
+                , delFn
+                , "int box_get(const Box *_Nonnull b, uint32_t k) { if (k >= b->num_items || b->items[k].used == 0 || b->items[k].data == nullptr) { return 0; } return *b->items[k].data; }"
+                ] ++ extra
+            boxAdd = "int box_add(Box *_Nonnull b) { int *data = (int *)calloc(1, sizeof(int)); if (data == nullptr) { return -1; } if (!resize(b, b->num_items + 1)) { free(data); return -1; } const uint32_t k = b->num_items; b->items[k] = empty_item; b->items[k].data = data; b->items[k].used = 1; ++b->num_items; return (int)k; }"
+            boxDel = "void box_del(Box *_Nonnull b, uint32_t k) { if (k >= b->num_items) { return; } b->items[k].used = 0; uint32_t i; for (i = b->num_items; i > 0; --i) { if (b->items[i - 1].used != 0) { break; } } if (b->num_items != i) { free_items(b, i); b->num_items = i; resize(b, b->num_items); } }"
+
+        it "rejects a counted array when the count is incremented twice after one store" $
+            countedBox
+                "int box_add(Box *_Nonnull b) { int *data = (int *)calloc(1, sizeof(int)); if (data == nullptr) { return -1; } if (!resize(b, b->num_items + 2)) { free(data); return -1; } const uint32_t k = b->num_items; b->items[k] = empty_item; b->items[k].data = data; b->items[k].used = 1; ++b->num_items; ++b->num_items; return (int)k; }"
+                boxDel [] `shouldReport` ["left box_del b->items[*].data"]
+
+        it "rejects a counted array when an entry is initialised by self-assignment" $
+            countedBox
+                "int box_add(Box *_Nonnull b) { if (!resize(b, b->num_items + 1)) { return -1; } const uint32_t k = b->num_items; b->items[k] = b->items[k]; b->items[k].used = 1; ++b->num_items; return (int)k; }"
+                boxDel [] `shouldReport` ["left box_del b->items[*].data"]
+
+        it "rejects a counted array trim loop whose condition allows unsigned underflow" $
+            countedBox boxAdd
+                "void box_del(Box *_Nonnull b, uint32_t k) { if (k >= b->num_items) { return; } b->items[k].used = 0; uint32_t i; for (i = b->num_items; i >= 0; --i) { if (i == 0 || b->items[i - 1].used != 0) { break; } } if (b->num_items != i) { free_items(b, i); b->num_items = i; resize(b, b->num_items); } }"
+                [] `shouldReport` ["left box_del b->items[*].data"]
+
+        it "rejects a counted array when an enclosing struct array of holders is copied" $
+            countedBox boxAdd boxDel
+                [ "typedef struct Pair { Box boxes[2]; } Pair;"
+                , "void pair_copy(Pair *_Nonnull p, const Pair *_Nonnull other) { *p = *other; }"
+                ] `shouldReport` ["left box_del b->items[*].data"]
+
+        it "accepts a counted array trim loop guarded by i != 0" $
+            countedBox boxAdd
+                "void box_del(Box *_Nonnull b, uint32_t k) { if (k >= b->num_items) { return; } b->items[k].used = 0; uint32_t i; for (i = b->num_items; i != 0; --i) { if (b->items[i - 1].used != 0) { break; } } if (b->num_items != i) { free_items(b, i); b->num_items = i; resize(b, b->num_items); } }"
+                [] `shouldReport` []

@@ -64,7 +64,7 @@ data RefinedResult = RefinedResult
     , rrNodesByFunction :: Map (FilePath, Text) Int
     -- ^ Number of type nodes created while collecting each function.
     , rrFunctionStarts  :: Map FilePath (Map Int Text)
-    -- ^ Starting line number of each function, per file.
+    -- ^ First line number for a function per file.
     , rrErrors          :: [ErrorInfo 'TS.Global]
     } deriving (Show)
 
@@ -142,8 +142,8 @@ data TranslatorState = TranslatorState
     -- ^ Constraint node pairs @(castTypeId, exprId)@ originating from casts,
     -- used to classify resulting conflicts as 'RefinedCastMismatch'.
     , tsDefinitions     :: Map Word32 Word32
-    -- ^ Maps each declaration's instance variable (from 'refreshInstance') to
-    -- its declared type node.
+    -- ^ Map declaration instance variables (from 'refreshInstance') to declared
+    -- type nodes.
     }
 
 -- Helper functions for record updates to assist GHC type inference
@@ -208,8 +208,8 @@ addCastConstraint loc ctx l r s = case valueFlow loc ctx l r s of
     (Just c, s')  -> s' { tsCasts = Set.insert c (tsCasts s') }
     (Nothing, s') -> s'
 
--- | Return the lookup targets for a variable node: its declared type if
--- present in 'tsDefinitions', otherwise its recorded constraint targets in
+-- | Return lookup targets for a variable node. Use the declared type in
+-- 'tsDefinitions' if present. Otherwise return constraint targets from
 -- 'tsTargets' (newest first).
 lookThroughTargets :: TranslatorState -> Word32 -> [(TargetKind, Word32)]
 lookThroughTargets s nid = case Map.lookup nid (tsDefinitions s) of

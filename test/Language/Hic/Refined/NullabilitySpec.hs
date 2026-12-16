@@ -2,26 +2,26 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.Refined.NullabilitySpec (spec) where
 
+import           Data.Fix                         (Fix (..))
 import qualified Data.Set                         as Set
 import           Data.Text                        (Text)
 import qualified Data.Text                        as T
 import           GHC.Stack                        (HasCallStack)
+import qualified Language.Cimple                  as C
+import           Language.Hic.Core.AstUtils       (getParamName)
 import           Language.Hic.Core.Errors         (ErrorInfo (..), NullUse (..),
                                                    TypeError (..))
 import           Language.Hic.Refined.BufferSize  (World (..),
                                                    analyseBufferSizes,
                                                    analyseBufferSizesWith)
 import           Language.Hic.Refined.Nullability (checkNullability)
-import           Language.Hic.TestUtils           (mustParseNodes)
+import           Language.Hic.TestUtils           (mustParseNodes, wrapParamAt)
 import           Test.Hspec
 
 -- | Runs nullability checking on a single file and formats each error as
 -- @"use what"@, prefixed with @"null "@ when the pointer is definitely null.
 nullErrors :: HasCallStack => [Text] -> IO [Text]
-nullErrors code = do
-    nodes <- mustParseNodes code
-    let files = [("test.c", nodes)]
-    return [ describe' (errType ei) | ei <- checkNullability (analyseBufferSizes files) files ]
+nullErrors = nullErrorsOn id
 
 describe' :: TypeError p -> Text
 describe' (MayBeNull what use surely) = (if surely then "null " else "") <> useOf use <> " " <> what
@@ -43,6 +43,13 @@ nullErrorsIn outside code = do
     nodes <- mustParseNodes code
     let files = [("test.c", nodes)]
     return [ describe' (errType ei) | ei <- checkNullability (analyseBufferSizesWith (ClosedExcept (Set.fromList outside)) files) files ]
+
+-- | Like 'nullErrors', transforming the parsed AST before analysis.
+nullErrorsOn :: HasCallStack => ([C.Node (C.Lexeme Text)] -> [C.Node (C.Lexeme Text)]) -> [Text] -> IO [Text]
+nullErrorsOn transform code = do
+    nodes <- transform <$> mustParseNodes code
+    let files = [("test.c", nodes)]
+    return [ describe' (errType ei) | ei <- checkNullability (analyseBufferSizes files) files ]
 
 shouldReport :: HasCallStack => [Text] -> [Text] -> Expectation
 shouldReport code expected = nullErrors code >>= (`shouldMatchList` expected)
@@ -668,13 +675,23 @@ spec = describe "Nullability" $ do
             , "int bad(bool c, bool d, const uint8_t buf[_Nonnull 4]) { return f(c ? buf : nullptr, d ? 2 : 0); }"
             ] `shouldReport` ["f#1 c ? buf : nullptr"]
 
-        it "checks builtin buffer functions and function-pointer typedefs for null with non-zero length" $
+        it "checks builtin buffer functions and function-pointer typedefs for null arguments" $
             [ "typedef int fn_cb(const uint8_t *_Nullable data, uint16_t length);"
             , "int bad_fn(fn_cb *_Nonnull cb) { return cb(nullptr, 2); }"
             , "int ok_fn(fn_cb *_Nonnull cb) { return cb(nullptr, 0); }"
             , "void bad_memcpy(const uint8_t buf[_Nonnull 4]) { memcpy(nullptr, buf, 4); }"
-            , "void ok_memcpy(const uint8_t buf[_Nonnull 4]) { memcpy(nullptr, buf, 0); }"
-            ] `shouldReport` ["null cb#1 nullptr", "null memcpy#1 nullptr"]
+            , "void bad_memcpy_zero(const uint8_t buf[_Nonnull 4]) { memcpy(nullptr, buf, 0); }"
+            , "void bad_memmove_zero(const uint8_t buf[_Nonnull 4]) { memmove(nullptr, buf, 0); }"
+            , "void bad_memset_zero(void) { memset(nullptr, 0, 0); }"
+            , "int bad_memcmp_zero(const uint8_t buf[_Nonnull 4]) { return memcmp(nullptr, buf, 0); }"
+            ] `shouldReport`
+            [ "null cb#1 nullptr"
+            , "null memcpy#1 nullptr"
+            , "null memcpy#1 nullptr"
+            , "null memmove#1 nullptr"
+            , "null memset#1 nullptr"
+            , "null memcmp#1 nullptr"
+            ]
 
         it "treats #define string literal macros as non-null" $
             [ "#define MAGIC ((const uint8_t *)\"abcd\")"
@@ -911,3 +928,136 @@ spec = describe "Nullability" $ do
             [ "void use(const uint8_t *_Nonnull p);"
             , "void f(uint16_t n) { VLA(uint8_t, buf, n); use(buf); }"
             ] `shouldReport` []
+
+        describe "annotated parameter wrappers" $ do
+            it "extracts parameter names through NonNullParam and NullableParam wrappers" $ do
+                [Fix (C.FunctionDecl _ (Fix (C.FunctionPrototype _ _ [p])))] <- mustParseNodes ["void f(int *p);"]
+                getParamName (Fix (C.NonNullParam p)) `shouldBe` Just "p"
+                getParamName (Fix (C.NullableParam p)) `shouldBe` Just "p"
+
+            let outParamCode =
+                    [ "typedef struct Pkt { int x; } Pkt;"
+                    , "static int init(Pkt *_Nullable *a, Pkt *_Nullable *_Nonnull b, Pkt *_Nullable p) { if (p == nullptr) { return 0; } *b = p; return 1; }"
+                    ]
+
+            it "reports dereferencing an unwritten out-parameter when an earlier parameter uses NonNullParam" $
+                nullErrorsOn (wrapParamAt "init" 0 C.NonNullParam)
+                    (outParamCode ++
+                    [ "int bad(Pkt *_Nullable p) { Pkt *a = p; Pkt *b = nullptr; if (init(&a, &b, p) == 1) { return a->x; } return 0; }"
+                    ]) >>= (`shouldMatchList` ["deref a"])
+
+            it "accepts dereferencing the written out-parameter when an earlier parameter uses NullableParam" $
+                nullErrorsOn (wrapParamAt "init" 0 C.NullableParam)
+                    (outParamCode ++
+                    [ "int ok(Pkt *_Nullable p) { Pkt *a = p; Pkt *b = nullptr; if (init(&a, &b, p) == 1) { return b->x; } return 0; }"
+                    ]) >>= (`shouldMatchList` [])
+
+            let setterCode =
+                    [ "typedef int obj_cb(void *_Nonnull obj, int x);"
+                    , "typedef struct Conn { obj_cb *_Nullable cb; void *_Nullable cb_object; } Conn;"
+                    , "static void conn_set(Conn *_Nonnull c, obj_cb *_Nullable cb, void *_Nullable object) { c->cb = cb; c->cb_object = object; }"
+                    , "int f(Conn *_Nonnull c) { if (c->cb != nullptr) { return c->cb(c->cb_object, 1); } return 0; }"
+                    , "typedef struct Owner { Conn *_Nonnull c; int n; } Owner;"
+                    , "static int handler(void *_Nonnull obj, int x) { const Owner *o = (const Owner *)obj; return o->n + x; }"
+                    ]
+
+            it "reports a null co-stored object when the setter's first parameter uses NonNullParam" $
+                nullErrorsOn (wrapParamAt "conn_set" 0 C.NonNullParam)
+                    (setterCode ++
+                    [ "void start(Owner *_Nonnull o) { conn_set(o->c, &handler, nullptr); }"
+                    ]) >>= (`shouldMatchList` ["c->cb#1 c->cb_object"])
+
+            it "accepts a verified setter whose first parameter uses NonNullParam" $
+                nullErrorsOn (wrapParamAt "conn_set" 0 C.NonNullParam)
+                    (setterCode ++
+                    [ "void start(Owner *_Nonnull o) { conn_set(o->c, &handler, o); }"
+                    , "void stop(Owner *_Nonnull o) { conn_set(o->c, nullptr, nullptr); }"
+                    ]) >>= (`shouldMatchList` [])
+
+            let getterCode =
+                    [ "typedef struct Opts { const uint8_t *_Nullable data; } Opts;"
+                    , "const uint8_t *_Nullable opts_get_data(const Opts *o) { return o->data; }"
+                    , "int use(const uint8_t *_Nonnull d);"
+                    , "int f(const Opts *_Nonnull o) { if (opts_get_data(o) == nullptr) { return -1; } return use(opts_get_data(o)); }"
+                    ]
+
+            it "inlines a getter whose parameter uses NonNullParam" $
+                nullErrorsOn (wrapParamAt "opts_get_data" 0 C.NonNullParam) getterCode >>= (`shouldMatchList` [])
+
+            it "inlines a getter whose parameter uses NullableParam" $
+                nullErrorsOn (wrapParamAt "opts_get_data" 0 C.NullableParam) getterCode >>= (`shouldMatchList` ["deref o"])
+
+        describe "standard library nullability contracts" $ do
+            it "reports null and nullable pointers passed to string functions" $
+                [ "size_t bad_strlen_null(void) { return strlen(nullptr); }"
+                , "size_t bad_strlen_nullable(const char *_Nullable s) { return strlen(s); }"
+                , "const char *bad_strchr(void) { return strchr(nullptr, '/'); }"
+                , "const char *bad_strrchr(const char *_Nullable s) { return strrchr(s, '/'); }"
+                , "const char *bad_strstr1(const char *_Nonnull s) { return strstr(nullptr, s); }"
+                , "const char *bad_strstr2(const char *_Nonnull s) { return strstr(s, nullptr); }"
+                , "int bad_strcmp1(const char *_Nonnull s) { return strcmp(nullptr, s); }"
+                , "int bad_strcmp2(const char *_Nonnull s) { return strcmp(s, nullptr); }"
+                , "int bad_strncmp(const char *_Nonnull s) { return strncmp(nullptr, s, 4); }"
+                , "char *bad_strcpy(const char *_Nonnull s) { return strcpy(nullptr, s); }"
+                , "char *bad_strcat(char buf[_Nonnull 8]) { return strcat(buf, nullptr); }"
+                , "const void *bad_memchr(void) { return memchr(nullptr, 0, 4); }"
+                ] `shouldReport`
+                [ "null strlen#1 nullptr"
+                , "strlen#1 s"
+                , "null strchr#1 nullptr"
+                , "strrchr#1 s"
+                , "null strstr#1 nullptr"
+                , "null strstr#2 nullptr"
+                , "null strcmp#1 nullptr"
+                , "null strcmp#2 nullptr"
+                , "null strncmp#1 nullptr"
+                , "null strcpy#1 nullptr"
+                , "null strcat#2 nullptr"
+                , "null memchr#1 nullptr"
+                ]
+
+            it "reports null base or comparator passed to qsort" $
+                [ "static int cmp(const void *a, const void *b) { return a == b ? 0 : 1; }"
+                , "void bad_base(void) { qsort(nullptr, 4, sizeof(int), cmp); }"
+                , "void bad_cmp(int arr[_Nonnull 4]) { qsort(arr, 4, sizeof(int), nullptr); }"
+                , "void ok_qsort(int arr[_Nonnull 4]) { qsort(arr, 4, sizeof(int), cmp); }"
+                ] `shouldReport` ["null qsort#1 nullptr", "null qsort#4 nullptr"]
+
+            it "reports null format or non-zero-length null buffer in snprintf/vsnprintf, allowing null with length 0" $
+                [ "int bad_buf(void) { return snprintf(nullptr, 10, \"hi\"); }"
+                , "int bad_fmt(char buf[_Nonnull 10]) { return snprintf(buf, 10, nullptr); }"
+                , "int ok_measure(void) { return snprintf(nullptr, 0, \"hi\"); }"
+                , "int bad_vbuf(const char *_Nonnull fmt, va_list ap) { return vsnprintf(nullptr, 10, fmt, ap); }"
+                , "int bad_vfmt(char buf[_Nonnull 10], va_list ap) { return vsnprintf(buf, 10, nullptr, ap); }"
+                , "int ok_vmeasure(const char *_Nonnull fmt, va_list ap) { return vsnprintf(nullptr, 0, fmt, ap); }"
+                ] `shouldReport`
+                [ "null snprintf#1 nullptr"
+                , "null snprintf#3 nullptr"
+                , "null vsnprintf#1 nullptr"
+                , "null vsnprintf#3 nullptr"
+                ]
+
+            it "checks atoi/strtol/fopen/fclose and keeps free/realloc/strtol-endptr nullable" $
+                [ "int bad_atoi(void) { return atoi(nullptr); }"
+                , "long bad_strtol(void) { return strtol(nullptr, nullptr, 10); }"
+                , "long ok_strtol(const char *_Nonnull s) { return strtol(s, nullptr, 10); }"
+                , "void *bad_fopen(void) { return fopen(nullptr, \"r\"); }"
+                , "int bad_fclose(void) { return fclose(nullptr); }"
+                , "void *ok_alloc(void) { free(nullptr); return realloc(nullptr, 16); }"
+                ] `shouldReport`
+                [ "null atoi#1 nullptr"
+                , "null strtol#1 nullptr"
+                , "null fopen#1 nullptr"
+                , "null fclose#1 nullptr"
+                ]
+
+            it "accepts non-null arguments to string functions and tracks nullable search returns" $
+                [ "size_t ok_str(const char *_Nonnull a, const char *_Nonnull b) { return strlen(a) + (size_t)strcmp(a, b); }"
+                , "char bad_deref(const char *_Nonnull s) { const char *p = strchr(s, '/'); return *p; }"
+                ] `shouldReport` ["deref p"]
+
+            it "treats addrinfo.ai_addr as non-null per POSIX getaddrinfo" $
+                [ "void ok_addr(const struct addrinfo *_Nonnull ai, uint8_t dst[_Nonnull 128]) {"
+                , "    memcpy(dst, ai->ai_addr, ai->ai_addrlen);"
+                , "}"
+                ] `shouldReport` []

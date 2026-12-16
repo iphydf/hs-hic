@@ -358,10 +358,9 @@ spec = do
                                 || all (\ti -> not (TS.containsTemplate ti)
                                             || subtypeOf (applyFull ti) vT) ts
                             _                     -> True
-                        -- Some constraints cannot hold for any bindings (e.g., a
-                        -- concrete function against an array), so the solver
-                        -- cannot satisfy them; the verifier must report them
-                        -- rather than letting them pass silently.
+                        -- Unsatisfiable constraints (such as a function against
+                        -- an array) cannot match any bindings. The verifier must
+                        -- report these failures rather than passing silently.
                         unreported c = null (verifyConstraints Map.empty Set.empty rawRes [c])
                         failures = filter unreported (filter (not . check) (filter solvable cs'))
                     in counterexample ("Failures: " ++ show (map (mapTypes TS.stripLexemes) failures)

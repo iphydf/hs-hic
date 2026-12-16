@@ -2,13 +2,16 @@
 title: Codebase and Documentation Audit
 authors: iphydf
 first_proposed: 2026-12-16
-last_revision: 2026-12-16
+last_revision: 2026-12-17
 state: DRAFT
 ---
 
-A full audit of `hs-hic` at `full-impl` (`4d94068`), covering soundness bugs,
-round-trip defects, test gaps, CLI/build issues, and documentation drift, with
-each item classified by whether **code + tests** or **docs** should be updated.
+A full audit of `hs-hic` (originally at `full-impl` `4d94068`; unchecked code
+items re-verified on `2026-12-17` against `fa0c001` plus staged Fix #9 and the
+extracted `Env.structsWithin`/`Env.structsAround` helpers), covering soundness
+bugs, round-trip defects, test gaps, CLI/build issues, and documentation drift.
+Each item is classified by whether **code + tests** or **docs** should be
+updated. Section 6 (documentation) was not re-audited on `2026-12-17`.
 
 # Architectural Context
 
@@ -27,12 +30,17 @@ each item classified by whether **code + tests** or **docs** should be updated.
    the default `--solver refined`.
 4. **Flow-sensitive and interprocedural C checkers** (`Refined/{BufferSize,
    Nullability,Lifetimes,Effects,Handlers,Owners,Linked,Counted,SameObjects,
-   Desugar}`): added in `4d94068`, invoked inside `solveCollectedWith`
-   (`src/Language/Hic/Refined/Inference.hs:111-131`) on the **lowered** Cimple
-   AST, bypassing both AST lifting and the `Ordered`/`Standard` type systems.
+   Desugar}`): invoked inside `solveCollectedWith`
+   (`src/Language/Hic/Refined/Inference.hs:112-132`, alongside
+   `Platform.checkPlatformUse` at line 128) on the **lowered** Cimple AST
+   (`map lower ast`, line 125), independently of the `Refined` solver and the
+   `Ordered`/`Standard` type systems. They do not bypass Layer 1 lifting, but
+   in the normal CLI `tools/hic-check.hs:334-345` runs a round-trip diff gate
+   first (aborting on structural mismatches); `--exemplars` and direct library
+   callers skip that gate, and `dummyLexeme` location drops slip past it.
 
-Much of the documentation drift stems from older docs mixing layers 1, 2, and 3
-together without separating them from layer 4.
+Most documentation drift comes from older docs mixing layers 1-3 together
+without separating layer 4.
 
 ---
 
@@ -84,7 +92,7 @@ together without separating them from layer 4.
     (`fcSentinels`/`sentinelCappedIn`). On `c-toxcore`, 0 errors remain in
     `toxcore` + `toxav` (`222` in `third_party/cmp`).
 
-- [ ] **Unsound `loopSums` ignores unsigned wraparound and conditional
+- [x] **Unsound `loopSums` ignores unsigned wraparound and conditional
   subexpressions (`BufferSize.hs:342-486`) [CRITICAL]**
   - Synthesizes `sum(w_c * c) <= entry` from syntactic step deltas without
     proving participating counters cannot wrap around (`uint8_t rem = 5;
@@ -94,186 +102,362 @@ together without separating them from layer 4.
     inside `cond ? ++a : 0`, `0 && --rem`, and `1 || --rem` as unconditional.
   - *Fix*: Require non-wrapping proofs on every counter in a loop sum and ignore
     side effects inside `TernaryExpr`, `BopAnd`, and `BopOr`.
+  - Fixed in `DataFlow.hs` (`atLoopHead` now receives back-edge facts, and
+    `loopStructure` traverses `cfgSuccs` in reverse DFS order so loop bodies
+    precede loop exits in reverse postorder and sequential loops converge before
+    downstream loops run) and `BufferSize.hs` (shared `stepEval` /
+    `anyEvaluated` / `evaluatedExprs` / `walkEvalFacts` C evaluation-order
+    walkers used by `loopSums`, `assignments`, `statementExprs`,
+    `evaluatedWithFacts`, `callsWithFacts`, and `overflowFailures`; `loopSums`
+    verifies candidates on back-edge facts with a Houdini greatest-fixpoint
+    per-path inductive check on branching loops; `stepsOn`/`moved` mark updates
+    inside `TernaryExpr`, `BopAnd`, and `BopOr` as unknown; `assignments`
+    evaluates short-circuiting/branching operators path-sensitively; `narrow`
+    folds constant boolean/integer literals). On `c-toxcore`, all checkers
+    (BufferSize, Nullability, Lifetimes, Owners, and Refined types) produce
+    byte-for-byte identical output to Fix #3: 0 errors in `toxcore` + `toxav`
+    and `222` in `third_party/cmp`.
 
-- [ ] **Parameter-index shift on `NonNullParam`/`NullableParam`
-  (`Nullability.hs:1271, 1353, 1413`; `BufferSize.hs:1521`;
-  `Desugar.hs:377`) [HIGH]**
+- [x] **Parameter-index shift on `NonNullParam`/`NullableParam`
+  (`AstUtils.hs:124`; `Nullability.hs:1571, 1654, 1716`; `BufferSize.hs:1648,
+  5503`; `Desugar.hs:390`; `BufferSize/Env.hs:1434-1442`) [HIGH]**
   - `outSetsIn`, `verifiedSetters`, `besideIn`, `returnedPlaces`, and
-    `inlineGetters` extract parameter names with
+    `inlineGetters` extracted parameter names with
     `[ p | Fix (VarDecl _ (L _ _ p) _) <- params ]`, silently dropping
     `NonNullParam`/`NullableParam` parameters and shifting all later parameter
-    indices down by 1.
-  - *Fix*: Share one helper that unwraps `NonNullParam`/`NullableParam` across
-    all analyses and add tests with annotated parameter lists.
+    indices down by 1; `AstUtils.getParamName` also missed `NullableParam`.
+    (Note: `hs-cimple`'s parser emits `TyNonnull`/`TyNullable` since v0.0.24,
+    so the wrapper bug only affected programmatically constructed Cimple ASTs,
+    but `Env.hs:paramsOf.nonnull` also had a real parsed-C bug: it checked
+    `nonnullType ty` on array parameters like `int *_Nonnull arr[]` -- marking
+    a nullable array of nonnull elements as nonnull -- while missing
+    `DeclSpecArray Nonnull` and `TyOwner`/`TyForce`/`TyBitwise`.)
+  - *Fixed*: Added shared `unwrapParam` in `AstUtils.hs` (stripping
+    `NonNullParam`, `NullableParam`, `Commented`), defined `getParamName` via
+    `unwrapParam`, replaced all ad-hoc parameter matchers across
+    `Nullability.hs`, `BufferSize.hs`, `Desugar.hs`, `BufferSize/Env.hs`,
+    `BufferSize/Copies.hs`, and `Effects.hs` (preserving 0-based C argument
+    positions with `zip [0 ..]`), and fixed `Env.hs:paramsOf.nonnull` for array
+    parameters and `TyOwner`/`TyForce`/`TyBitwise`. Added regression tests in
+    `NullabilitySpec.hs` and `BufferSizeSpec.hs`. Verified `bazel test
+    //hs-hic:testsuite` passes and `-c opt` on `c-toxcore` (`96.27s` CPU,
+    `132.26 GB` heap, `620.2 MB` max residency) produces byte-for-byte
+    identical diagnostics across all checkers (0 errors in `toxcore` + `toxav`,
+    `222` in `third_party/cmp`).
 
 - [ ] **Integer type, conversion, and UB bugs
-  (`BufferSize/Integers.hs:80-83, 147-148, 181-199, 243-247, 301-302`;
-  `BufferSize.hs:3399, 3407, 3739, 4124-4154`) [HIGH]**
+  (`BufferSize/Integers.hs:81-85, 148-151, 184-203, 232-233, 240-252, 308-311`;
+  `BufferSize.hs:1186, 1257, 2723, 3641, 3649, 4033-4053, 4413-4446`) [HIGH]**
   - `size_t` / `unsigned long` and `ptrdiff_t` / `ssize_t` / `long` share
-    identical `IntType` values, so `keepsValue` (`from == to = True`) silently
-    allows `size_t -> unsigned long` (64-to-32 truncation on Windows LLP64).
-  - `conversionFailures` (`BufferSize.hs:3739`) checks `itCanHold` (64-bit max)
+    identical `IntType` values (line 192), so `keepsValue` (`from == to = True`,
+    line 311) preserves ranges and symbolic `Lin` forms across
+    `size_t -> unsigned long` (64-to-32 truncation on Windows LLP64).
+    `inlinedCall.fits` (`2723`) and `intValueOf.sameType` (`1257`) also equate
+    them via `(itRank, itSigned)`. (`conversionFailures` checks sign changes
+    only, not same-signedness narrowing.)
+  - `conversionFailures` (`BufferSize.hs:4050`) checks `itCanHold` (64-bit max)
     instead of `itHolds` (32-bit guaranteed max), letting `uint32_t -> long`
-    pass without `TooBigForSigned`.
-  - Missing standard types (`short`, `unsigned short`, `signed char`,
-    `unsigned char`, `intptr_t`, `uintptr_t`, `intmax_t`, `uintmax_t`) fall back
-    to `[0, 2^31-1]` via `arithmeticHolds`, hiding `unsigned char` wraparound
-    and `short` overflow.
-  - `commonType` on `long + uint32_t` returns unsigned, missing signed overflow
-    on LP64 where C usual arithmetic conversions yield signed `long`.
+    and `uint8_t -> char` pass without `TooBigForSigned`.
+  - Missing Cimple-valid types in `intTypes` (`Integers.hs:184-203`):
+    `intptr_t`, `uintptr_t`, `intmax_t`, `uintmax_t`, `long int`,
+    `long signed int`, and Windows/BSD types (`DWORD`, `WORD`, `BYTE`, `BOOL`,
+    `INT`, `UINT`, `LONG`, `ULONG`, `SHORT`, `USHORT`, `CHAR`, `UCHAR`,
+    `LONGLONG`, `u_long`, `u_int`, `u_short`, `u_char`). Note: `hs-cimple` does
+    not lex `short`, `unsigned short`, `signed char`, or `unsigned char`
+    (programmatic ASTs only). For 32/64-bit missing types, `arithmeticHolds`
+    (`[0, 2^31 - 1]`) is conservative; the real soundness bug is that
+    `integerType` returns `Nothing`, silently disabling `conversionFailures`
+    and `overflowFailures` (and `arithmeticHolds` is unsound for narrow 8/16-bit
+    types like `BYTE`/`WORD`/`u_char`/`u_short`). In `c-toxcore`, `long int`
+    (`Messenger.c:1296`), `long signed int` (`net_crypto.c:115, 2605-2623`),
+    `uintptr_t` (`os_event.c:298`), `DWORD`, `BOOL`, `INT`, and `u_long` are
+    actively used.
+  - `commonType` on `long + uint32_t` (`Integers.hs:240-252`) returns unsigned,
+    missing LP64 signed overflow (`4446`) and `NegativeToUnsigned` (`4039`). Needs
+    an `itMayBeSigned` flag (or `Maybe Bool`).
   - No checks for division/modulo by zero, `INT_MIN / -1`, `INT_MIN % -1`,
-    negative shifts, shift counts `>= bitwidth` (currently allowed up to 64 and
-    evaluated to 0 on 32-bit values), or conversions in compound assignments
-    (`+=`, `-=`, etc.) and array/struct initializers.
+    negative shifts, or shift counts `>= bitwidth` (`BopLsh` allows `< 64`
+    regardless of width; `BopRsh` allows any `s1 >= 0` and evaluates
+    `uint32_t x >> 32` to `[0, 0]`; `arith` allows `y == 64` and negative `x`;
+    `BufferSize.hs:1186` converts the shift count to the promoted LHS type).
+    Also no conversion checks on compound assignments (`+=`, `-=`, etc., `3641`)
+    or non-expanded initialisers (arrays, `ConstDefn`, nested structs, enums,
+    bitfields, or initialisers with calls; plain scalar local struct
+    initialisers are checked via `Desugar.storeInitialisers`). In `c-toxcore`:
+    170 div/mod, 80 shifts, 307 compound assignments.
 
 - [ ] **Aliasing and pair-member invalidation gaps
-  (`BufferSize.hs:2127-2134, 2815-2834`) [HIGH]**
-  - `beforeStore` (`2826`) and `unknownStore` (`2834`) skip invalidating pair
+  (`BufferSize.hs:1678-1679, 2298-2321, 3012-3031`) [HIGH]**
+  - `beforeStore` (`3023`) and `unknownStore` (`3031`) skip invalidating pair
     members (`not (isPairMember ctx n)`), so aliased `b->data = malloc(1);
     b->length = 1;` leaves `a->length >= 10` intact and hides OOB `a->data[9]`.
-  - `beforeStore` (`2822`) checks syntactic `lastStep` equality, so `*p = 0`
-    (`Deref`) never invalidates `s->x` or `arr[0]`.
-  - Ignores C character-type aliasing (`char *` / `uint8_t *` writing into
-    typed objects).
+    (Note tension with `doc/model/trust.md:69-70`, which says objects with
+    different names are assumed distinct; replacing `forgetPlaces` with
+    `forgetPaths` is needed to restore pair invariants cleanly.)
+  - `beforeStore` (`3016-3020`) checks syntactic `lastStep` equality, so
+    `*p = 0` (`Deref`) never invalidates `s->x` or `arr[0]`, and `arr[i] = 0`
+    never invalidates `arr[0]` or `arr[j]`. Reuse `Effects.smAddressable` to
+    contain false positives (~1,495 `*p = ...` writes in `c-toxcore`).
+  - Intraprocedurally ignores C character-type aliasing (`char *` / `uint8_t *`
+    writing into typed objects): `beforeStore`/`unknownStore` require exact
+    `CType` equality and `storedTo.mayAlias` (`2298-2321`) checks
+    `itBytes a == itBytes b`. (Interprocedurally, `Effects.mayChange` already
+    handles byte/void aliasing via `smRaw` and `smAddressable`; reuse them
+    intraprocedurally too. `c-toxcore` has 0 direct `(char *)&var` casts in
+    `toxcore`/`toxav`, and 5 in `third_party/cmp/cmp.c`.)
 
-- [ ] **Flat `static` function namespaces across files
-  (`Desugar.hs:374, 408`; `Env.hs:600-601, 633, 639-640`; `Held.hs:43-44`;
-  `Copies.hs:66, 87`; `Escape.hs:60`; `BufferSize.hs:5214, 6187, 6696-6736`;
-  `Nullability.hs:271, 1268, 1332`; `SameObjects.hs:268, 274, 354, 604, 622,
-  682`) [HIGH]**
+- [ ] **Flat `static` function namespaces across files (15 modules) [HIGH;
+  LOW on `c-toxcore`]**
   - All summary, getter, precondition, and contract maps are keyed by bare
-    `Text` function name. Two unrelated `static` functions with the same name in
-    different `.c` files collide (merging summaries or rewriting calls in one
-    file with a getter from another).
-  - *Fix*: Scope `static` functions by `(FilePath, Text)` or alpha-rename
-    file-local `static` definitions and references in `Desugar.hs`.
+    `Text` function name across `Desugar`, `Env`, `Held`, `Copies`, `Escape`,
+    `Callbacks`, `BufferSize`, `Nullability`, `SameObjects`, `Effects`,
+    `Handlers`, `Owners`, `Linked`, `Counted` (plus `Lifetimes.hs:4032` omits
+    checking `call elem subnodes defn` for `cxTrims`), and `Lifetimes`. Two
+    unrelated `static` functions with the same name in different `.c` files
+    collide (e.g. `envZeroed`, `inlineGetters`, `declsOf`, `stFresh`,
+    `startsBefore`).
+  - `c-toxcore` currently has 0 cross-file `static` collisions and 0
+    `static`-vs-global collisions (enforced by unity builds and `tokstyle`'s
+    `DeclaredOnce`), though 12 `static` function names also appear as locals or
+    parameters in other files (conservative false-escaping only).
+  - *Fix*: Alpha-rename file-local `static` functions in `Desugar.hs` (before
+    `inlineGetters` and `nameConditionCalls`, modeled on `Effects.scopeMacros`),
+    keeping same-file `#ifdef` multi-defs unified, limiting to `.c` files,
+    respecting local/param shadowing, and stripping the suffix for diagnostics
+    and pre-desugar lookups (`BufferSize.hs:7418`).
 
-- [ ] **Missing libc nullability contracts
-  (`Nullability.hs:257-266, 1120-1136`; `Libraries.hs:29-128`) [HIGH]**
+- [x] **Missing libc nullability contracts
+  (`Nullability.hs:267-276, 1357-1382`; `Libraries.hs:38-92`;
+  `BufferSize/Env.hs:1512-1531`) [HIGH]**
   - Standard library functions (`memcpy`, `memmove`, `memset`, `memcmp`,
-    `strlen`, `strchr`, `strrchr`, `strcmp`, `qsort`) have no entries in
-    `dFunctions`, so `memcpy(nullptr, src, 10)` and `strlen(nullptr)` pass with
-    zero errors.
+    `memchr`, `strlen`, `strnlen`, `strchr`, `strrchr`, `strstr`, `strcmp`,
+    `strncmp`, `strcpy`, `strncpy`, `strcat`, `strncat`, `strdup`, `qsort`,
+    `bsearch`, `snprintf`, `vsnprintf`, `atoi`, `strtol`, `fopen`, `fclose`,
+    etc.) had no entries in `dFunctions`, so `strlen(nullptr)`,
+    `qsort(nullptr, ...)`, `snprintf(buf, 10, nullptr)`, and C99/C11 UB
+    `memcpy(nullptr, src, 0)` passed with zero errors.
+  - *Fixed*: Added C99/C11 `<string.h>`, `<stdlib.h>`, and `<stdio.h>`
+    nullability contracts in `Libraries.hs:libraryDecls` (strict `_Nonnull` on
+    `mem*` per C99/C11 7.24.1p2; `_Nullable` `s` paired with `n` in
+    `Env.hs:builtinFunctions` for `snprintf`/`vsnprintf` per C99 7.19.6.5p2;
+    `memchr` added to `Env.hs:builtinFunctions` as well). Added regression tests
+    in `NullabilitySpec.hs` and `BufferSizeSpec.hs`, typed `addrinfo.ai_addr`
+    as `uint8_t *_Nonnull` in `Libraries.hs` (and `doc/model/trust.md`), and
+    added 2 one-line guards in `c-toxcore` (`announce.c:415` and
+    `group_connection.c:420`, both fixing real C11 0-byte `memcpy(..., nullptr, 0)`
+    UB). Verified `bazel test //hs-hic:testsuite` passes and `-c opt` on
+    `c-toxcore` (`96.73s` CPU, `132.29 GB` heap, `608.9 MB` max residency)
+    produces 0 errors in `toxcore` + `toxav` and `222` in `third_party/cmp`.
 
 - [ ] **Type/struct/ownership/zeroed modeling bugs in `Env.hs`
-  (`BufferSize/Env.hs:93-98, 466-494, 756-824, 841-852, 970-974, 1132-1189,
-  1294-1315, 1351-1393, 1511-1540`) [HIGH]**
-  - `CType` conflates `T (*p)[N]` with `T *p[N]` (miscomputing `sizeof` of a
-    pointer to a typedef'd array).
-  - `aggregatesOf` / `layoutR` flattens both `#ifdef` and `#else` struct
-    branches into one member list and sums both into `rLow`, and counts
-    bitfields as full `sizeof(ty)`.
-  - `ownedFieldsOf` misses `ConstDefn`, struct arrays, compound literals,
-    structs with `#ifdef` members (absent from `envFieldOrder`), uninitialized
-    locals, and `realloc` aliasing.
-  - `zeroedFunctions` misses local pointer aliases (`uint8_t *q = v; q[0] = 1;`)
-    and does not verify `size` wasn't mutated between `malloc(n)` and
-    `memset(v, 0, n)`.
-  - `stringBytes` overcounts hex/octal escapes (`"\x41"` returns 3 instead of
-    2).
-  - `preconditionsOf` misses `abort()`/`exit()` in `exits`.
-  - `returnsExprOf` ignores integer promotions and wider constants/fields.
+  (`BufferSize/Env.hs:99-103, 473-487, 763-831, 851-861, 983-987, 1032-1041,
+  1143-1204, 1314-1334, 1371-1410, 1540-1552`) [HIGH]**
+  - `CType` (`99-103`) conflates `typedef T Arr[N]; Arr *p;` (and `&arr`) with
+    `T *p[N]`, inflating `sizeof(p)` / `sizeof(&arr)` by `N`x via `typeBytes`
+    (`983-987`) and peeling `ctDims` before `ctPointers` in `deref` /
+    `isBufferType`. (`hs-cimple` does not parse direct `T (*p)[N]` syntax;
+    `c-toxcore` has 0 hits. Wide refactor across `CType` consumers.)
+  - `aggregatesOf` / `layoutR` (`473-487, 851-861`) flattens both `#ifdef` and
+    `#else` struct/union branches into one member list (inflating `rLow`), and
+    counts bitfields as full `sizeof(ty)`. (`c-toxcore`: 0 bitfields; 4 `#ifdef`
+    aggregates, all self-sized.)
+  - `ownedFieldsOf` (`1032-1041, 1143-1194`) misses `ConstDefn` (fires on
+    `os_*_obj` / `*_Funcs` in `c-toxcore`, benign `const` vtables today), struct
+    arrays, compound literals (1-element `(Foo){p}` parses in `hs-cimple`),
+    structs with `#ifdef` members (absent from `envFieldOrder`, so `zip [] es`
+    spoils nothing instead of failing closed), uninitialized locals, `realloc`
+    aliasing (accepts `s->f = realloc(other, n)`), whole-struct assignments, and
+    storing one fresh local into two fields.
+  - `zeroedFunctions` (`763-831`) misses local pointer aliases
+    (`uint8_t *q = v; q[0] = 1;`), `rootedAt` misses casts/`+`/`-`/`?:`, and
+    `isWipe` uses syntactic equality without verifying `size` was unmodified
+    between allocation and `memset`. (`c-toxcore`: only `mem_alloc` matches.)
+  - `stringBytes` (`1199-1204`) overcounts hex/octal/unicode escapes (`"\x41"`
+    returns 3 instead of 2; `c-toxcore`: 0 hits).
+  - `preconditionsOf` (`1371-1410`) misses `Platform.neverReturns`
+    (`abort()`/`exit()`) in `exits` -- conservative false-positive bug (spurious
+    caller `PreconditionFails`), not a soundness bug (`c-toxcore`: 0 `exit`, 2
+    `abort`, none followed by `assert`).
+  - `returnsExprOf` (`1314-1334`) omits the wrapping `CastExpr ret` when all
+    parameters share `ret`'s type, ignoring integer promotions (`uint16_t +
+    uint16_t`) and wider constants/`sizeof`/casts (`x + 1ULL`) and retaining
+    unwrapped symbolic `Lin` forms in `BufferSize.hs:1212-1219`. (Wider struct
+    fields are already safe: a struct parameter never equals integer `ret`, so
+    the cast is always added. Watch 3 `uint16_t` helpers in `c-toxcore`:
+    `forwarding.c:58`, `group_announce.c:105`, `group_moderation.c:276`.) Also
+    `inlinedCall.fits` (`BufferSize.hs:2722`) checks `itCanHold` instead of
+    `itHolds` for constant arguments.
 
-- [ ] **Other localized soundness bugs in `BufferSize`, `Nullability`, `Escape`,
-  `Held`, and `Callbacks` [MEDIUM-HIGH]**
-  - `BufferSize/Callbacks.hs:96, 131`: `assignedIn` applies `nub`, making
+- [ ] **Other localized bugs in `BufferSize`, `Nullability`, `Escape`, `Held`,
+  and `Callbacks` [MEDIUM-HIGH]**
+  - `BufferSize/Callbacks.hs:100-107, 136`: `assignedIn` applies `nub`, making
     `length (filter (== obj) assigned) <= 1` always true (`w = w1; w->cb = h;
-    w = w2; w->key = k;` falsely paired on one object). Also `unsafe` (`109-120`)
-    misses compound-literal struct assignments and embedded structs;
-    `growingFields` (`195`) skips `resolveType`, ignores public structs, and
-    allows unsigned wraparound via large literals.
-  - `BufferSize.hs:7197-7201`: `Safe` phase stops after `summaryRounds = 30`
+    w = w2; w->key = k;` falsely paired; active only under `ClosedExcept`).
+    Dropping `nub` alone is insufficient: also count `VarDeclStmt` inits,
+    `UopAddress`, and parameter reassignment.
+  - `BufferSize/Callbacks.hs:114-125, 167-214`: `unsafe` misses compound-literal
+    and embedded structs standalone (mitigated at its sole caller by
+    `withBytes` = `initialisedWith` + `inStructs`), and still misses
+    whole-struct `AssignExpr` and `&outer->inner`. `growingFields` (`167-214`)
+    ignores public structs (`smPublic`), compares `showNodePlain` without ruling
+    out side effects (`190`), and calls `AstUtils.parseInteger` (`213`) instead
+    of `Integers.parseIntLiteral` (crashing on `0x10U`). In its consumer
+    `BufferSize.hs:6413` (`growing`), wraparound is delegated to
+    `envFieldRanges`, which blocks normal cases, except `maybe True` fails open
+    if `(st, f)` was dropped during `Checking`.
+  - `BufferSize.hs:7187, 7527`: `Safe` phase stops after `summaryRounds = 30`
     and returns unconverged summaries silently.
-  - `BufferSize.hs:5081-5097, 7215-7218`: closed-world field bounds
-    (`boundFields`, `envFieldRanges`) are applied to public structs even under
-    `OpenWorld`.
-  - `BufferSize.hs:1820-1858`: `testedCall` omits truncation check when local
-    `v` is narrower than `sigReturn`.
-  - `BufferSize.hs:2105`: `isZero` checks `LiteralExpr C.ConstId "false"`
-    instead of `LiteralExpr C.Bool "false"`.
-  - `Nullability.hs:542-554` (`addressArrays`): does not check
-    `length es == dim` (`int *const a[4] = {&x, &y}; *a[2]` reports 0 errors).
-  - `Nullability.hs:558-580` (`filledArrays`): marks elements `_Nonnull` even
-    before the fill call or on paths skipping it, and treats read-only
-    `const arr[_Nonnull]` parameters as fillers.
-  - `Nullability.hs:1376-1431` (`besideIn`): ignores `withBytes`, public
+  - `BufferSize.hs:5409-5425, 7543`: closed-world field bounds (`boundFields`,
+    `envFieldRanges`, and unfiltered `envFields`) ignore `World`, `opaque`, and
+    `smPublic`. (`c-toxcore`: 0 hits under `ClosedExcept`, ~50 structs defined
+    in internal `.h` headers under `OpenWorld`.)
+  - `BufferSize.hs:2009-2040, 4624`: `resultBounds` (shared by `testedCall` and
+    `returnedCall`) omits a truncation check when `v` is narrower than
+    `sigReturn` (and `uncast` strips explicit narrowing casts); `fcCallTests`
+    also does not check `v` is unmodified in `cond`. Check `keepsValue` against
+    the call's known range so `Messenger.c:2519` and `announce.c:200` stay
+    clean.
+  - `BufferSize.hs:2289-2294`: `isZero` checks `LiteralExpr C.ConstId "false"`
+    instead of `LiteralExpr C.Bool "false"` -- precision bug (falls back to
+    `forgetPlaces`), not soundness. Reuse `Env.zeroInitialiser`.
+  - `Nullability.hs:606-617` (`addressArrays`): does not check
+    `length es == dim` (`int *const a[4] = {&x, &y}; *a[2]` reports 0 errors)
+    or block-local shadowing. (`c-toxcore`: all 5 local `*const` pointer arrays
+    are unsized `[]`.)
+  - `Nullability.hs:623-645` (`filledArrays`): marks elements `_Nonnull` flow-
+    insensitively (before the fill call or on paths skipping it), treats
+    read-only `T *_Nonnull const arr[_Nonnull]` parameters as fillers
+    (`const T *_Nonnull` is still writable), and omits shadowing checks.
+    (`c-toxcore`: only 1 match, `ev.c:125`, clean under dominance + non-const
+    element pointer.)
+  - `Nullability.hs:1679-1735` (`besideIn`): ignores `withBytes`, public
     structs, whole-struct writes, and leaks `NotNull` across unrelated
-    `(cb, obj)` pairs in the same setter.
-  - `BufferSize/Escape.hs:77-134`: `roots` misses struct array decay
-    (`global = p->arr`); `addressesKept` misses `&arr[i + 1]` and `s.arr`.
-  - `BufferSize/Held.hs:77-155, 179-205`: `newBuffer` accepts any non-param
-    local or arbitrary `FunctionCall` as a fresh buffer; `putsOf`/`returnOf`
-    miss reassigned parameters; `memcpy` check (`141`) matches `p->e` inside
-    `src`'s index expression (`memcpy(p->e, other + p->e[0], n)`).
-  - `BufferSize/Env.hs:1433-1447` (`isLengthName`): pairs `buf` with any
-    immediately following integer ending in `_length`/`_len`/`_size` regardless
-    of prefix (e.g. `void f(uint8_t *out, size_t key_size, uint8_t *key)` pairs
-    `out` with `key_size`).
+    `(cb, obj)` pairs in the same setter (also compares `showNodePlain` without
+    checking side effects). (`c-toxcore`: 0 multi-pair setters; 0 public-struct
+    hits under `ClosedExcept`.)
+  - `BufferSize/Escape.hs:95-104, 111-139`: `roots` misses struct array decay
+    (`global = p->arr`). `addressesKept` misses `&arr[i + 1]` via `pathOf`
+    and `s.arr` without `Env`/`types`.
+  - `BufferSize/Held.hs:79-159, 184-208`: `newBuffer` accepts any non-param
+    local (including globals) or arbitrary `FunctionCall` as a fresh buffer;
+    `putsOf` rejects reassigning `p` but misses reassigning the value param `v`;
+    `returnOf` misses reassigning `p`; `memcpy` check (`143-146`) matches `p->e`
+    inside `src`'s index expression (`memcpy(p->e, other + p->e[0], n)`).
+    (`c-toxcore`: `BS_List.ids` in `list.c` is the only table; keep in-place
+    `mem_vrealloc` at `list.c:71` accepted.)
+  - `BufferSize/Env.hs:1447-1471` (`isLengthName`, `outLengthParam`): pairs a
+    buffer with any immediately following integer ending in `_length`/`_len`/
+    `_size` regardless of prefix. (`c-toxcore` scan of 645 pairs: 0 unrelated
+    pairs, 2 active false pairs on `os_realloc`/`os_secure_realloc` missing
+    `GNU_ALLOC_SIZE`, and **17 legitimate mismatched-prefix pairs** such as
+    `out_list`/`list_size` and `packet`/`max_packet_length` -- do not enforce
+    naive exact-prefix equality.)
 
 ## 1.2 Lifetimes, Effects, Handlers, Owners, Linked, Counted, SameObjects, Desugar
 
 - [ ] **`realloc` treated as fresh memory (`stFresh` / `envAllocSizes`)
-  (`BufferSize/Env.hs:1508`; `SameObjects.hs:387-389`; `Handlers.hs:115-122`;
-  `Lifetimes.hs:1307, 2976`; `Linked.hs:80, 108, 461`;
-  `BufferSize.hs:1784`) [HIGH]**
-  - Separating fresh allocators from reallocators is needed across all six
-    consumers so reallocated aliased pointers are not treated as unique/fresh
-    or off-list.
+  (`BufferSize/Env.hs:662, 835-847, 1180, 1540-1541`; `SameObjects.hs:398`;
+  `Handlers.hs:203`; `Lifetimes.hs:1360, 3085`; `Linked.hs:84, 262, 475`;
+  `BufferSize.hs:1963, 5600`; `Effects.hs:726-727`; `Nullability.hs:723`)
+  [HIGH]**
+  - Two sources populate `envAllocSizes`: `builtinAllocSizes` (`"realloc"`,
+    `Env.hs:1541`) AND `allocSizesOf` (`AttrAllocSize` / `GNU_ALLOC_SIZE`,
+    `Env.hs:835-847`, pulling in `mem_brealloc`, `mem_vrealloc`, and
+    `memory_realloc_cb` in `c-toxcore`).
+  - Split `envAllocSizes` into `envFreshAllocs` and `envReallocs` across all 10
+    unsound consumers (the 6 above plus 4 previously unlisted:
+    `Env.ownedFieldsOf.fresh`, `BufferSize.freshObjects`,
+    `Effects.voidSlotOf.isAllocator`, and `Nullability.fresh`; keep
+    `envAllocSizes` for size, unpair, zeroed, `fieldAllocs`, and `Held` realloc
+    consumers). Note `Lifetimes.returnsOf:1863` already guards reallocators.
+  - `c-toxcore` has 36 `realloc`/`mem_brealloc`/`mem_vrealloc` sites; allow
+    in-place `lhs = realloc(lhs, ...)` for `onceFields`, `envOwnedFields`, and
+    `Held` to avoid false positives on resized arrays.
 
 - [ ] **Indirect / function-pointer calls ignored in `Lifetimes`
-  (`Lifetimes.hs:1924-1930, 2793-2794, 3537-3542`) [CRITICAL]**
+  (`Lifetimes.hs:1864-1868, 1998-2004, 2896-2897, 3138, 3462, 3667-3669, 4040`)
+  [CRITICAL]**
   - `calleeFrees` looks up typedef names in `cxDone` (keyed by function names),
-    and `calleeUses`/`calleeWays` require direct `calleeName`. Except for
-    `memory_dealloc_cb` and `memory_realloc_cb`, indirect calls assume zero
-    frees, zero uses, and zero leftovers.
-  - *Fix*: Resolve targets via `Effects.targetsOf` / `Handlers` / `smClient`
-    (or record explicitly as an unchecked trust boundary if deferred).
+    and `calleeUses`, `calleeWays`, `returnsOf`, `carriedNumbers`, and
+    `callWith.keeping` require direct `calleeName`. `callsOf` (`4040`) also
+    omits indirect edges from the SCC graph. Except for `memory_dealloc_cb` and
+    `memory_realloc_cb` (and `Effects.callEffects` for mutations), indirect
+    calls assume zero frees, zero uses, and zero leftovers.
+  - *Fix*: Export `smClient`, `handlersAt`, `ownerIn`, `callsNothingBack`,
+    `notFromCallbacks`, and `callbackSpares` from `Effects.hs` and stage as (1)
+    internal targets via `handlersAt` + `targetsOf` plus indirect SCC edges,
+    then (2) `smClient` callbacks (or document explicitly as a trust boundary).
+    High FP risk (`c-toxcore` has 212 `->field()` calls).
 
 - [ ] **`changeWhole` / `zeroed` / `*arr = empty` wipes dangling marks on all
-  array elements (`Lifetimes.hs:1634-1635, 1893-1911, 1960-1971, 2912-2915`)
-  [CRITICAL]**
-  - `arr` targets `Place o []`; `memset(arr, 0, sizeof(Elem))` or
-    `*arr = empty` calls `changeWhole` with `s = []`. Because
-    `[] isPrefixOf [Index "1" False, Field "buf"]` is `True`, element 1's
-    dangling pointer is erased.
+  array elements (`Lifetimes.hs:1251-1256, 1688-1690, 1807, 1966-1984,
+  2037-2048, 3024, 3238-3239`) [CRITICAL]**
+  - For a pointer `Elem *arr`, `walkSteps` yields `Place o []` (not
+    `[Index "0" False]`), and `valueOf` (`1807`) also drops `+ k` on `arr + k`.
+    `memset(arr, 0, sizeof(Elem))`, `memset(arr + k, 0, sizeof(Elem))`,
+    `*arr = empty`, and callee `suWhole` (`3238-3239`) call `changeWhole` with
+    `s = []`. Because `[] isPrefixOf [Index "1" False, Field "buf"]` is `True`,
+    this erases dangling pointers on sibling elements and `wholeAt:1251-1256`
+    bumps every element version.
 
 - [ ] **`callWith.answered` suppresses dangling marks across distinct variable
-  indices unconditionally (`Lifetimes.hs:3173`) [CRITICAL]**
-  - Suppresses dangling marks for any `maySame` index pair without verifying
-    `cxOnce` or non-aliasing (`b->items[i].data = b->items[j].data;
-    drop_item(b, j); return *b->items[i].data;` reports zero errors).
+  indices unconditionally (`Lifetimes.hs:2924, 3258-3262, 3291, 3294`)
+  [CRITICAL]**
+  - Suppresses dangling marks for any `maySame` index pair (and `alike` outer
+    objects) without checking whether `items[i].data` was written to alias
+    `items[j].data` (`b->items[i].data = b->items[j].data; drop_item(b, j);
+    return *b->items[i].data;` reports zero errors). `relocating.mayHold`
+    (`2924`) uses the same `maySame` check.
+  - Preserve disjoint entry-time elements (`LifetimesSpec.hs:1164` /
+    `TCP_server.c` `priority_queue_start`).
 
 - [ ] **Variable-index aliasing stores missed by `stored` + `valueBeside`
-  (`Lifetimes.hs:1254-1266, 2185-2199`) [CRITICAL]**
-  - `t->chats[j].peers = p; free(p); t->chats[i].peers->pending = true;`
-    misses `[Index "j"]` when looking up `[Index "i"]` and returns fresh
-    `defaultAt` (zero errors).
+  (`Lifetimes.hs:1306-1323, 2265-2283`) [CRITICAL]**
+  - `valueBeside` ignores `maySame` entries and `fMoved`; `stored` does a
+    strong insert without mirroring to `Index "*" False` or weakly updating
+    `maySame` entries. `t->chats[j].peers = p; free(p);
+    t->chats[i].peers->pending = true;` returns fresh `defaultAt` (zero
+    errors). High FP risk if merged naively without tracking distinct indices.
 
 - [ ] **Other `Lifetimes.hs` soundness gaps [HIGH]**
-  - `leftoversAt` (`3698`) omits `fMoved` (unlike `heldObjects` at `1158-1159`),
-    dropping dangling pointers reachable through loop-indexed elements.
+  - `leftoversAt.inside` (`3839`) omits `fMoved` (unlike `heldObjects` at
+    `1204-1205`; `candidates` at `3823-3825` does include it), dropping dangling
+    pointers inside objects reachable only through retired loop-indexed slots.
+    `fCopied` (`3830`) and `reachedFrom` (`2254`) also omit `fMoved`.
   - Globals are dropped from `suFrees`, `suLeaves`, `suMoves`, and `suReturns`
-    (`fromParam` discards `Global`), and unknown 0-pointer-arg calls default to
-    fresh `Made` (`1780-1782`).
-  - Struct compound literals (`*out = (Item){ d }`), nested initialiser lists
-    (`Outer o = {{d}}`), local pointer arrays (`int *arr[1] = {d}`),
-    `memcpy`/`memmove` of structs, and unparseable struct LHS (`*(a + 1) = *b`)
-    drop pointer/dangling tracking.
+    (plus `suSpared`, `handedOn`, `callWith.known`) because `fromParam` discards
+    `Global`. Unknown 0-pointer-arg calls (and `foo(nullptr)` or fixed-array
+    `foo(arr)`) default to fresh `Made` (`1839-1848`). (`c-toxcore` has 0
+    mutable pointer globals; keep `os_memory()` `const` globals safe.)
+  - Five constructs drop pointer/dangling tracking (none expanded by
+    `Desugar.storeInitialisers`): 1-element struct compound literals
+    (`*out = (Item){ d }`), nested initialiser lists (`Outer o = {{d}}`), local
+    pointer/struct arrays (`int *arr[1] = {d}` -- 5 in `c-toxcore`),
+    `memcpy`/`memmove` of structs, and unparseable struct LHS (`*(a + 1) = *b`
+    or `arr[old_size + i]`; watch `TCP_server.c:148`).
   - Escaping pointers to stack locals (`return &x`, `*out = &x`, `g = &x`) are
-    completely unchecked (`leftoversAt:3677` skips `onStack`).
-  - `freshOnce` (`1304-1314`) allows self-cycles (`v->next = v`), loop-reused
-    allocations, and intermediate pointer rebinding; `selfFields`/`onceFields`/
-    `plainLinks`/`insideFields` check `stCopied` directly instead of `around`
-    for enclosing wrapper structs.
-  - `cxEscaped` (`1452`) misses `&arr[i]`, `&s.f`, `&(v)`, and array-to-pointer
-    decay.
-  - Recursive SCC fixpoint (`3904-3910`) stops after 6 rounds without a
-    conservative fallback.
+    unchecked. Note: `onStack` at `leftoversAt:3833-3835` is NOT the bug (it
+    correctly filters the holding container); the bug is that `Frame v` is never
+    flagged on exit when present in returned targets or reachable param/global
+    places. (`c-toxcore`: all 28 `return &` return params, arrays, or `const`
+    globals.)
+  - `freshOnce` (`1357-1366`) allows self-cycles (`v->next = v`), loop-reused
+    allocations, and intermediate pointer rebinding (`s->p = other`).
+    `onceFields` (`1344`), `plainLinks` (`1380`), `selfFields` (`1395`), and
+    `insideFields` (`1430, 1435`) check `stCopied` directly instead of
+    `Env.structsAround` (also note `SameObjects.stCopied` omits `VarDeclStmt`
+    value copies).
+  - `cxEscaped` (`1503`) misses `&arr[i]`, `&s.f`, `&(v)`, and array-to-pointer
+    decay; `Lifetimes.hs:1573, 3071` and `SameObjects.hs:140, 396` share the
+    same bare `UopAddress (VarExpr v)` pattern. Reuse `Escape.addressesKept`
+    once fixed.
+  - Recursive SCC fixpoint (`4050-4058`) stops after 6 rounds without a
+    conservative fallback (and misses indirect recursion via `callsOf:4040`).
 
-- [ ] **`Effects.hs` bugs [CRITICAL/HIGH]**
-  - `mayChange _ Anything [LOwn "arr"]` returns `False` (`205`), `given Anything`
-    drops `LOwn` array args (`1014-1016`), and `movedFrom` (`891`) only follows
-    the LHS of `+`/`-` and misses ternaries.
+- [x] **`Effects.hs` bugs [CRITICAL/HIGH]**
+  - `mayChange _ Anything [LOwn "arr"]` returns `False` at line 205.
+    `given Anything` drops `LOwn` array args at lines 1014-1016. `movedFrom`
+    at line 891 follows only the LHS of `+`/`-` and misses ternaries.
   - `intoNew` (`605-619`) is broken by local variable shadowing in sibling
     blocks.
   - `functionTargets` (`380-381`) drops declared-only (undefined) functions
@@ -282,8 +466,24 @@ together without separating them from layer 4.
   - `smAddressable` (`471-478`) misses top-level initialisers (`static int *p =
     &g.field;`); `bytesThrough` (`754-755`) assumes client callbacks write zero
     bytes.
+  - *Fixed*: Unified `Anything` with touched `LOwn` local arrays (`Anything (Set
+    Text) (Set Text)`), clearing callee-local array names in `given`/`argument`/
+    `calledBy` and attaching caller `ownArraysIn` via `withOwn`; handled
+    commutative `i + p` and ternaries across `ownedBuffer`, `movedFrom`,
+    `ownArraysIn`, `storeLocs`, and `pointee`; hardened `intoNew`/`unchanged`
+    against block shadowing; included `FunctionDecl`/`CallbackDecl` in shared
+    `knownFunctions` (with `Set.member g defined` guard in `BufferSize.hs:
+    throughOnly`) and normalized `protoType`; scanned top-level declarations in
+    `smAddressable`; enabled `bytesThrough` for client callbacks with per-slot
+    `VoidSlot` (`smWrittenSlots`, tracking fields, globals, returns, and
+    local/parameter `void *` vars) plus closed-world opaque-struct sparing
+    (`publicStructsOf`, documented in `doc/model/trust.md`). Added 10 regression
+    tests in `EffectsSpec.hs`. Verified `bazel test //hs-hic:testsuite` passes
+    (2295 examples, 0 new warnings) and `-c opt` on `c-toxcore` (`95.94s` CPU,
+    `128.99 GB` heap, `603.6 MB` max residency) has 0 errors in `toxcore` +
+    `toxav` and 0 diff vs Fix #6 (`222` in `third_party/cmp`).
 
-- [ ] **`Handlers.hs` bugs [CRITICAL/HIGH]**
+- [x] **`Handlers.hs` bugs [CRITICAL/HIGH]**
   - `hdCarriers` (`78`) checks `isJust` instead of `(== Just probe)` (despite
     the comment on line 94), tagging results with the wrong owner.
   - `hdCallbacks` (`80-86`) ignores `stAddressed`, `stCopied`/`around`,
@@ -292,8 +492,22 @@ together without separating them from layer 4.
   - `valuesOf` (`251-260`) treats globals and `static` locals as function
     locals; `ownerOf` (`229-230`) steps blindly through `UopDeref`/
     `ArrayAccess`; `hdCarry` (`96`) flattens multi-step `sfBacks` paths.
+  - *Fixed*: Checked `(== Just probe)` in `hdCarriers` (with root-struct
+    constraints in `hdCarrierRoots`); added `stAddressed` (plus top-level
+    `&g.field` in `SameObjects.hs:storesOf`), transitive `copied` closure over
+    embedded structs and value-copy decls, and `initFields` (non-zero
+    `InitialiserList`/`CompoundLiteral`) checks to `hdCallbacks`/`owners`/
+    `selves`; passed `outside` into `handlersOf` and scanned all AST nodes in
+    `named` to catch global-table and outside-callable setters; required
+    `localDecls == 1` in `valuesOf`; restricted `UopDeref`/`ArrayAccess` in
+    `ownerOf` to direct struct values; validated intermediate derefs on
+    `sfBacks` and keyed `hdCarry` by `saStruct`. Added 9 regression tests in
+    `HandlersSpec.hs`. Verified `bazel test //hs-hic:testsuite` passes (2304
+    examples, 0 new warnings) and `-c opt` on `c-toxcore` (`93.75s` CPU,
+    `128.99 GB` heap, `610.2 MB` max residency) has 0 errors in `toxcore` +
+    `toxav` and 0 diff vs Fix #7 (`222` in `third_party/cmp`).
 
-- [ ] **`Owners.hs` and `countedFields` bugs [CRITICAL/HIGH]**
+- [x] **`Owners.hs` and `countedFields` bugs [CRITICAL/HIGH]**
   - `Owners.hs:238`: `Map.fromList` silently drops holder conflicts when one
     field is released to two different holders.
   - `Owners.hs:210-213, 172`: `moves` omits `around` for embedded structs;
@@ -305,176 +519,391 @@ together without separating them from layer 4.
     unsigned wraparound on `++h->count`.
   - `Lifetimes.hs:3923` (`NotLetGo`): checks `not (fsUnlessNull fr)` instead of
     `fsSure fr` (a conditional `maybe_free(w)` passes).
+  - *Fixed*: `ownerBreaks` now collects every holder a field is released to,
+    takes the one its objects are made for, and reports the other releases
+    (`OtherHolder`); `moves` covers every struct holding a parent-owned struct
+    by value or in an array; `variableStores` only uses a sibling store when
+    every store to that path in the function is the same variable.
+    `InitialiserList` was left unchanged for plain scalar local initialisers
+    (expanded by `Desugar.storeInitialisers`), *caveat*: initialisers skipped
+    by `storeInitialisers` (calls, `Commented` fields, enums/`TyUserDefined`,
+    `TyOwner`/`TyBitwise`/`TyForce`, bitfields, nested structs, arrays,
+    `ConstDefn`, `CompoundLiteral`) are covered by `SameObjects.stInitialised`
+    in Fix #11 (`Owners.storeBreaks`, `SameObjects.keptFields`/`madeFields`,
+    and file-scope `BreaksCount` in `Lifetimes.hs`).
+    `countedFields` now takes the flag only from a term of the `||` early-return
+    guard, requires every later exit to set the flag and return, requires `=`
+    for flag stores, rejects whole-struct assignment, `rawStructs`, or
+    `Platform.bytesWrittenThrough` calls into the flag or count struct (or
+    enclosing structs via `Env.structsWithin`), and requires the maker to return
+    `nullptr` on a bound test fitting `itHolds` before incrementing. (Follow-up:
+    `countedFields.allocates` at `BufferSize.hs:1963` still uses `envAllocSizes`
+    instead of fresh/zeroed allocators; tracked in the `realloc` item above.)
+    Shared `Env.structsWithin` and `Env.structsAround` were extracted and reused
+    in `Handlers.hs`, `Owners.hs`, and `countedFields`. `NotLetGo` requires
+    `fsSure`. Added 7 tests in `BufferSizeSpec.hs` and 6 in `LifetimesSpec.hs`.
+    Verified `bazel test //hs-hic:testsuite` passes (0 new warnings) and
+    `-c opt` on `c-toxcore` (`94.29s` CPU, `128.95 GB` heap, `609.1 MB` max
+    residency) has 0 errors in `toxcore` + `toxav` and 0 diff vs Fix #8 (`222`
+    in `third_party/cmp`). `countedFields` also rejects counts in structs
+    embedded by value inside whole-written structs, written via raw bytes
+    (`rawStructs`), or passed by pointer to library functions (including
+    `memset`, which resets a count). It accepts only constant bounds that fit
+    the count type. `structsWithin` and `structsAround` in `BufferSize/Env.hs`
+    replace the copies in `Handlers.hs` and `Owners.hs`. Added 3 tests in
+    `BufferSizeSpec.hs`; on `c-toxcore` still 0 errors, `128.84 GB` heap.
 
-- [ ] **`Linked.hs` and `Counted.hs` bugs [CRITICAL/HIGH]**
-  - `Linked.hs:85-86, 260-261, 328-330, 588-589`: matches allowed stores by
-    `(pathOf lhs, pathOf rhs)` instead of AST node identity, whitelisting bad
-    stores elsewhere in the same function.
-  - `Linked.hs:148-152, 106-114, 73, 248, 543-579`: `unlinks` ignores returns
-    and frees between `s1` and `s2`; `adds` flattens `if`/`else` branches and
-    omits `v->prev = nullptr`; missing `around` checks and `InitialiserList`
-    checks; `Lifetimes.hs:2936` exempts all arguments of a sweep call.
-  - `Counted.hs:105-123, 139-163`: `grows` allows multiple `++h->count` after
-    one store and self-assignment `items[k] = items[k]`; `callsIn` never checks
-    loop condition prevents unsigned underflow (`for (i = count; i >= 0; --i)`).
+- [x] **`Linked.hs` and `Counted.hs` bugs [CRITICAL/HIGH]**
+  - `Linked.hs:87-90, 266-267, 298, 335-337, 604-606`: `linkedLists.kept` (also
+    missing `C.AopEq`, including line 90 zero writes), `queues.firstKept`
+    (`335-337`), and `breaks.linkKept` (`604-606`; `sweeps` also permits
+    reassigning/shadowing `nx`) match allowed stores by `(pathOf lhs,
+    pathOf rhs)` instead of AST node identity, whitelisting bad stores elsewhere
+    in the same function. (Note: `queues.kept` at `266-267` is mitigated for
+    `nextF`/`lastF` by the `== 2` total-store guard at line 298.)
+  - `Linked.hs:110-120, 148-161`: `unlinks` ignores returns, frees, calls, and
+    mutations between `s1`, `s2`, and `givenTo`. It also skips checking that
+    `x` and `h` stay unchanged. `adds` flattens `if`/`else` branches via
+    `subnodes` and omits `v->prev = nullptr` (preserve `if (h->first != nullptr)`
+    for `group_announce.c:354-361`, which uses `mem_alloc` instead of `calloc`).
+  - `Linked.hs:73, 77, 94-106, 215-224, 248, 253, 350-415, 508, 559, 572-581`:
+    missing enclosing-struct checks in `linkedLists` (`77`), `wipes` (`94-106`,
+    also misses `lkHolder`), and `queues` (`253` for `quNode`); `Linked.around`
+    (`215-224`) misses inline struct arrays because `structName` requires
+    `null ctDims` -- replace with `Env.structsAround`. Missing `InitialiserList`
+    checks (and `onlyMoved:508` skips `InitialiserList`) for initialisers not
+    expanded by `Desugar.storeInitialisers`. `breaks` (`572-581`) emits 0
+    `TakesAddress` reports when a field is only address-taken at top level
+    (`&g.flag`). (`walks` `UopAddress` on `p`/`pp`/`t` was verified already
+    blocked by `nodesKept:451`.)
+  - `Lifetimes.hs:3041-3052` (`freedOnList`, line `3045`): `e notElem cxSwept`
+    exempts all arguments of a sweep call and ignores `fl` (`sweptIn` discards
+    `fl` and arg index).
+  - `Counted.hs:110-128, 146-170`: `grows` allows multiple `++h->count` after
+    one store (no check for intervening count updates or `Label`/`Goto`) and
+    self-assignment `items[k] = items[k]` (ignores `rhs`; note
+    `group_chats.c:7495` writes `empty_gc_chat`); `callsIn` never checks `cond`
+    prevents unsigned underflow (`for (i = count; i >= 0; --i)` -- all 12
+    `c-toxcore` countdown loops use `!= 0` or `> 0`) or that `i` is non-global,
+    unshadowed, and wide enough for `count`.
+  - *Fixed*: Extracted shared `stInitialised :: Map Field [(Maybe Text, Node)]`
+    in `SameObjects.hs` (reused by `Handlers.hs`, fixing single-element
+    `CompoundLiteral` parsing where `ZeroInitExpr` is not wrapped in
+    `InitialiserList`, and adding `C.Bool "false"` to `zeros`), and exported
+    `changedIn`. Replaced `Linked.around` with `Env.structsAround` across
+    `Linked.hs` and `Counted.hs`. In `Linked.hs`, matched allowed stores by
+    exact `(lhs, rhs)` AST nodes and enforced `C.AopEq` on zero stores in
+    `linkedLists.kept`, `queues.kept`, `queues.firstKept`, and
+    `breaks.linkKept` (sharing `nullsField`, `valuesOf`, `valueIn`,
+    `declCount`, `plainAssign`, and `hasControl`); tightened `unlinks` with
+    `plainBetween` and `changedIn`; tightened `adds` to require all four prepend
+    stores (including `v->prev = nullptr`, allowing `if (h->first != nullptr)`
+    around `h->first->prev = v`) in the same block after `v`'s single allocation
+    with no duplicate prepend; enforced `structsAround` in `linkedLists`,
+    `wipes`, `queues`, and `breaks`; checked `stInitialised` and file-scope
+    `TakesAddress` in `breaks` (grouped by `Maybe Text` and emitted in
+    `Lifetimes.hs`); checked `changedIn loopBody` in `sweeps` and returned
+    `(fl, call, headArgIndex)` from `sweptIn` so `Lifetimes.freedOnList` only
+    exempts the head argument of the matching list. In `Counted.hs`, checked
+    `stInitialised`, required zero-initialising `rhs` (`zeroIn`) and no
+    intervening calls/control/labels/count writes in `grows`, and required an
+    underflow-preventing loop condition (`>`, `<`, `>= 1`, `<=`, or `!= 0` /
+    bare `i` when unsigned or fitting non-negative count) plus unshadowed
+    non-global `i` and `Return`/`Goto`/`Label` checks in `callsIn`. Added 24
+    tests in `LifetimesSpec.hs` (22 failing-first, plus `&p` regression and
+    `i != 0` control). Verified `stylish-haskell` clean, `bazel test
+    //hs-hic:testsuite` passes (`2344` examples, `0` failures, `15` pending,
+    `29.3s`, 0 new warnings), and `-c opt` on `c-toxcore` (`93.58s` CPU,
+    `129.17 GB` heap, `609.5 MB` max residency) has 0 errors in `toxcore` +
+    `toxav` and 0 non-timing diff vs Fix #9 (`222` in `third_party/cmp`).
 
-- [ ] **`Desugar.hs` rewrite bugs (`Desugar.hs:41-80, 231, 255-307, 327-328,
-  354-396, 404-466`) [HIGH]**
-  - `unrollSmallLoops` (`327-328`) uses `length xs` as the array size even for
-    explicitly sized arrays (`int a[10] = {1, 2};` unrolls only 2 iterations,
-    hiding 2..9) and does not reject `Goto`/`Label`.
-  - `inlineGetters` (`370-396`) ignores local/param shadowing and narrowing or
-    signedness-changing return types.
-  - `storeInitialisers` (`255-307`) omits zero-initialization of trailing
-    omitted fields and silently overwrites `#ifdef` struct variants.
-  - `writeOutMacros` (`41-80`) lacks cycle guards, linearly mutates macros
-    across `#ifdef`/`#else`, and duplicates side-effecting macro arguments.
-  - `settleDefined` (`231`) misses `#ifndef FOO ... #endif` without `#else`.
-  - `nameConditionCalls` (`404-466`) evaluates only one of C's unspecified
-    operand orders for side-effecting calls in conditions.
+- [x] **`Desugar.hs` rewrite bugs (`Desugar.hs:49-71, 230, 238-248, 265-315,
+  340-341, 368-377, 391-404, 420-456`) [HIGH]**
+  - `unrollSmallLoops` (`340-341`) matches `(_ : _)` instead of
+    `[DeclSpecArray _ Nothing]`, using `length xs` even for explicitly sized
+    arrays (`int a[10] = {1, 2};` unrolls only 2 iterations, hiding 2..9), and
+    (`368-377`) does not reject `Label`/`Goto` (duplicating `Label` corrupts
+    `Core/CFG.hs` `buildLabelMap`) or unwrap `ParenExpr` around `j`.
+  - `inlineGetters` (`391-404`) ignores local/param shadowing and narrowing,
+    signedness-changing, or qualifier-changing return types (and rewrites inside
+    unexpanded `PreprocDefineMacro` bodies). Watch `m_get_self_name_size`
+    (`Messenger.c:767`) and `m_get_self_statusmessage_size` (`884`), both `int`
+    returning `uint16_t` and assigned to `size_t` at `tox.c:1401, 1454`.
+  - `storeInitialisers` (`265-315`) omits zero-initialisation of trailing
+    omitted fields (precision in `BufferSize`, soundness in `Nullability` where
+    unmapped `_Nonnull` pointers default to `NotNull`, as with skipped `{0}`),
+    and overwrites duplicate full `#ifdef` `struct S` definitions (`268-275`;
+    `#ifdef` *inside* a single struct safely stops expansion). Also skipped for
+    `FunctionCall`, `Commented` fields, enums/`TyUserDefined`,
+    `TyOwner`/`TyBitwise`/`TyForce`, bitfields, nested structs, arrays,
+    `ConstDefn`, and `CompoundLiteral` (affecting `Owners`, `Linked`, and
+    `Counted`).
+  - `writeOutMacros` (`49-67`) lacks cycle guards (infinite loop on recursive
+    statement macros), linearly mutates macros across `#ifdef`/`#else`, and
+    seeds `global` (`49-51`) at file start before `#define` and across files.
+  - `settleDefined` (`230, 238-248`) misses `PreprocElif` (precision), assigns
+    offset 0 to all included macros, and `go` skips `Struct`/`Union`/
+    `CommentSection` (leaving `#ifdef CHECK_ANNOUNCE_NODE` inside `Client_data`
+    unsettled). `directives` (`166-187`) omits `CommentSection`/`Group`.
+  - `nameConditionCalls` (`420-456`) evaluates only one of C's unspecified
+    operand orders for side-effecting calls in conditions (e.g.
+    `if (*p == f(&p))`) and ignores local/param shadowing of `f`.
+  - *Fixed* (Fix #11, `Desugar.hs`): replaced the 6 duplicate `universe`
+    helpers with `Env.subnodes` and shared `unparen`, `restBranch`,
+    `mapBlocks`, `isIncludeGuard`, `topNodes`, `uniqueBy`, `stripOuterConst`,
+    `mergeNullType`, `mergedReturns`, `mapFunctionDefns`, and `quotedInclude`.
+    `unrollSmallLoops` requires `[DeclSpecArray _ Nothing]`, drops re-declared
+    array names from `arrays`, rejects `Goto`/`Label`, and unwraps `ParenExpr`
+    around the counter. `inlineGetters` runs only inside `FunctionDefn` bodies,
+    tracks parameter/local shadowing, resolves unambiguous typedefs and struct
+    fields, merges compatible unspecified nullability across prototypes via
+    `mergeNullType` (so header `_Nullable` matches an unannotated `.c`
+    definition such as `tox_options_get_savedata_data`, while rejecting
+    conflicting or mismatched nullability, inner qualifiers, signedness, and
+    width), and requires exact match modulo outer `const`. `storeInitialisers`
+    drops conflicting duplicate struct definitions (keeping identical
+    `typedef struct Foo {} Foo` pairs), appends trailing zero assignments
+    (`nullptr`/`false`/`0`) for contiguous omitted scalar fields, and adds
+    `C.Bool "false"` to `zero`. `writeOutMacros` drops cross-file `global`,
+    imports quoted `#include` macros lazily with a per-branch visited-file set,
+    deletes on `PreprocDefine`/`PreprocDefineConst`, isolates
+    `#ifdef`/`#ifndef`/`#if`/`#elif` branches via `C.removeSloc` intersection,
+    and guards recursive expansion with an active-macro set. `settleDefined`
+    matches normalized quoted include paths at the `#include` offset, promotes
+    `#elif` via `restBranch`, descends into `Struct`/`Union`/`CommentSection`/
+    `Group`/`PreprocScopedDefine`/`SwitchStmt` via `mapBlocks`, and adds
+    `CommentSection`/`Group`/`Struct`/`Union`/`Typedef` to `directives`.
+    `nameConditionCalls` tracks parameter/local shadowing, merges prototype
+    return types via `mergedReturns`, and hoists only when the other operand
+    reads solely non-addressed locals/parameters or the callee is in the
+    transitively read-only greatest fixed point. Added 25 tests in
+    `DesugarSpec.hs` (registered in `hic.cabal`).
 
-- [ ] **`SameObjects.hs` non-termination, crash, and soundness bugs
-  (`SameObjects.hs:258, 596, 620-629, 661-670, 711-722`) [HIGH]**
-  - `canonicalWith` (`711-722`) can infinitely loop on symmetric `Same` pairs
-    (`a -> b -> a`); `settled` (`620-623`) falsely succeeds when writers are in
-    different functions.
-  - `fnParams fn !! i` (`258`) crashes with index-out-of-bounds on static
-    variadic functions.
-  - `sameType` (`661-670`) fails open on untyped/cast `realloc`.
-  - `startsBefore` (`596`) compares `AlexPn` source offsets instead of CFG
-    dominance.
+- [x] **`SameObjects.hs` non-termination, crash, and soundness bugs
+  (`SameObjects.hs:271, 615, 628-649, 682-692, 733-749`) [HIGH]**
+  - `canonicalWith` (`733-749`) has no visited set, fuel, or strict-length
+    check, so symmetric `Same` pairs loop forever and `s->a = s->b->c` /
+    `s->b = s->a->d` grows forever (so a visited set alone is insufficient).
+    `Lifetimes.hs:238-240, 263-273` (`storedAt` <-> `sameAt`) also diverges on
+    symmetric `Same` pairs containing `Deref`.
+  - `settled` (`639-642`, and `withinNew:615`) filters `fnName fn' == fnName fn`,
+    succeeding vacuously when writers are in different functions. *Caveat*:
+    `c-toxcore` relies on cross-function `settled` (`TCP_connection.c:978, 1069,
+    1359` vs `1659`), so verify the fresh local does not escape before writing
+    `f` rather than rejecting all cross-function writers.
+  - `fnParams fn !! i` (`271`) crashes with index-out-of-bounds on static
+    variadic functions (`declType` drops `Ellipsis`; 0 in `c-toxcore`).
+  - `reallocated` / `sameType` (`682-692`) fails open on untyped expressions,
+    casts of untyped expressions, and `void *` variables, and line `684`
+    returns `True` on `Nothing == Nothing`. *Caveat*: do not flip `_ -> False`
+    to `True` naively (`sizeof`, int literals, and `nullptr` have `typeOfExpr =
+    Nothing`); coordinate with the `realloc` split above.
+  - `startsBefore` (`646-649`) compares `AlexPn` source offsets instead of CFG
+    dominance; `once` (`628-634`) misses backward-`goto` loops.
+  - *Fixed* (Fix #11, `SameObjects.hs`, `Lifetimes.hs`, `Owners.hs`):
+    `paramAliases` replaces `!!` with `lookup` (typed `0 :: Int`).
+    `canonicalWith` and `Lifetimes.storedAt`/`sameAtWith` require
+    `length saShort <= length saLong` and carry visited sets (`Set Path` /
+    `Set (Target, [Step])`); `madeBy` and `reallocated` also guard `onlyValue`
+    with a visited set. `sameObjects` builds a lazy `Data.Map.Lazy` CFG cache
+    via `Core/CFG.buildCFG` keyed by `(fnName, fnBody)`; `settled` and
+    `withinNew` compare `fnName` and `fnBody`, use strict CFG dominance
+    (`dominates`, skipping `__tokstyle_assume_*` for store locations) within
+    the same function, and verify `writtenBeforeEscape` (dominating every
+    escape of the fresh local, exempting only `Platform.onlyReleases`) for
+    cross-function writers (preserving `TCP_connection.c:978/1659`); `once`
+    checks CFG reachability back to the store block when `Goto`/`Label` is
+    present. `reallocated` skips 1-based `envAllocSizes` size arguments and
+    fails closed on all other arguments except `lhs` (with `isJust readPathOf`),
+    `nullptr`, non-pointer literals/`sizeof`, or a known non-`void *` type
+    distinct from `lhs` (including `ctDims`, rejecting opaque casts). For the
+    Fix #9 `InitialiserList` follow-up, `keptFields`, `madeFields`, and
+    `sameObjects` exclude `stInitialised` fields, `Owners.storeBreaks` reports
+    `stInitialised` entries not already in `stByField`, and `ownerBreaks`
+    returns `Map (Maybe Text) ...` with file-scope `BreaksCount` emitted in
+    `Lifetimes.hs`. Added 13 tests in `SameObjectsSpec.hs` and 2 in
+    `LifetimesSpec.hs`. `bazel test //hs-hic:testsuite` passes (`2384 examples,
+    0 failures, 15 pending` in `29.2s`, 0 new warnings); `-c opt` `c-toxcore`
+    (`94.92s` CPU / `94.94s` elapsed, `130.73 GB` heap, `569.7 MB` max
+    residency) has 0 errors in `toxcore` + `toxav` and 0 non-timing diff vs
+    Fix #10 (`222` in `third_party/cmp`).
 
 ---
 
 # 2. Refined Type Solver & Inference (Code + Tests)
 
+Note on reachability: this layer is independent of the Section 1 dataflow
+checkers (`solveCollectedWith` runs `Solver.solveAll` and the dataflow checkers
+separately and concatenates their errors). `Solver.worklist`
+(`Solver.hs:223-252`) discards non-terminal `StepResult` qualifiers (`qRes`,
+`nRes`, `oRes`, `qPhysical`), and `Refined.Inference` never emits `PJoin`
+directly (only reachable via the `stepFunction` bug below). Items that depend on
+`PJoin`, `TIdDeBruijn`, or discarded `StepResult` qualifiers are therefore
+**test-only** today.
+
 - [ ] **Broken `PMeet` existential unpacking
-  (`Refined/Transition.hs:1131-1135, 1164-1167`) [CRITICAL]**
-  - `stepObjectPackR` / `stepObjectPackL` apply `fmap (\idL' -> next idL' bodyR) sL'`,
-    pairing each type argument of a concrete nominal struct against the entire
-    existential body (`i32` vs `My_Callback<T>` -> instant `SConflict`).
+  (`Refined/Transition.hs:1136-1139, 1169-1171`) [HIGH; latent]**
+  - `stepObjectPackR` / `stepObjectPackL` apply `fmap (\idL' -> next idL' bodyR)
+    sL'`, pairing each type argument of a concrete nominal struct against the
+    entire existential body (`i32` vs `My_Callback<T>` -> instant `SConflict`).
+    (If `params = []`, it silently succeeds; `PJoin` returns `VExistential`.)
+    Triggered by by-value assignment between a polymorphic struct and an array
+    element; not hit in `c-toxcore` today.
 
 - [ ] **Missing pointer/array invariance and `const` soundness
-  (`Refined/Transition.hs:342-419, 442-448, 492-497, 906, 989, 1018`;
-  `Refined/Inference/Types.hs:143`) [CRITICAL]**
-  - `TargetObject` and `Arr` always pass `[Covariant]`; passing `const T*` to
-    `T*` silently produces `Quals False False` with no conflict (see also
-    `TransitionSpec.hs:422-428`).
-  - `stepReference` never checks `isContradiction` for `qPhysical`.
-  - `refineVarL`/`refineVarR` invert `qPhysical` (`||` for `PJoin`, `&&` for
-    `PMeet`, opposite to `stepObject`/`stepReference`).
-  - `Ownership` ordering in `Refined/Transition.hs:353-355` is the opposite of
-    `TypeSystem/Core/Qualification.hs:65`.
+  (`Refined/Transition.hs:341-420, 443-449, 493-498, 910, 992-994, 1021-1023`;
+  `Refined/Inference/Types.hs:222-247`) [MEDIUM-HIGH]**
+  - `TargetObject` (`910`) and `Arr` (`414-415`) always pass `[Covariant]`;
+    passing non-physical `const T*` to `T*` silently produces
+    `Quals False False` with no conflict (see also `TransitionSpec.hs:423-429`,
+    with a stale comment at `424`: `i32ConstID` is `Quals True False`). Note
+    `InferenceSpec.hs:408-418` intentionally permits casting away non-physical
+    `const`; confirm the contract before tightening.
+  - `stepReference` (lines `341-420`) omits the `isContradiction` check for
+    `qPhysical`.
+  - `refineVarL`/`refineVarR` (`992-994, 1021-1023`) invert `qPhysical` (`||`
+    for `PJoin`, `&&` for `PMeet`, opposite to `stepObject`/`stepReference`) --
+    test-only today (`Solver` discards `StepResult` qualifiers).
+  - `Ownership` `Ord` matches `TypeSystem/Core/Qualification.hs:65`, but the
+    join/meet ops in `Refined/Transition.hs:352-354` are inverted relative to
+    `Qualification.hs:133, 140, 147` (`QOwned' <: QNonOwned'` vs the reverse) --
+    test-only today (`oRes` is discarded).
 
 - [ ] **Broken `RFunction` contravariance and `CInherit` one-way inheritance
-  (`Refined/Transition.hs:325, 918-920`; `Refined/Solver.hs:194`) [CRITICAL]**
-  - `stepFunction` applies `Contravariant` (`PMeet -> PJoin`), so meeting
-    `RFunction [S32Ty]` with `RFunction [F32Ty]` joins to `SAny` with no
-    conflict.
-  - `TargetFunction` swaps `(aR, aL)` and `(teRefineL, teRefineR)` in `env`,
-    but `Solver.hs:194` recomputes `(True, not (psOneWay ps))` from `psOneWay`,
-    allowing call sites under `CInherit` to refine callee definitions.
+  (`Refined/Transition.hs:324, 922-924`; `Refined/Solver.hs:195`) [HIGH]**
+  - `TargetFunction` (`922-924`) swaps `(aR, aL)` and `(teRefineL, teRefineR)`
+    in `env`, but `Solver.hs:195` recomputes `(True, not (psOneWay ps))` from
+    `psOneWay`, inverting the one-way direction on nested/opaque parameters
+    under `CInherit` and allowing call sites to refine callee definitions.
+  - `stepFunction` (`324`) applies `Contravariant` (`PMeet -> PJoin`), so
+    meeting `RFunction [S32Ty]` with `RFunction [F32Ty]` joins to `SAny` with no
+    conflict (practically test-only; only hit if `RFunction` sits inside
+    `TargetObject`). Blocks on replacing `psOneWay` above.
 
 - [ ] **Existentials, De Bruijn canonicalization, and `PJoin` bugs
-  (`Refined/Inference/Lifter.hs:90-95`; `Refined/Transition.hs:514-517,
-  1091, 1189-1208`; `Refined/Context.hs:73, 85, 92`) [HIGH]**
-  - `TIdDeBruijn` is never constructed anywhere in `src/` (`Lifter.hs` keeps
-    raw refinable `TIdParam`s).
-  - `stepObjectExistential` (`1091`) pushes `[0..k-1]` repeatedly for nested
-    existentials, breaking `eqTid` on outer binders (`[0, 0]` maps index 1 to
-    0). `pushMapping` masks values to 4 bits (`.&. 0xF`) despite capping depth
-    at 30, and `getMapping` has no `idx < 0` check.
-  - `stepObjectNominal` existential promotion (`1189-1208`) drops `psNodeR`,
+  (`Refined/Inference/Lifter.hs:92-95`; `Refined/Transition.hs:514-519,
+  1095, 1194-1212`; `Refined/Context.hs:73, 85, 92`) [LOW today; test-only]**
+  - Nothing in `src/` constructs `TIdDeBruijn`; `Lifter.hs` leaves refinable
+    `TIdParam`s unchanged.
+  - `stepObjectExistential` (`1095`, also `1129, 1163, 1198`) pushes `[0..k-1]`
+    repeatedly for nested existentials, breaking `eqTid` on outer binders
+    (`[0, 0]` maps index 1 to 0). `pushMapping` (`85`) masks values to 4 bits
+    (`.&. 0xF`) despite capping depth at 30, and `getMapping` (`92`) has no
+    `idx < 0` check.
+  - `stepObjectNominal` existential promotion (`1194-1212`) drops `psNodeR`,
     ignores `teFixed`, and fails to increment `depthR`.
   - `PJoin` is never emitted anywhere by `Refined.Inference`.
 
 - [ ] **Hash-only `Eq`/`Ord`, non-termination risks, and Skolem key collisions
-  (`Refined/Context.hs:56-60`; `Refined/Solver.hs:97, 123, 215`;
-  `Refined/Transition.hs:102-104, 136-149, 210-221, 541-543, 811-818, 854,
-  986-1022, 1072`) [HIGH]**
+  (`Refined/Context.hs:56-60`; `Refined/Solver.hs:98, 124, 217`;
+  `Refined/Transition.hs:102-104, 136-148, 209-220, 535-544, 813-820, 854-862,
+  990-1033, 1076`) [MEDIUM-HIGH]**
   - `MappingRefinements` implements `Eq` and `Ord` solely via 64-bit XOR
-    `mrHash` (no map tie-breaker), and `Solver.hs:215` checks only `mrHash` to
-    detect refinement changes.
+    `mrHash` (no map tie-breaker), and `Solver.hs:217` checks only `mrHash` to
+    detect refinement changes (instead of `changedKeys`).
   - `getEffectiveNode` and `boundVarKey` lack cycle guards while
-    `stableCompareTID` is non-total (masks `TIdInstance` to 32 bits, hashes
-    `TIdName` and `TIdSkolem`), allowing 2-cycles `A -> B -> A`.
-  - `getStableNodeIdent'` maps every `Ptr` node to `(9, 1)`, causing
-    `TIdSkolem` `variableKey` collisions across distinct pointer expressions
-    (`(&a)->cb` vs `(&b)->cb`).
+    `stableCompareTID` is non-total (hashes `TIdName` and `TIdSkolem`; note its
+    32-bit `TIdInstance` mask cannot fire from `Inference` because `tsNextId`
+    is `Word32`), allowing 2-cycles when combined with mixed depths or cyclic
+    input.
+  - `getStableNodeIdent'` (`102-104`) maps every `Ptr` node to `(9, 1)` (and
+    every `Arr` to `(9, 0)`), causing `TIdSkolem` `variableKey` collisions
+    across distinct temporary pointer expressions (`(&a)->cb` vs `(&b)->cb`; 0
+    `)->` in `c-toxcore` `.c`/`.h`).
   - `getEffectiveNode` passes a single `depth` down variable chains; several
     sites read/bind raw `psNodeL`/`psNodeR` instead of `effIdL`/`effIdR`.
-  - `Solver.hs:97, 123` uses `Map.fromList` keyed by `ProductState` (ignoring
-    origin/file), silently dropping constraints with colliding keys.
+  - `Solver.hs:98, 124` uses `Map.fromList` keyed by `ProductState` (ignoring
+    origin/file and `PathContext`), silently dropping secondary locations or
+    differing `PathContext`s on colliding keys.
 
 - [ ] **Lattice / Safety Algebra bugs and dead code in `Refined.Transition`
-  (`Refined/Transition.hs:251-296, 323, 367-390, 451-489, 571-581, 598-637,
-  1220-1231`) [MEDIUM-HIGH]**
-  - `(VSingleton S32Ty 2) join (VSingleton S32Ty 3)` falls through to
-    `SConflict` instead of widening to `VBuiltin S32Ty`.
-  - Several `PJoin` catch-alls return `SConflict` instead of `SAny`.
-  - `isBot'`/`isTop'` collapse entire `VVariant`/`RFunction`/`VNominal` nodes
-    if any child is `Bot`/`NullPtrTy` and never memoize `False` results.
-  - `VProperty`/`VSizeExpr` vs `VBuiltin` (`451-489`) is asymmetric, bypasses
-    `isContradiction`, and sets `qPhysical = qPhysical qR` despite the comment
-    on line 453 saying to force `False`.
-  - Shadowed/dead code at lines `571-581` (`VBuiltin NullPtrTy`) and
-    `1220-1231` (`teCurrentPath` is always `emptyPath`).
+  (`Refined/Transition.hs:250-295, 322, 328, 395, 451-490, 572-582, 599-638,
+  1224-1236`) [MEDIUM; mostly test-only]**
+  - `isBot'`/`isTop'` (`250-295`, active): `isBot'` collapses entire
+    `VVariant`/`RFunction`/`VNominal` nodes if any child is `SBottom`/
+    `NullPtrTy`; `isTop'` collapses `QNonnull'` `Ptr`/`Arr` when its pointee
+    `isBot` (and enclosing nodes on any `isTop'` child); neither memoizes `False`
+    results (exponential DAG risk).
+  - `VProperty`/`VSizeExpr` vs `VBuiltin` (`451-490`, active asymmetry):
+    asymmetric (commented intentional), bypasses `isContradiction`, and sets
+    `qPhysical = qPhysical qR` despite the comment on line `454` saying to
+    force `False` (returned `qPhysical` is discarded by `Solver`).
+  - `(VSingleton S32Ty 2) join (VSingleton S32Ty 3)` (`599-600, 638`) falls
+    through to `SConflict` instead of widening to `VBuiltin S32Ty`, and several
+    `PJoin` catch-alls return `SConflict` instead of `SAny` (test-only;
+    `TransitionSpec.hs:311-317` currently asserts `SConflict`).
+  - Shadowed/dead code at lines `572-582` (`VBuiltin NullPtrTy`, reachable only
+    via a stale-`nodeL` `rebindBetter` quirk) and `1224-1236` (`teCurrentPath`
+    is always `emptyPath`).
 
 - [ ] **Additional `Refined.Inference.*` bugs & `pendingWith` gaps
-  (`Refined/Inference.hs:401, 479, 533-544, 630-666`;
-  `Refined/Inference/Translator.hs:151-179, 225-234, 259-264`;
-  `Refined/Inference/Substitution.hs:70-95`; `Refined/Pretty.hs:73, 76`)**
-  - `ConstDefn` (`Inference.hs:479`) reverses constraint order
+  (`Refined/Inference.hs:401-408, 481, 536-547, 635-672`;
+  `Refined/Inference/Translator.hs:150-179, 225-234, 259-264`;
+  `Refined/Inference/Substitution.hs:64-112`; `Refined/Pretty.hs:73, 76`)**
+  - `ConstDefn` (`Inference.hs:481`) reverses constraint order
     (`addConstraintCoerced loc ctx nid iId`), rejecting
-    `const int32_t x = sizeof(int32_t);`.
-  - `Translator.nodeToTypeInfo` and `Inference.collectFunction` drop
-    `NonNullParam`, `NullableParam`, `TyBitwise`, and `TyForce` to
-    `Unsupported`/`SAny` and omit them from `tsVars`.
-  - `collectRefinementsCimple` (`Inference.hs:401`) throws `error` on unhandled
-    nodes.
-  - `VSizeExpr` (`Inference.hs:630-666`, `Transition.hs:1302-1348`) ignores
-    `BopPlus` (accepting `sizeof(T) + 16` and dropping terms in
-    `sizeof(T) + sizeof(T)`), drops duplicate property terms, and hashes only
-    `VNominal` names.
-  - Cyclic `substitute` (`Substitution.hs:70-95`) leaves stale back-edges to old
-    node IDs; standalone `VoidTy` allocates duplicate nodes in `Translator.hs`.
-  - `Pretty.hs:73, 76` uses `T.pack $ show $ lexemeText l`, printing extra
-    quotes (`struct "Foo"`).
+    `const int32_t x = sizeof(int32_t);` (and `const S x = y;` for a const
+    global `y`).
+  - `Translator.nodeToTypeInfo` (`150-179`) and `Inference.collectFunction`
+    (`536-547`) drop `NonNullParam`, `NullableParam`, `TyBitwise`, and `TyForce`
+    to `Unsupported`/`SAny` and omit them from `tsVars`. (`NonNullParam`/
+    `NullableParam` are programmatic-AST only, though `unwrapParam` should be
+    reused; **`TyForce` is active** on `(force ...)` casts in `c-toxcore`.)
+  - `collectRefinementsCimple` (`Inference.hs:401-408`) throws `error` on the 2
+    unhandled `C.NodeF` constructors: `C.TyPointer` and `C.FunctionPrototype`.
+  - `VSizeExpr` (`Inference.hs:635-672`, `Transition.hs:1307-1353`) ignores
+    `BopPlus` (accepting `sizeof(T) + 16` and dropping the second term in
+    `sizeof(T) + sizeof(T)`), sums duplicate term coefficients via
+    `fromListWith (+)` but drops earlier duplicate node IDs in `finalTerms`
+    (`Map.fromList`), and hashes only `VNominal` names (ignoring type params).
+  - Cyclic `substitute` (`Substitution.hs:64-112`) leaves stale back-edges to
+    old node IDs; standalone `VoidTy` allocates duplicate nodes in
+    `Translator.hs` (active on every `const void *`).
+  - `Pretty.hs:73, 76` calls `T.pack $ show $ lexemeText l` on a `TemplateId`,
+    printing `struct TIdName "Foo"` so the `"struct "` prefix check never
+    matches.
   - 7 `pendingWith` specs in `test/Language/Hic/Refined/InferenceSpec.hs`
-    (`552, 907, 1043, 1079, 1164, 1180, 1332`), notably line 907 (`"a pointer
-    parameter stored in a void * field loses its type"`) and line 1079
-    (`"unrelated uses of global templates are not yet isolated"`).
+    (`554, 909, 1045, 1081, 1166, 1182, 1334`), including line `909` (`"a
+    pointer parameter stored in a void * field loses its type"`) and line
+    `1081` (`"unrelated uses of global templates are not yet isolated"`).
 
 ---
 
 # 3. AST Lifting and Lowering (Code + Tests)
 
 - [ ] **`TaggedUnionMemberAccess` hardcodes `PointerAccess` on lowering
-  (`Ast.hs:148-152`; `Passes/TaggedUnion.hs:257-265, 512-513`;
-  `Refined/Inference.hs:123`) [CRITICAL]**
+  (`Ast.hs:148-152`; `Passes/TaggedUnion.hs:257-269, 512-513`;
+  `Refined/Inference.hs:125`) [HIGH]**
   - Lifts both `.` and `->` accesses but stores no `isPtr :: Bool` and always
-    lowers to `C.PointerAccess` (`s.data.mem` -> `s->data.mem`), breaking round
-    trip and corrupting the lowered AST fed to `BufferSize`/`Nullability`/
-    `Lifetimes`. Also drops union field source locations via `dummyLexeme`.
+    lowers to `C.PointerAccess` (`s.data.mem` -> `s->data.mem`). On the normal
+    CLI, `tools/hic-check.hs:334-345` aborts at the round-trip diff gate before
+    Layer 4 runs; under `--exemplars` or direct library calls, the corrupted AST
+    feeds straight into `BufferSize`/`Nullability`/`Lifetimes`. Also drops union
+    field source locations via `dummyLexeme` (which slips past `comparable`).
+    Not triggered in `c-toxcore` today (all switches use `->type`).
 
 - [ ] **`Context.collectContextWith` inserts every `C.Struct` into `ctxUnions`
   (`Inference/Context.hs:50-53, 59-65`; `Passes/TaggedUnion.hs:184-202, 331`)
-  [HIGH]**
-  - Any 2-field struct `{ Enum tag; SomeStruct payload; }` is falsely promoted
-    to a `TaggedUnion`.
-  - Commented/bitfield/array members yield `""` in `extractEnumMember` and
-    `extractMemberName`, which matches every enum via `"" isSuffixOf x`.
+  [MEDIUM-HIGH]**
+  - Any plain 2-field struct `{ Enum tag; SomeStruct payload; }` is falsely
+    promoted to a `TaggedUnion`.
+  - Commented, bitfield, and preprocessor members yield `""` in
+    `extractEnumMember` and `extractMemberName`, matching every enum via
+    `"" isSuffixOf x`. (Array members do NOT yield `""`: the dimension list is
+    wildcarded.)
 
 - [ ] **Other `TaggedUnion` and `Type` pass bugs
-  (`Passes/TaggedUnion.hs:70-81, 173-177, 204-255, 275-310, 368-380, 416-448,
-  497-506`; `Passes/Type.hs:36-56`) [HIGH]**
-  - `infer` does not thread local `VarDeclStmt` bindings across `CompoundStmt`,
-    causing `switch (local_tu.type)` to fail lifting and emit false diagnostics;
-    `updateFromParam` ignores `Commented`/`NonNullParam`/`NullableParam`.
+  (`Passes/TaggedUnion.hs:70-81, 173-177, 217-226, 241-248, 275-310, 368-380,
+  416-426, 497-506`; `Passes/Type.hs:36-56`) [MEDIUM-HIGH]**
+  - `infer` does not thread local `VarDeclStmt` bindings across `CompoundStmt`
+    (or `C.Group`), causing `switch (local_tu.type)` to fail lifting and emit
+    false diagnostics (fix `isPtr` above first); `updateFromParam` ignores
+    `Commented`/`NonNullParam`/`NullableParam`.
   - `inferGetter` ignores object/`isPtr` of `thenExpr`, accepts `->` while
     lowering to `.`, and never checks `tagField`, `unionField`, or `(tagVal,
-    member)` correspondence; `validateFile` for `TaggedUnionGet` is a no-op;
-    `inferTagGetter` never checks `tagField == tuTagField`.
+    member)` correspondence; `validateFile` for `TaggedUnionGet` (`368-372`)
+    performs a vacuous access check (though it still recurses into `obj` and
+    `elseExpr`); `inferTagGetter` never checks `tagField == tuTagField`.
   - `partitionCases` drops comments/`#ifdef` inside `switch` and moves
     `default:` to the end; `isSupportedBody` rejects unbraced `case X: break;`;
     `validateFile` skips `TaggedUnionConstruct` subexpressions; `matchObjName`
@@ -482,19 +911,21 @@ together without separating them from layer 4.
   - `Type.getType` does not resolve typedefs on member types.
 
 - [ ] **`Iteration` pass crashes and mislifts
-  (`Passes/Iteration.hs:59-66, 109, 141, 146-153, 177-181, 189-203, 217-275,
-  342, 350-354`) [HIGH]**
+  (`Passes/Iteration.hs:58-66, 109, 130-153, 177-181, 189-203, 219, 238-240,
+  260-275, 342, 350-354`) [HIGH]**
   - `stripHic` crashes with `error "Unexpected HicNode in identifyContainers"`
     when a `for` loop indexes a `TaggedUnionMemberAccess` inside a `Match`.
   - `findUsages` wildcards `IterationElement`'s iterator (`_`), corrupting
-    nested loops (`for (i...) for (j...) arr[j]`).
-  - `inferFind` breaks round trip on braceless `if`, never checks `return`/
-    `break`, and unconditionally swallows the next statement after any
-    `for { if (...) }` loop as `fOnMissing`.
-  - `isAssigned` misses `arr[++i] = 0`, `(i) = 5`, and `&i`; `inferFor` ignores
-    init value, bound/op, and bound mutation; `findLoop` only inspects the
-    first loop in a block; `substitute` ignores shadowing and drops source
-    locations.
+    inferred `feContainers` and diagnostics on nested loops (not the lowered
+    `arr[j]` expression itself).
+  - `inferFind` breaks round trip on a **braceless `for` body** containing `if`
+    (`271, 273`; a braceless `if` inside a braced `for` round-trips), never
+    checks `return`/`break`, and unconditionally swallows the next statement
+    after any `for { if (...) }` loop as `fOnMissing`.
+  - `isAssigned` misses `arr[++i] = 0`, `(i) = 5`, and `&i`. `inferFor`
+    ignores init values, bounds/ops, and bound mutations. `findLoop` only
+    checks the first loop in a block. `substitute` ignores shadowing and
+    drops source locations.
 
 - [ ] **`Raise`, `Transition`, and `Engine.fixpoint` bugs
   (`Passes/Raise.hs:37-76`; `Ast.hs:106-109`; `Inference.hs:24-30`;
@@ -510,36 +941,40 @@ together without separating them from layer 4.
 
 # 4. `TypeSystem.Core`, `Ordered`, and `Standard` (Kept as Side Goals)
 
-Once `refined` is in good shape and work resumes on making `--solver ordered`
-and `--solver simple` handle `c-toxcore` well, these bugs in `TypeSystem.Core`
-need fixing:
+None of these are called under `--solver refined`. Note on reachability:
+`TypeSystem.Core.Subtype` is currently **test-only** (called only via
+`Lattice.subtypeOf` -> test-only `TypeSystem.Core.Solver`, not by
+`--solver ordered` or `--solver simple`). Only `Transition/Atoms.hs`
+(`mergeInt`) and `TypeGraph.lfp` are reachable from `ordered`/`simple`.
 
 - [ ] **`VTypeRef` subtyping ignores nominal type names
-  (`TypeSystem/Core/Subtype.hs:149-153`) [CRITICAL]**
+  (`TypeSystem/Core/Subtype.hs:150-154`) [LOW today; test-only]**
   - Matches `(VTypeRef rAct _ asAct, VTypeRef rExp _ asExp)` without comparing
     the names (`struct Alpha <: struct Beta` returns `True`). Missed by
     QuickCheck because `Arbitrary (TypeInfo p)` (`Core/TypeSystem.hs:445-465`)
-    omits `TypeRef` and 7 other constructors.
+    omits `TypeRef` and 7 other constructors (11 of 19 generated).
 - [ ] **Co-inductive `seen` set omits `QualState`
-  (`TypeSystem/Core/Subtype.hs:60-65`) [HIGH]**
-  - Caches `(iAct, iExp, swapped)` without `q`, allowing a covariant visit in a
-    function return to poison an invariant mutable pointer check in a parameter.
+  (`TypeSystem/Core/Subtype.hs:60-65`) [LOW today; test-only]**
+  - Caches `(iAct, iExp, swapped)` without `q`, allowing a covariant visit to
+    poison an invariant mutable pointer check whenever `swapped` matches (e.g.
+    two parameters of the same function, or a return vs a callback parameter).
 - [ ] **`stepSubtype` ignores `isConst` past level 1
-  (`TypeSystem/Core/Subtype.hs:38, 40`) [HIGH]**
+  (`TypeSystem/Core/Subtype.hs:38, 40`) [LOW today; test-only]**
   - Accepts `int *** <: const int ** const *`, violating C11 6.3.2.3.
 - [ ] **`VTemplate` subtyping ignores index, nullability, and ownership
-  (`TypeSystem/Core/Subtype.hs:148`) [HIGH]**
+  (`TypeSystem/Core/Subtype.hs:149`) [LOW today; test-only]**
 - [ ] **Integer subtyping/widening uses `Ord StdType`
-  (`Subtype.hs:97`; `Transition/Atoms.hs:116-118`; `Core/TypeSystem.hs:109-125`)
-  [HIGH]**
+  (`Subtype.hs:97, 101, 103`; `Transition/Atoms.hs:116-118`;
+  `Core/TypeSystem.hs:109-125`) [HIGH for `ordered`/`simple`]**
   - Claims `uint8_t <: int8_t`, `int8_t <: uint16_t`, `int64_t <: size_t`.
 - [ ] **`TypeGraph.lfp` drops qualifiers on eliminated `VTemplate` nodes
-  (`TypeSystem/Core/TypeGraph.hs:299-308`) [MEDIUM]**
+  (`TypeSystem/Core/TypeGraph.hs:299-308`) [MEDIUM for `ordered`/`simple`]**
 - [ ] **Re-enable commented-out lattice properties
-  (`TypeSystem/Core/LatticeSpec.hs:546-548, 558-561`) and resolve the 8
+  (`TypeSystem/Core/LatticeSpec.hs:548-550, 560-563`) and resolve the 8
   `pendingWith` specs across `TypeSystem/{Core,Ordered,Standard}`.**
 - [ ] **Review test-only modules `TypeSystem.Core.Solver` and
-  `TypeSystem.Core.Substitution`** (no callers in `src/` or `tools/`).
+  `TypeSystem.Core.Substitution`** (no callers in `src/` or `tools/`; removing
+  `Solver` leaves `Subtype` and `Lattice.subtypeOf` with no `src/` callers).
 
 ---
 
@@ -550,18 +985,18 @@ need fixing:
 - [ ] **`tools/hic-check.hs` exit-code and UX bugs (`tools/hic-check.hs:284-333,
   365, 380-408, 471-477`)**
   - Exits `0` when `--solver ordered` or `--solver simple` reports type errors.
-  - Prints `"Type check successful."` on line 303 before running `--solver
+  - Prints `"Type check successful."` on line 304 before running `--solver
     refined`.
   - Omits `"... and N more errors elided."` on refined failures when errors
-    exceed `--max-errors`.
-  - Inference `progDiagnostics` are never fatal; `--stop-after` earlier than
-    `PhaseSolving` still runs Global Inference and writes `null` JSON files for
-    skipped phases.
+    exceed `--max-errors` (`381-406`).
+  - Inference `progDiagnostics` are never fatal (keep non-fatal until Section 3
+    false diagnostics are cleared); `--stop-after` earlier than `PhaseSolving`
+    still runs Global Inference and writes `null` JSON files for skipped phases.
   - `checkFile` (`471-477`) writes to hardcoded `/tmp/hic-check-*.ast` and uses
-    `callProcess "diff"` (which throws `IOException` on exit code 1); line 311
+    `callProcess "diff"` (which throws `IOException` on exit code 1); line 312
     calls `B.readFile` without catching `IOException`.
-  - Clean up ~15 unused imports causing `-Wunused-imports` under `-Wall`
-    (`hic.cabal:131`).
+  - Clean up unused imports (14 lines/items, 16 names) causing
+    `-Wunused-imports` under `-Wall` (`hic.cabal:131`).
 - [ ] **Fix `cimple` version bounds (`stack.yaml:5`, `hic.cabal:116`)**
   - Code pattern-matches on `C.AttrAllocSize` (added in `cimple` `0.0.33`;
     workspace `hs-cimple` is `0.0.34`), while `stack.yaml` pins `cimple-0.0.32`
@@ -570,53 +1005,64 @@ need fixing:
 - [ ] **Fix scripts & Bazel/Cabal hygiene**
   - `tools/run-hic-check.sh:18-24`: breaks `--allow-casts foo.c` by treating
     every `*.c` argument as an input source; writes `hic-check.log` into
-    workspace root.
+    workspace root when output exceeds 200 lines.
   - `run-profile.sh:4`: hardcodes a machine-specific nix `.stack-work` hash
     path and `/src/workspace/c-toxcore/...`.
   - `tools/BUILD.bazel:32`: unused `mtl` dep; `BUILD.bazel:143-146` redundant
-    glob; `BUILD.bazel:214-238` compiles `TestUtils.hs` twice; mirror or
+    glob; `BUILD.bazel:215-239` compiles `TestUtils.hs` twice; mirror or
     document `BUILD.bazel`/`tools/BUILD.bazel` `ghcopts` in `hic.cabal`.
 
 ## 5.2 Test Suite & Structural Hygiene (Code + Tests)
 
 - [ ] **Fix 5 neutered regression tests in `LifetimesSpec.hs`
-  (`LifetimesSpec.hs:1285, 1337, 1391, 2085, 2152`)**
-  - The 4 positive way-splitting tests and the negative control (`2152`) all
-    expect the exact same output (`["on list watch", "ev_del#2 watch"]`)
-    because `Flagged` list suppression masks way-splitting.
+  (`LifetimesSpec.hs:1286-1454, 2086-2204`)**
+  - The 4 positive way-splitting tests and the negative control (`2153-2204`)
+    all expect the exact same output (`["on list watch", "ev_del#2 watch"]`)
+    because `ev_del` lacks `assert(!watch->deleted)` and `callWith.listed`
+    (`Lifetimes.hs:3297-3305`) masks way-splitting.
 - [ ] **Fill major unit-test coverage gaps**
   - Add dedicated specs for `Desugar`, `Counted`, `Owners`, `Linked`, and
     `BufferSize/{Facts,Integers,Escape,Held,Callbacks,Env}`.
-  - Expand `SameObjectsSpec` (currently 2 tests), `EffectsSpec` (currently 5
-    tests, missing 2-hop `callbacks-by-object` and `mayChange`),
-    `HandlersSpec` (8 tests), `ContextSpec`, and add `ClosedExcept` tests to
-    `LifetimesSpec`.
+  - Expand `SameObjectsSpec` (currently 2 tests), `EffectsSpec` (missing 2-hop
+    `callbacks-by-object` and `mayChange`), `HandlersSpec`, `ContextSpec`, and
+    add `ClosedExcept` tests to `LifetimesSpec`.
 - [ ] **Delete 100%-dead code**
   - `src/Language/Hic/Refined/Lattice.hs` (0 callers anywhere).
   - `Refined/Solver.hs:59-80` (`TypeSummary`, `SolverEnv`, `FilterResult`).
-  - `Refined/Context.hs:125-132` (`unsafeGetTag`, `unsafeGetId`).
-  - Unused `PathContext` constructors/helpers (`pcAliases`, `simplifyPath`,
-    `ParamRoot`, `InstanceRoot`, `IndexStep`, `VarStep`, `EqConst`, `NotConst`),
-    or wire them up if needed.
+  - `Refined/Context.hs:125-132` (`unsafeGetTag`, `unsafeGetId`, plus
+    `deleteRefinement` at `112-119` and `tsCurrentPath` at
+    `Inference/Types.hs:95, 279`).
+  - Unused-in-production `PathContext` constructors/helpers (`pcAliases`,
+    `simplifyPath`, `ParamRoot`, `InstanceRoot`, `IndexStep`, `VarStep`,
+    `EqConst`, `NotConst` -- `simplifyPath` and constructors are used only in
+    `test/`), or wire them up if needed.
   - Dead `updateEnv` in `Passes/Iteration.hs:42, 284-309`; decide whether to
-    wire `examples/*.c` into tests/docs or remove them.
+    wire the 8 `examples/*.c` files into tests/docs or remove them.
 - [ ] **Refactor structural debt**
-  - Break up the 7,324-line `BufferSize.hs` monolith (including the 25-field
-    `Named` constructor at line 6848) into focused submodules.
-  - Deduplicate AST helpers (`unwrapParam`, `stripParensAndCasts`,
-    `isZeroLiteral`, `assignedVars`, `fieldAt`) across `BufferSize`,
-    `Nullability`, `Desugar`, `SameObjects`, `Callbacks`, and `Env`, and align
-    `BufferSize` vs `Nullability` desugaring pipelines (`copiesPerTable`).
+  - Break up the 7,651-line `BufferSize.hs` monolith (including the 25-field
+    `Named` constructor at line `7150`) into focused submodules.
+  - Finish deduplicating AST helpers: `unwrapParam` is already deduplicated in
+    `AstUtils.hs:127-131` and `stripped` in `Env.hs:1686-1689`, but duplicates
+    remain (`Callbacks.unwrap`, `Held.unwrap`, `Env.unwrap`,
+    `Nullability.unparenArg`, paren-only `unparen`, 5 `isZero` variants, local
+    `assigned`/`fieldOf` helpers). Also align `BufferSize` vs `Nullability`
+    desugaring pipelines (`copiesPerTable`).
   - Replace partial `foldl1`/`foldr1`/`minimum`/`maximum`/`Map.!`/`IntMap.!`/
-    `!!`/`fromJust`/`error` calls with `NonEmpty` or safe lookups.
-  - Replace hardcoded toxcore names (`Effects.hs:1126-1140`,
-    `Linked.hs:206`, `Platform.hs:69`) and the unsafe `Platform.keepsNothing`
-    `crypto_*` prefix wildcard (`Platform.hs:98-100`) with explicit allowlists
-    or project configuration.
+    `!!`/`fromJust`/`error` calls (~150 non-comment hits) with `NonEmpty` or
+    safe lookups.
+  - Replace hardcoded toxcore names (`Effects.hs:1301-1316`,
+    `Linked.hs:208-211` `crypto_memzero`, `Platform.hs:71` `os_`) and the
+    `Platform.keepsNothing` prefix wildcards (`crypto_`, `randombytes_`,
+    `sodium_` at `Platform.hs:100-102`; currently mitigated by `Escape.mayKeep`
+    checking defined functions in `keeps` first) with explicit allowlists or
+    project configuration.
 
 ---
 
 # 6. Documentation vs. Code Alignment
+
+*(Not re-audited on 2026-12-17; note `doc/model/trust.md` received updates for
+`addrinfo.ai_addr` and opaque-struct `bytesThrough` sparing during Fixes #6-#7.)*
 
 ## 6.1 Documents to Update
 
@@ -644,32 +1090,91 @@ need fixing:
 
 # 7. Recommended Execution Order
 
-1. **Critical soundness fixes + failing-first specs in active checkers (§1):**
-   - `Facts.afterAnother` index bug, `(nullptr, len)` cross-analysis hole,
-     `*p`/`p += k` bounds and null checks, `loopSums` wraparound/short-circuit,
-     `NonNullParam` index shift, `realloc` in `stFresh`, `Handlers.hdCarriers`
-     `probe` check, `Callbacks` `nub` bug, `Owners.Map.fromList`, `Lifetimes`
-     (`changeWhole`, indirect calls, `answered`, index aliasing, `fMoved`,
-     globals, compound literals/`memcpy`), `Effects.mayChange LOwn`, `Linked`
-     AST node identity, `countedFields` flag polarity/`fsSure`, `Desugar`
-     `unrollSmallLoops`, `Integers` LLP64/`itHolds`/UB checks, and the 5
-     neutered `LifetimesSpec` tests.
-2. **Refined type solver, AST inference & CLI/build fixes (§2, §3, §5.1):**
-   - `stepObjectPackR`/`L`, `const` directionality, `CInherit`/`TargetFunction`,
-     `ConstDefn`, `MappingRefinements` `Eq`/`Ord`, `getEffectiveNode` cycle
-     safety, `TIdSkolem` key collision, `TaggedUnionMemberAccess` `isPtr`,
-     `Context.ctxUnions`, `Iteration` crash/nested-loop/`Find` bugs, `hic-check`
-     exit codes, and `stack.yaml`/`hic.cabal` `cimple` bounds.
-3. **Documentation reconciliation (§6):**
-   - Fix `README.md`, complete `doc/model/trust.md`, update/archive
-     `doc/project/*.md`, and clearly delineate `refined` vs `ordered`/`simple`
-     in `doc/model/*`, `doc/engine/*`, `doc/guide/debugging.md`, and
-     `doc/paper.md`.
-4. **Structural cleanup (§5.2):**
-   - Deduplicate AST helpers, split `BufferSize.hs`, remove dead code/imports,
-     replace partial functions, and expand missing test suites.
-5. **Side goal: `TypeSystem.Core`, `--solver ordered`, and `--solver simple`
-   (§4):**
-   - Fix `Subtype.hs` (`VTypeRef`, `QualState` in `seen`, `stepSubtype`,
-     `VTemplate`, `StdType` ordering) and `TypeGraph.lfp`, re-enable commented
-     lattice specs, and drive `ordered`/`simple` on `c-toxcore`.
+Ordered by dataflow dependencies, real soundness/crash impact, `c-toxcore`
+false-positive risk, and reachability (Fixes #1-#9 are already ticked above):
+
+1. **`Linked.hs` + `Counted.hs` + `Lifetimes.freedOnList` sweep arg:** *(done)*
+2. **`Desugar.hs` + `SameObjects.hs` (+ Fix #9 `InitialiserList` follow-up):**
+   *(done)*
+3. **Split `realloc` from fresh allocators (`envFreshAllocs` / `envReallocs` /
+   `envAllocSizes`):** cover both sources (`builtinAllocSizes` + `allocSizesOf`
+   `GNU_ALLOC_SIZE`) and all 10 unsound consumers, keeping `envAllocSizes` for
+   size/unpair consumers and allowing in-place `lhs = realloc(lhs, ...)` for
+   `c-toxcore`'s 36 sites.
+4. **Low-risk `Lifetimes.hs` fixes + 5 neutered `LifetimesSpec.hs` tests:**
+   un-neuter the 5 tests, then fix `changeWhole`/`zeroed`/`*arr = empty`/
+   `suWhole`/`arr + k`, `leftoversAt.inside` `fMoved`, escaping `Frame v` on
+   exit, globals in summaries + 0-ptr-arg `Made`, `cxEscaped` (plus sibling
+   helpers), `freshOnce` + `Env.structsAround`, 6-round SCC cap, and the 5
+   dropped tracking constructs.
+5. **Localized fixes in `Callbacks`, `Held`, `Escape`, `Nullability`,
+   `BufferSize`, and `Env`:** `Callbacks.assignedIn` `nub` + `VarDeclStmt`/
+   `UopAddress`, `unsafe` whole-struct `AssignExpr`, `growing` `maybe True` +
+   `parseInteger` crash on `0x10U`; `Held.newBuffer` (keep `list.c:71`
+   `mem_vrealloc`), param reassignment, `memcpy` `src`; `Escape` decay/
+   `&arr[i + 1]`/`s.arr`; `Nullability` `addressArrays`, `filledArrays`,
+   `besideIn`; `BufferSize` `resultBounds` truncation, `summaryRounds = 30`
+   fallback, `isZero` (`C.Bool` / `zeroInitialiser`); `Env` `returnsExprOf`,
+   `zeroedFunctions`, `ownedFieldsOf`, `aggregatesOf`/`layoutR`, `stringBytes`,
+   `preconditionsOf` (`Platform.neverReturns`). Fix `os_realloc`/
+   `os_secure_realloc` for `isLengthName` rather than enforcing exact-prefix
+   equality.
+6. **Public-struct gating:** apply `smPublic` to `boundFields`,
+   `envFieldRanges`, `envFields`, `besideIn`, and `growingFields`. This has 0
+   impact under `ClosedExcept` and affects ~50 structs under `OpenWorld`.
+   Isolate in a separate pass.
+7. **`Integers.hs` + `BufferSize.hs` conversions and UB:** first fix type and
+   conversion rules (`size_t` vs `unsigned long`, `itHolds`, missing
+   Cimple-valid types, `itMayBeSigned`, compound-assign/init conversions), then
+   add div/mod/shift UB checks (new `TypeError` variants; 170 div/mod + 80
+   shifts in `c-toxcore`).
+8. **`BufferSize.hs` aliasing and pair-member invalidation:** `beforeStore`/
+   `unknownStore` pair members, `lastStep` (`*p = 0`, `arr[i] = 0`), and
+   intraprocedural `char *`/`uint8_t *` aliasing, reusing
+   `Effects.smAddressable` and `Effects.smRaw`.
+9. **High-blast-radius `Lifetimes.hs` fixes:** `callWith.answered` (and
+   `relocating.mayHold`), variable-index aliasing (`stored` + `valueBeside`),
+   and indirect calls (export `handlersAt`/`smClient`/helpers from `Effects.hs`,
+   add indirect edges to `callsOf`; stage internal targets first, then
+   `smClient`).
+10. **Flat `static` function namespaces:** alpha-rename file-local `static`
+    functions in `Desugar.hs` before `inlineGetters`/`nameConditionCalls`
+    (covers all 15 modules; low urgency on `c-toxcore` with 0 collisions).
+11. **CLI/build (Section 5.1) + active AST-lifting bugs (Section 3):**
+    `hic-check.hs`, `stack.yaml`/`hic.cabal` `cimple >=0.0.33`, scripts/Bazel;
+    then `Iteration.stripHic` crash, `TaggedUnionMemberAccess` `isPtr` +
+    `dummyLexeme`, `ctxUnions`, `""` filter, `TaggedUnion.infer` `VarDeclStmt`
+    threading (after `isPtr`), and remaining `TaggedUnion`/`Iteration`/`Raise`/
+    `Engine` bugs.
+12. **`Refined` type solver and inference (Section 2):** active/latent items
+    first (`ConstDefn`, `Pretty.hs`, `TyForce`/`TyBitwise`,
+    `MappingRefinements`, cycle guards, Skolem `Ptr`/`Arr` hash, `isBot'`/
+    `isTop'` memoization, `psOneWay` -> `(psRefineL, psRefineR)`,
+    `stepObjectPackR`/`L`, `stepReference` `qPhysical`,
+    `collectRefinementsCimple`, `VSizeExpr`, cyclic `substitute`, `VoidTy`,
+    `Solver.hs` `Map.fromList`). Defer `PJoin`-only and `TIdDeBruijn` items
+    until `Inference` emits them.
+13. **Dead code and structural debt (Section 5.2):** plus `CType` `T (*p)[N]`
+    refactor and `Platform.keepsNothing` allowlist.
+14. **Documentation reconciliation (Section 6):** once behavior settles.
+15. **Side-goal solvers (Section 4):** start with `Transition/Atoms.hs`
+    (`mergeInt`) and `TypeGraph.lfp` (the only items reachable from
+    `ordered`/`simple`).
+
+---
+
+# 8. Ruled Out on Re-Verification (2026-12-17)
+
+- `Callbacks.hs:growingFields` skipping `resolveType`: `Env.typeOfExpr` already
+  calls `resolveType` (`Env.hs:1558-1559`).
+- `Desugar.hs:writeOutMacros` duplicating side-effecting macro arguments:
+  matches C11 6.10.3.1 preprocessor semantics (evaluating once would be
+  unsound; only caveat is duplicated arguments share the call-site `AlexPn`).
+- `Desugar.hs:settleDefined` and `#ifndef FOO ... #endif` without `#else`:
+  `hs-cimple` produces `PreprocElse []`, already handled in `Desugar.hs:238`.
+- `Env.hs:returnsExprOf` missing wider struct fields: a field access requires a
+  struct parameter. A struct type never equals integer `ret`, so hic always
+  emits the wrapping cast. Integer promotions and wider constants/`sizeof`/casts
+  remain in Section 1.1.
+- `Inference/Context.hs:extractMemberName` returning `""` for array members:
+  the dimension list is wildcarded `_`, so array members return their name.

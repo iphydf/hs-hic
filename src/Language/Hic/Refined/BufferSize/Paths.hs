@@ -78,8 +78,8 @@ pathName (Path root steps) = go root steps
         IndexAt q : rest       -> go (acc <> "[" <> pathName q <> "]") rest
         []                     -> acc
 
--- | All variables whose values determine the location of a path (the root
--- variable and any variable indices).
+-- | Collect variables that determine a path location (the root variable and
+-- index variables).
 pathVars :: Path -> [Text]
 pathVars (Path root steps) = root : concat [ case s of { Index i True -> [i]; IndexAt q -> pathVars q; _ -> [] } | s <- steps ]
 

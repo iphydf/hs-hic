@@ -4,13 +4,14 @@
 
 -- | Whole-program analysis of intrusive linked data structures:
 --
--- * Doubly linked lists ('Linked'): each node's next and previous nodes point
---   back to it, the head has no previous node, and unlinking removes all list
---   references to the node.
--- * Singly linked queues ('Queue'): head/tail lists whose tail node always has
---   a null @next@ pointer at function entry, exit, and call sites.
--- * Flagged singly linked lists ('Flagged'): lists where an in-node flag
---   records whether the node is currently linked.
+-- * Doubly linked lists ('Linked'): adjacent nodes point back to the node, the
+-- head has no previous node and unlinking removes all list references.
+--
+-- * Singly linked queues ('Queue'): head/tail lists where the tail node has a
+-- null @next@ pointer at function entry, exit and call sites.
+--
+-- * Flagged singly linked lists ('Flagged'): lists with an in-node flag
+-- recording whether the node is currently linked.
 module Language.Hic.Refined.Linked
     ( Linked (..)
     , linkedLists
@@ -21,14 +22,14 @@ module Language.Hic.Refined.Linked
     , flagged
     , breaks
     , sweptIn
-    , around
     ) where
 
 import           Data.Fix                                (Fix (..))
 import           Data.List                               (tails, zip4)
 import           Data.Map.Strict                         (Map)
 import qualified Data.Map.Strict                         as Map
-import           Data.Maybe                              (fromMaybe)
+import           Data.Maybe                              (fromMaybe, isJust,
+                                                          isNothing, mapMaybe)
 import           Data.Set                                (Set)
 import qualified Data.Set                                as Set
 import           Data.Text                               (Text)
@@ -39,14 +40,18 @@ import           Language.Hic.Core.Errors                (ListBreak (..))
 import           Language.Hic.Refined.BufferSize.Env     (CType (..), Env (..),
                                                           isNullptr,
                                                           resolveType, stripped,
-                                                          subnodes, typeOfDecl,
+                                                          structsAround,
+                                                          subnodes, topSubnodes,
+                                                          typeOfDecl,
                                                           typeOfExpr)
 import           Language.Hic.Refined.BufferSize.Paths   (Path (..), Step (..),
                                                           pathVars, readPathOf)
 import qualified Language.Hic.Refined.Inference.Platform as Platform
 import           Language.Hic.Refined.SameObjects        (Fn (..), Stores (..),
-                                                          fieldOf, pathStep,
-                                                          structName, zeroIn)
+                                                          changedIn, declCount,
+                                                          fieldOf, hasControl,
+                                                          pathStep, structName,
+                                                          zeroIn)
 
 type Node = C.Node (Lexeme Text)
 
@@ -73,91 +78,121 @@ type Unlink = (Linked, Text, Text)
 linkedLists :: Env -> [Fn] -> Stores -> [Linked]
 linkedLists env fns stores =
     [ lk
-    | lk <- Set.toList (Set.fromList [ lk | fn <- fns, (lk, _, _) <- unlinks env (fnTypes fn) (fnBody fn) ])
-    , all (`Set.notMember` stCopied stores) [lkNode lk, lkHolder lk]
+    | lk <- Set.toList (Set.fromList [ lk | fn <- fns, (lk, _, _, _) <- unlinks env (fnTypes fn) (fnBody fn) ])
+    , Set.disjoint (stCopied stores) (structsAround env (Set.fromList [lkNode lk, lkHolder lk]))
     , all (`Set.notMember` stAddressed stores) (fieldsOf lk)
+    , all (`Map.notMember` stInitialised stores) (fieldsOf lk)
     , all (kept lk) (concat [ Map.findWithDefault [] f (stByField stores) | f <- fieldsOf lk ])
     , not (any (wipes lk) fns)
     ]
   where
+    zero = zeroIn (stZeros stores)
     fieldsOf lk = [(lkNode lk, lkNext lk), (lkNode lk, lkPrev lk), (lkHolder lk, lkFirst lk)]
     fresh fn = Map.findWithDefault Set.empty (fnName fn) (stFresh stores)
-    -- Allow only prepend/unlink stores, null writes into a fresh node, or null
-    -- writes to the head field (emptying the list).
+    pointee fn v = Map.lookup v (fnTypes fn) >>= \t -> pathStep env t Deref >>= structName env
+    -- Allow only the exact AST nodes of prepend/unlink stores, plain null
+    -- writes into a fresh node, or plain null writes to the head field.
     kept lk (fn, lhs, rhs) =
-        (pathOf lhs, pathOf rhs) `elem` map just (concat [ takeStores lk h x | (lk', h, x) <- unlinks env (fnTypes fn) (fnBody fn), lk' == lk ]
-            ++ concat [ addStores lk h v | (h, v) <- adds lk fn ])
-        || zeroIn (stZeros stores) rhs && (Set.member (rootOf lhs) (fresh fn) || fieldOf env (fnTypes fn) lhs == Just (lkHolder lk, lkFirst lk))
-    just (a, b) = (Just a, Just b)
-    pathOf = readPathOf . stripped
-    -- Reject whole-struct overwrites of any non-fresh node.
+        (lhs, rhs) `elem`
+            (concat [ ss | (lk', _, _, ss) <- unlinks env (fnTypes fn) (fnBody fn), lk' == lk ]
+             ++ concat [ ss | (_, ss) <- adds lk fn ])
+        || (plainAssign fn lhs rhs && zero rhs && (Set.member (rootOf lhs) (fresh fn) || fieldOf env (fnTypes fn) lhs == Just (lkHolder lk, lkFirst lk)))
+    -- Reject whole-struct overwrites of any non-fresh node (or enclosing struct).
     wipes lk fn = or
         [ Set.notMember (rootOf lhs) (fresh fn)
         | Fix (AssignExpr lhs C.AopEq _) <- subnodes (fnBody fn)
-        , (structName env =<< typeOfExpr env (fnTypes fn) lhs) == Just (lkNode lk)
+        , maybe False (`Set.member` nodeAround) (structName env =<< typeOfExpr env (fnTypes fn) lhs)
         ]
         -- Byte-writing calls (e.g. @memset@, @crypto_memzero@) on a non-fresh
-        -- node also count as wipes.
+        -- node (or enclosing struct) also count as wipes.
         || or
         [ Set.notMember (rootOf d) (fresh fn)
         | Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) <- subnodes (fnBody fn)
         , d <- bytesSet f args
-        , (typeOfExpr env (fnTypes fn) (stripped d) >>= \t -> pathStep env t Deref >>= structName env) == Just (lkNode lk)
+        , maybe False (`Set.member` nodeAround) (typeOfExpr env (fnTypes fn) (stripped d) >>= \t -> pathStep env t Deref >>= structName env)
         ]
+      where
+        nodeAround = structsAround env (Set.singleton (lkNode lk))
     rootOf e = maybe "" pathRoot (readPathOf (stripped e))
-    -- Require both links to the old head (@v->next@ and @h->first->prev@) to
-    -- be written before updating @h->first = v@.
+    -- Require all four prepend stores in the same block after allocating @v@:
+    -- @v->prev = nullptr@, @if (h->first != nullptr) { h->first->prev = v; }@,
+    -- @v->next = h->first@ and @h->first = v@. Forbid jumps, calls or
+    -- intervening link writes and forbid prepending @v@ twice.
     adds lk fn =
-        [ (h, v)
-        | v <- Set.toList (fresh fn)
-        , (k, (Just (Path h [Deref, Field r]), rhs)) <- assigns fn, r == lkFirst lk
-        , rhs == Just (Path v [])
-        , let (before, last') = splitAt 2 (addStores lk h v)
-        , all (\st -> maybe False (< k) (lookup (just st) (map swap (assigns fn)))) before
-        , all (\st -> just st `elem` map snd (assigns fn)) last'
+        [ (v, ss)
+        | (v, ss) <- rawAdds
+        , length [ () | (v', _) <- rawAdds, v' == v ] == 1
         ]
-    assigns fn = zip [0 :: Int ..] [ (pathOf lhs, pathOf rhs) | Fix (AssignExpr lhs C.AopEq rhs) <- subnodes (fnBody fn) ]
-    swap (a, b) = (b, a)
-
--- | Expected @(lhs, rhs)@ stores for prepending a fresh node @v@ to holder
--- @h@: set @v->next@, update @h->first->prev@, then update @h->first@.
-addStores :: Linked -> Text -> Text -> [(Path, Path)]
-addStores lk h v =
-    [ (Path v [Deref, Field (lkNext lk)], Path h [Deref, Field (lkFirst lk)])
-    , (Path h [Deref, Field (lkFirst lk), Deref, Field (lkPrev lk)], Path v [])
-    , (Path h [Deref, Field (lkFirst lk)], Path v [])
-    ]
-
--- | Expected @(lhs, rhs)@ stores for unlinking node @x@ from holder @h@:
--- bridge @x->prev->next@ (or @h->first@) to @x->next@, and bridge
--- @x->next->prev@ to @x->prev@.
-takeStores :: Linked -> Text -> Text -> [(Path, Path)]
-takeStores lk h x =
-    [ (Path x [Deref, Field (lkPrev lk), Deref, Field (lkNext lk)], Path x [Deref, Field (lkNext lk)])
-    , (Path h [Deref, Field (lkFirst lk)], Path x [Deref, Field (lkNext lk)])
-    , (Path x [Deref, Field (lkNext lk), Deref, Field (lkPrev lk)], Path x [Deref, Field (lkPrev lk)])
-    ]
+      where
+        forbidden = Set.fromList (fieldsOf lk)
+        rawAdds =
+            [ (v, [pStore, hpStore, nStore, (lkLhs, lkRhs)])
+            | v <- Set.toList (fresh fn)
+            , [made] <- [valuesOf fn v]
+            , declCount (fnBody fn) v == 1
+            , pointee fn v == Just (lkNode lk)
+            , Fix (CompoundStmt stmts) <- subnodes (fnBody fn)
+            , let indexed = zip [0 :: Int ..] stmts
+            , (k, headStmt) <- indexed
+            , Just (lkLhs, lkRhs, Path h [Deref, Field r], Path v' []) <- [storeNode headStmt]
+            , r == lkFirst lk, v' == v
+            , Set.notMember h (fnChanged fn)
+            , pointee fn h == Just (lkHolder lk)
+            , (iPrev, pStmt) <- indexed, iPrev < k
+            , Just pStore <- [nullsPrev v (lkPrev lk) pStmt]
+            , (iHeadPrev, hpStmt) <- indexed, iHeadPrev < k
+            , Just hpStore <- [setsHeadPrev h (lkFirst lk) (lkPrev lk) v hpStmt]
+            , (iNext, nStmt) <- indexed, iNext < k
+            , Just nStore <- [setsNext v (lkNext lk) h (lkFirst lk) nStmt]
+            , let start = min iPrev (min iHeadPrev iNext)
+            , any (\(d, s) -> d < start && made `elem` valueIn s && not (any hasLabel (slice (d + 1) (k + 1) stmts))) indexed
+            , all (plainBetween env (fnTypes fn) forbidden)
+                [ s | (idx, s) <- indexed, idx > start, idx < k, idx `notElem` [iPrev, iHeadPrev, iNext] ]
+            ]
+    nullsPrev v prevF = nullsField (stZeros stores) v prevF
+    setsHeadPrev h firstF prevF v = \case
+        Fix (IfStmt c t Nothing) | notNull c == Just (Path h [Deref, Field firstF]) -> matchHeadPrev t
+        s -> matchHeadPrev s
+      where
+        matchHeadPrev s = case storeNode s of
+            Just (l, rhs, lp, rp)
+                | lp == Path h [Deref, Field firstF, Deref, Field prevF] && rp == Path v [] -> Just (l, rhs)
+            _ -> Nothing
+    setsNext v nextF h firstF s = case storeNode s of
+        Just (l, rhs, lp, rp)
+            | lp == Path v [Deref, Field nextF] && rp == Path h [Deref, Field firstF] -> Just (l, rhs)
+        _ -> Nothing
+    hasLabel s = not (null [ () | Fix Label{} <- subnodes s ])
 
 -- | Finds nodes unlinked from any of @lists@ at the top level of a function
 -- body. Both unlink conditionals (updating the predecessor/head, then the
 -- successor) and a subsequent call receiving the node must be top-level
--- statements of @body@.
+-- statements of @body@, with no control-flow jumps, calls, or link/pointer
+-- writes between them.
 unlinksIn :: Env -> [Linked] -> Map Text CType -> Node -> [Unlink]
-unlinksIn env lists types body = [ u | u@(lk, _, _) <- unlinks env types body, lk `elem` lists ]
+unlinksIn env lists types body = [ (lk, h, x) | (lk, h, x, _) <- unlinks env types body, lk `elem` lists ]
 
-unlinks :: Env -> Map Text CType -> Node -> [Unlink]
+unlinks :: Env -> Map Text CType -> Node -> [(Linked, Text, Text, [(Node, Node)])]
 unlinks env types body = case body of
     Fix (CompoundStmt stmts) ->
-        [ (lk, h, x)
-        | (i, s1) <- zip [0 :: Int ..] stmts
-        , Just (x, g, f, h, r) <- [pastPrevious s1]
-        , (j, s2) <- zip [0 ..] stmts, j > i
-        , pastNext x f g s2
-        , any (givenTo x) (drop (max i j + 1) stmts)
-        , Just node <- [pointee x]
-        , Just holder <- [pointee h]
-        , let lk = Linked node f g holder r
-        ]
+        let indexed = zip [0 :: Int ..] stmts
+            changed = changedIn body
+        in [ (lk, h, x, s3 : prevStores)
+           | (i, s1) <- indexed
+           , Just (x, g, f, h, r, prevStores) <- [pastPrevious s1]
+           , Set.notMember x changed
+           , Set.notMember h changed
+           , (j, s2) <- indexed, j > i
+           , Just s3 <- [pastNext x f g s2]
+           , (k, callStmt) <- indexed, k > j
+           , givenTo x callStmt
+           , Just node <- [pointee x]
+           , Just holder <- [pointee h]
+           , let lk = Linked node f g holder r
+                 forbidden = Set.fromList [(node, f), (node, g), (holder, r)]
+           , all (plainBetween env types forbidden) (slice (i + 1) j stmts)
+           , all (plainBetween env types forbidden) (slice (j + 1) k stmts)
+           ]
     _ -> []
   where
     pointee v = Map.lookup v types >>= \t -> pathStep env t Deref >>= structName env
@@ -165,21 +200,58 @@ unlinks env types body = case body of
     pastPrevious = \case
         Fix (IfStmt c t (Just e))
             | Just (Path x [Deref, Field g]) <- notNull c
-            , Just (Path x' [Deref, Field g', Deref, Field f], Path x'' [Deref, Field f']) <- store t
+            , Just (l1, r1, Path x' [Deref, Field g', Deref, Field f], Path x'' [Deref, Field f']) <- storeNode t
             , x' == x, x'' == x, g' == g, f' == f
-            , Just (Path h [Deref, Field r], Path x3 [Deref, Field f'']) <- store e
+            , Just (l2, r2, Path h [Deref, Field r], Path x3 [Deref, Field f'']) <- storeNode e
             , x3 == x, f'' == f
-            -> Just (x, g, f, h, r)
+            -> Just (x, g, f, h, r, [(l1, r1), (l2, r2)])
         _ -> Nothing
     -- Match: if (x->f) { x->f->g = x->g; }
     pastNext x f g = \case
         Fix (IfStmt c t Nothing)
             | notNull c == Just (Path x [Deref, Field f])
-            , Just (Path x' [Deref, Field f', Deref, Field g'], Path x'' [Deref, Field g'']) <- store t
-            -> x' == x && x'' == x && f' == f && g' == g && g'' == g
-        _ -> False
+            , Just (l, r, Path x' [Deref, Field f', Deref, Field g'], Path x'' [Deref, Field g'']) <- storeNode t
+            , x' == x && x'' == x && f' == f && g' == g && g'' == g
+            -> Just (l, r)
+        _ -> Nothing
     givenTo x = \case
         Fix (ExprStmt (Fix (FunctionCall _ args))) -> any (isVar x) args
+        _ -> False
+
+pathOf :: Node -> Maybe Path
+pathOf = readPathOf . stripped
+
+plainAssign :: Fn -> Node -> Node -> Bool
+plainAssign fn lhs rhs = Fix (AssignExpr lhs C.AopEq rhs) `elem` subnodes (fnBody fn)
+
+slice :: Int -> Int -> [a] -> [a]
+slice from to = take (to - from) . drop from
+
+valueIn :: Node -> [Node]
+valueIn = \case
+    Fix (VarDeclStmt _ (Just e))            -> [e]
+    Fix (ExprStmt (Fix (AssignExpr _ _ e))) -> [e]
+    _                                       -> []
+
+valuesOf :: Fn -> Text -> [Node]
+valuesOf fn v =
+    [ e | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v') [])) (Just e)) <- subnodes (fnBody fn), v' == v ]
+    ++ [ e | Fix (AssignExpr (Fix (VarExpr (L _ _ v'))) _ e) <- subnodes (fnBody fn), v' == v ]
+
+-- | True if @s@ has no calls, control-flow jumps, labels, or address-taking,
+-- and writes only scalar non-pointer fields outside @forbidden@.
+plainBetween :: Env -> Map Text CType -> Set (Text, Text) -> Node -> Bool
+plainBetween env types forbidden s = not (hasControl s) && all okNode (subnodes s)
+  where
+    okNode (Fix n) = case n of
+        AssignExpr lhs _ _                                -> scalarOther lhs
+        UnaryExpr o lhs | o `elem` [C.UopIncr, C.UopDecr] -> scalarOther lhs
+        UnaryExpr C.UopAddress _                          -> False
+        _                                                 -> True
+    scalarOther lhs = case fieldOf env types lhs of
+        Just fld@(st, f) | Set.notMember fld forbidden ->
+            maybe False (\t -> let t' = resolveType env t in ctPointers t' == 0 && null (ctDims t') && isNothing (structName env t'))
+                (Map.lookup st (envStructs env) >>= Map.lookup f)
         _ -> False
 
 -- | Extracts the path tested as non-null in a condition (@p != nullptr@,
@@ -190,12 +262,18 @@ notNull c = case stripped c of
                                  | isNullptr a -> readPathOf (stripped b)
     e -> readPathOf e
 
--- | Extracts @(lhs, rhs)@ from a single plain assignment statement (unwrapping
--- a singleton block).
-store :: Node -> Maybe (Path, Path)
-store = \case
-    Fix (CompoundStmt [s]) -> store s
-    Fix (ExprStmt (Fix (AssignExpr lhs C.AopEq rhs))) -> (,) <$> readPathOf lhs <*> readPathOf (stripped rhs)
+-- | Extracts @(lhs, rhs, lhsPath, rhsPath)@ from a single plain assignment
+-- statement (unwrapping a singleton block).
+storeNode :: Node -> Maybe (Node, Node, Path, Path)
+storeNode = \case
+    Fix (CompoundStmt [s]) -> storeNode s
+    Fix (ExprStmt (Fix (AssignExpr lhs C.AopEq rhs))) -> (\lp rp -> (lhs, rhs, lp, rp)) <$> readPathOf lhs <*> readPathOf (stripped rhs)
+    _ -> Nothing
+
+nullsField :: Set Text -> Text -> Text -> Node -> Maybe (Node, Node)
+nullsField zeros v f = \case
+    Fix (ExprStmt (Fix (AssignExpr l C.AopEq rhs)))
+        | pathOf l == Just (Path v [Deref, Field f]) && zeroIn zeros rhs -> Just (l, rhs)
     _ -> Nothing
 
 isVar :: Text -> Node -> Bool
@@ -209,19 +287,6 @@ bytesSet :: Text -> [Node] -> [Node]
 bytesSet f args =
     [ a | (k, a) <- zip [0 ..] args, k `elem` fromMaybe [] (Platform.bytesWrittenThrough f) ]
     ++ [ a | f == "crypto_memzero", a <- take 1 args ]
-
--- | Transitively expands a set of struct names to include any struct that
--- embeds one of them by value (non-pointer, non-array field).
-around :: Env -> Set Text -> [Text]
-around env sts
-    | more `Set.isSubsetOf` sts = Set.toList sts
-    | otherwise = around env (sts <> more)
-  where
-    more = Set.fromList
-        [ st
-        | (st, fields) <- Map.toList (envStructs env)
-        , any (\t -> ctPointers t == 0 && maybe False (`Set.member` sts) (structName env t)) (Map.elems fields)
-        ]
 
 -- | A singly linked queue: holder struct, head and tail fields, node struct,
 -- and @next@ link field.
@@ -250,46 +315,47 @@ queues env fns stores =
     [ q
     | q <- Set.toList (Set.fromList [ q | fn <- fns, (q, _, _, _, _) <- appends fn ])
     , all (`Set.notMember` stAddressed stores) ((quHolder q, quFirst q) : fieldsOf q)
-    , Set.notMember (quNode q) (stCopied stores)
+    , all (`Map.notMember` stInitialised stores) ((quHolder q, quFirst q) : fieldsOf q)
+    , Set.disjoint (stCopied stores) (structsAround env (Set.singleton (quNode q)))
     , all (kept q) (concat [ Map.findWithDefault [] f (stByField stores) | f <- fieldsOf q ])
-    , all onlyMoved (around env (Set.singleton (quHolder q)))
+    , all onlyMoved (Set.toList (structsAround env (Set.singleton (quHolder q))))
     , fronted q
     ]
   where
     zero = zeroIn (stZeros stores)
-    pathOf = readPathOf . stripped
     fieldsOf q = [(quNode q, quNext q), (quHolder q, quLast q)]
     fresh fn = Map.findWithDefault Set.empty (fnName fn) (stFresh stores)
     structOf fn e = structName env =<< typeOfExpr env (fnTypes fn) e
-    -- Allow only zero/null or one of the two append stores (@p->next = v@,
-    -- @h->last = v@).
-    kept q (fn, lhs, rhs) = zero rhs || or
-        [ q' == q && (pathOf lhs, pathOf rhs) `elem` [ (Just l, Just (Path v [])) | l <- ls ] | (q', ls, v, _, _) <- appends fn ]
-    -- Recognized queue appends in @fn@: @(queue, [nextLhs, lastLhs], nodeVar,
-    -- emptyFirstLhs, stmtsBeforeNullNext)@.
+    -- Allow only plain zero/null or the exact AST nodes of the two append
+    -- stores (@p->next = v@, @h->last = v@).
+    kept q (fn, lhs, rhs) = (plainAssign fn lhs rhs && zero rhs) || or
+        [ q' == q && (lhs, rhs) `elem` ss | (q', ss, _, _, _) <- appends fn ]
+    -- Recognized queue appends in @fn@: @(queue, [nextStore, lastStore],
+    -- nodeVar, emptyFirstStore, stmtsBeforeNullNext)@.
     appends fn =
-        [ (Queue holder firstF lastF node nextF, [link, held], v, to, take j stmts)
+        [ (Queue holder firstF lastF node nextF, [linkStore, (l, r)], v, emptyFirst, take j stmts)
         | Fix (CompoundStmt stmts) <- subnodes (fnBody fn)
         , (i, s) <- zip [0 ..] stmts
         , (lhs, link@(Path p [Deref, Field nextF]), v) <- linksIn fn s
         , Just (node, nextF') <- [fieldOf env (fnTypes fn) lhs]
         , nextF' == nextF
         , (Map.lookup v (fnTypes fn) >>= \t -> pathStep env t Deref >>= structName env) == Just node
-        , not (any ends (subnodes s))
-        -- @p@ is a local whose only assigned value is @h->last@.
+        , not (hasControl s)
+        -- @p@ is a local assigned only @h->last@.
         , p `notElem` fnParams fn
+        , declCount (fnBody fn) p == 1
+        , declCount (fnBody fn) v == 1
         , Fix (ExprStmt (Fix (AssignExpr l C.AopEq r))) : _ <- [drop (i + 1) stmts]
         , pathOf r == Just (Path v [])
-        -- The path to @h->last@ is a struct field reached through a pointer
-        -- whose variables never change.
+        -- The path to @h->last@ accesses a struct field through a pointer with
+        -- invariant variables.
         , Just held <- [pathOf l]
         , inStruct held, unchanged fn held
         , map pathOf (valuesOf fn p) == [Just held]
         , Just (holder, lastF) <- [fieldOf env (fnTypes fn) l]
-        , Just (firstF, to) <- [emptyStore p v held s]
-        -- @v@ is created in the same block, its @next@ is nulled before the
-        -- append, and only side-effect-free field fills or declarations
-        -- intervene.
+        , Just (firstF, linkStore, emptyFirst) <- [emptyStore p v link held s]
+        -- Allocate @v@ in the same block and null @v->next@ before appending.
+        -- Allow only side-effect-free field fills or declarations between them.
         , [made] <- [valuesOf fn v]
         , made `elem` concatMap valueIn (take i stmts)
         , j : _ <- [[ j | (j, t) <- reverse (zip [0 ..] (take i stmts)), nullsNext v nextF t ]]
@@ -305,25 +371,25 @@ queues env fns stores =
     unchanged fn q = all (`Set.notMember` fnChanged fn) (pathVars q)
     -- Match: if (p != nullptr) { p->next = v; } else { h->first = v; }
     -- (or with the condition negated and branches swapped).
-    emptyStore p v held = \case
+    emptyStore p v link held = \case
         Fix (IfStmt c t (Just e))
-            | notNull c == Just (Path p []) -> emptyStores v held t e
-            | isNull c == Just (Path p []) -> emptyStores v held e t
+            | notNull c == Just (Path p []) -> emptyStores v link held t e
+            | isNull c == Just (Path p []) -> emptyStores v link held e t
         _ -> Nothing
-    emptyStores v (Path h steps) t e = case () of
-        _   | Just (_, Path v' []) <- store t, v' == v
-            , Just (to@(Path h' steps'), Path v'' []) <- store e, v'' == v
+    emptyStores v link (Path h steps) t e = case () of
+        _   | Just (tL, tR, tLp, Path v' []) <- storeNode t, tLp == link, v' == v
+            , Just (eL, eR, Path h' steps', Path v'' []) <- storeNode e, v'' == v
             , h' == h, not (null steps), not (null steps'), init steps' == init steps
             , Field f <- last steps'
-            -> Just (f, to)
+            -> Just (f, (tL, tR), (eL, eR))
             | otherwise -> Nothing
     only f = length (filter (Map.member f) (Map.elems (envStructs env))) == 1
     pointee fn e = typeOfExpr env (fnTypes fn) (stripped e) >>= \t -> pathStep env t Deref >>= structName env
-    -- Checks that nodes only leave the queue from the front: @first@ is only
-    -- set to zero/null, an empty-queue append, or a walk cursor; a node is
-    -- passed to a call only after a walk advances past it (or on an early
-    -- return before appending); and no other struct field or global holds a
-    -- pointer to a node.
+    -- Check that nodes leave the queue only from the front. Allow @first@ to
+    -- receive only zero/null, an empty-queue append or a walk cursor. Pass a
+    -- node to a call only after advancing past it or on an early return before
+    -- appending. Forbid other struct fields or globals from storing node
+    -- pointers.
     fronted q =
         only (quFirst q) && only (quLast q)
         && all (firstKept q) (Map.findWithDefault [] (quHolder q, quFirst q) (stByField stores))
@@ -331,14 +397,14 @@ queues env fns stores =
         && and [ (st, fld) `elem` (quHolder q, quFirst q) : fieldsOf q && ctPointers t == 1 && null (ctDims t)
                | (st, fields) <- Map.toList (envStructs env), (fld, t) <- Map.toList fields, ctPointers t > 0, structName env t { ctPointers = 0, ctDims = [] } == Just (quNode q) ]
         && null [ () | t <- Map.elems (envGlobals env), ctPointers t > 0, structName env t { ctPointers = 0, ctDims = [] } == Just (quNode q) ]
-    walksOf q fn = [ w | w@(holder, firstF, lastF, node, nextF, _, _, _, _) <- walks fn, Queue holder firstF lastF node nextF == q ]
-    firstKept q (fn, lhs, rhs) = zero rhs || (pathOf lhs, pathOf rhs) `elem`
-        ([ (Just to, Just (Path v [])) | (q', _, v, to, _) <- appends fn, q' == q ]
-            ++ [ (Just first, Just (Path p [])) | (_, _, _, _, _, first, ps, _, _) <- walksOf q fn, p <- ps ])
+    walksOf q fn = [ w | w@(holder, firstF, lastF, node, nextF, _, _, _) <- walks fn, Queue holder firstF lastF node nextF == q ]
+    firstKept q (fn, lhs, rhs) = (plainAssign fn lhs rhs && zero rhs) || (lhs, rhs) `elem`
+        ([ s | (q', _, _, s, _) <- appends fn, q' == q ]
+            ++ [ s | (_, _, _, _, _, ss, _, _) <- walksOf q fn, s <- ss ])
     -- Front-draining loops in @fn@. Each entry gives the queue's structs and
-    -- fields, the @first@ path, cursor variable(s) written back to @first@,
-    -- the unlinked node variable passed to calls, and the AST region where
-    -- calls may receive that node.
+    -- fields, the exact AST nodes written back to @first@, the unlinked node
+    -- variable passed to calls, and the AST region where calls may receive
+    -- that node.
     --
     -- Form 1 (advance cursor, then process trailing copy):
     -- @
@@ -348,7 +414,7 @@ queues env fns stores =
     -- if (p == nullptr) { h->last = nullptr; }
     -- @
     walks fn =
-        [ (holder, firstF, lastF, node, nextF, first, [p], pp, body)
+        [ (holder, firstF, lastF, node, nextF, [ (l1, r1) | pathOf r1 == Just (Path p []) ], pp, body)
         | Fix (CompoundStmt stmts) <- subnodes (fnBody fn)
         , ( Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ p) [])) (Just e0))
           , Fix (WhileStmt c body@(Fix (CompoundStmt bs)))
@@ -369,6 +435,8 @@ queues env fns stores =
         , Just node <- [pointee fn e0]
         , valuesOf fn p == [e0, rp]
         , valuesOf fn pp == [e1]
+        , declCount (fnBody fn) p == 1
+        , declCount (fnBody fn) pp == 1
         , null [ () | Fix Return{} <- subnodes body ] && null [ () | Fix Goto{} <- subnodes body ]
         ]
         -- Form 2 (save @p->next@, free @p@, optionally update @h->first@ each
@@ -383,7 +451,7 @@ queues env fns stores =
         -- Without the in-loop @h->first@ store, both @first@ and @last@ are
         -- cleared after the loop (requiring no @break@ in the body).
         ++
-        [ (holder, firstF, lastF, node, nextF, first, stored, p, call)
+        [ (holder, firstF, lastF, node, nextF, stored, p, call)
         | Fix (CompoundStmt stmts) <- subnodes (fnBody fn)
         , ( Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ p) [])) (Just e0))
           , Fix (WhileStmt c body@(Fix (CompoundStmt bs)))
@@ -399,25 +467,28 @@ queues env fns stores =
         , Just (Path p' [Deref, Field nextF]) <- [pathOf e1]
         , p' == p
         , length (filter ((== Just (Path p [])) . pathOf) args) == 1
-        , (inLoop, [Fix (ExprStmt (Fix (AssignExpr lp C.AopEq rp)))]) <- [span (storesTo first t) rest]
-        , length inLoop <= 1
+        , (inLoop, [Fix (ExprStmt (Fix (AssignExpr lp C.AopEq rp)))]) <- [span (isJust . storesTo first t) rest]
+        , let inLoopStores = mapMaybe (storesTo first t) inLoop
+        , length inLoopStores <= 1
         , pathOf lp == Just (Path p [])
         , pathOf rp == Just (Path t [])
         , valuesOf fn p == [e0, rp]
         , valuesOf fn t == [e1]
+        , declCount (fnBody fn) p == 1
+        , declCount (fnBody fn) t == 1
         , null [ () | Fix Return{} <- subnodes body ] && null [ () | Fix Goto{} <- subnodes body ]
         , let broken = or [ True | Fix Break <- subnodes body ]
-        , Just (lastF, stored) <- [case (inLoop, after) of
-            (_ : _, s3 : _) -> (\f -> (f, [t])) <$> lastReset (Path h (init steps)) first True s3
+        , Just (lastF, stored) <- [case (inLoopStores, after) of
+            (_ : _, s3 : _) -> (\f -> (f, inLoopStores)) <$> lastReset (Path h (init steps)) first True s3
             ([], Fix (ExprStmt (Fix (AssignExpr l1 C.AopEq r1))) : s3 : _)
                 | not broken, pathOf l1 == Just first, zero r1 -> (\f -> (f, [])) <$> lastReset (Path h (init steps)) first False s3
             _ -> Nothing]
         ]
     storesTo first t = \case
-        Fix (ExprStmt (Fix (AssignExpr l C.AopEq r))) -> pathOf l == Just first && pathOf r == Just (Path t [])
-        _ -> False
-    -- Extract @(firstPath, holderStruct, firstField)@ from a walk's initial
-    -- @h->first@ expression.
+        Fix (ExprStmt (Fix (AssignExpr l C.AopEq r))) | pathOf l == Just first && pathOf r == Just (Path t []) -> Just (l, r)
+        _ -> Nothing
+    -- Extract @(firstPath, holderStruct, firstField)@ from the initial
+    -- @h->first@ walk expression.
     walkStart fn e0 = case pathOf e0 of
         Just first@(Path _ steps)
             | inStruct first, unchanged fn first
@@ -440,11 +511,10 @@ queues env fns stores =
         Fix (BinaryExpr a C.BopEq b) | isNullptr b -> pathOf a
                                      | isNullptr a -> pathOf b
         _ -> Nothing
-    -- Checks that @fn@ never leaks node pointers: no node pointer is a
-    -- parameter, returned, address-taken, stored outside local node pointers
-    -- or the queue's own fields, or passed to a call except the node behind a
-    -- walk cursor or a freshly allocated node immediately before an early
-    -- return prior to appending.
+    -- Check that @fn@ never leaks node pointers. Forbid node pointers as
+    -- parameters, return values, address-of operands or stores outside locals
+    -- and queue fields. Allow passing a node only behind a walk cursor or right
+    -- before an early return prior to appending.
     nodesKept q fn =
         not (any ((== Just (quNode q)) . pointeeOf) (fnParams fn))
         && null [ () | Fix (Return (Just e)) <- subnodes (fnBody fn), isNode e ]
@@ -459,7 +529,7 @@ queues env fns stores =
             Fix (VarExpr (L _ _ v)) -> Map.notMember v (envGlobals env) && pointeeOf v == Just (quNode q)
             e                       -> fieldOf env (fnTypes fn) e `elem` map Just ((quHolder q, quFirst q) : fieldsOf q)
         given call arg =
-            or [ pathOf arg == Just (Path pp []) && call `elem` subnodes body | (_, _, _, _, _, _, _, pp, body) <- walksOf q fn ]
+            or [ pathOf arg == Just (Path pp []) && call `elem` subnodes body | (_, _, _, _, _, _, pp, body) <- walksOf q fn ]
             || or [ pathOf arg == Just (Path v []) && dropped call before | (q', _, v, _, before) <- appends fn, q' == q ]
         dropped call before = or
             [ True
@@ -474,29 +544,13 @@ queues env fns stores =
         , Just (Path v []) <- [pathOf rhs]
         , Set.member v (fresh fn)
         ]
-    ends = \case
-        Fix FunctionCall{} -> True
-        Fix Return{}       -> True
-        Fix Break          -> True
-        Fix Continue       -> True
-        Fix Goto{}         -> True
-        _                  -> False
-    nullsNext v nextF = \case
-        Fix (ExprStmt (Fix (AssignExpr lhs C.AopEq rhs))) -> pathOf lhs == Just (Path v [Deref, Field nextF]) && zero rhs
-        _ -> False
+    nullsNext v nextF = isJust . nullsField (stZeros stores) v nextF
     -- Allow only side-effect-free assignments to fields of @v@ or local
     -- declarations with no calls or control-flow jumps.
     fills v = \case
-        Fix (ExprStmt e@(Fix (AssignExpr lhs C.AopEq _))) | Just (Path v' [Deref, Field _]) <- pathOf lhs -> v' == v && not (any ends (subnodes e))
-        s@(Fix VarDeclStmt{}) -> not (any ends (subnodes s))
+        Fix (ExprStmt e@(Fix (AssignExpr lhs C.AopEq _))) | Just (Path v' [Deref, Field _]) <- pathOf lhs -> v' == v && not (hasControl e)
+        s@(Fix VarDeclStmt{}) -> not (hasControl s)
         _ -> False
-    valueIn = \case
-        Fix (VarDeclStmt _ (Just e))            -> [e]
-        Fix (ExprStmt (Fix (AssignExpr _ _ e))) -> [e]
-        _                                       -> []
-    valuesOf fn v =
-        [ e | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v') [])) (Just e)) <- subnodes (fnBody fn), v' == v ]
-        ++ [ e | Fix (AssignExpr (Fix (VarExpr (L _ _ v'))) _ e) <- subnodes (fnBody fn), v' == v ]
     -- Checks that every whole-struct copy of @st@ is a destructive move
     -- (struct assignment immediately followed by zeroing the source), with no
     -- byte-copy calls targeting @st@, no non-zero/non-initializer-list copying
@@ -543,78 +597,83 @@ data Flagged = Flagged
     }
     deriving (Show, Eq, Ord)
 
--- | Finds flagged singly linked lists in the program by matching the push
--- pattern (set the flag to true, link @x->next = h->first@, then update
--- @h->first = x@). Every node reachable through the list's links therefore has
--- its flag set unless a statement breaks the invariant (see 'breaks').
+-- | Find flagged singly linked lists by matching the push pattern: set the flag
+-- to true, link @x->next = h->first@ and update @h->first = x@. Every node in
+-- the list then has the flag set unless a statement breaks the invariant (see
+-- 'breaks').
 flagged :: Env -> [Fn] -> [Flagged]
-flagged env fns = Set.toList (Set.fromList [ fl | fn <- fns, (fl, _, _) <- pushesIn env fn ])
+flagged env fns = Set.toList (Set.fromList [ fl | fn <- fns, (fl, _) <- pushesIn env fn ])
 
--- | Finds statements that may violate a flagged list's invariants, grouped by
--- function: setting the flag to anything other than @true@/@1@ (or via a
--- compound assignment), storing anything into a link field other than
--- zero/null, a recognized push, or a sweep step, taking the address of (or
--- incrementing/decrementing) any list field, or overwriting a node (or a
--- struct embedding it) whole or via a byte-writing call.
-breaks :: Env -> [Fn] -> Stores -> [Flagged] -> Map Text [(Node, Flagged, ListBreak)]
-breaks env fns stores lists = Map.fromListWith (++) $
-    [ (fnName fn, [(lhs, fl, ClearsFlag)])
+-- | Find statements that may break flagged list invariants, grouped by
+-- enclosing function (or 'Nothing' at file scope). Flag non-true or compound
+-- flag writes, non-zero link writes outside a recognised push or sweep step and
+-- non-zero list initialisers. Also flag address-of or increment/decrement on
+-- list fields and whole-node or raw byte overwrites.
+breaks :: Env -> [Fn] -> [Node] -> Stores -> [Flagged] -> Map (Maybe Text) [(Node, Flagged, ListBreak)]
+breaks env fns nodes stores lists = Map.fromListWith (++) $
+    [ (Just (fnName fn), [(lhs, fl, ClearsFlag)])
     | fl <- lists
-    , s@(fn, lhs, rhs) <- Map.findWithDefault [] (flNode fl, flFlag fl) (stByField stores)
-    , not (isTrue rhs && plain s)
+    , (fn, lhs, rhs) <- Map.findWithDefault [] (flNode fl, flFlag fl) (stByField stores)
+    , not (isTrue rhs && plainAssign fn lhs rhs)
     ]
-    ++ [ (fnName fn, [(lhs, fl, StoresLink)])
+    ++ [ (mFn, [(val, fl, ClearsFlag)])
+       | fl <- lists
+       , let field = (flNode fl, flFlag fl)
+       , (mFn, val) <- Map.findWithDefault [] field (stInitialised stores)
+       , not (isTrue val)
+       , not (alreadyStored field val)
+       ]
+    ++ [ (Just (fnName fn), [(lhs, fl, StoresLink)])
        | fl <- lists
        , field <- [(flNode fl, flNext fl), (flHolder fl, flFirst fl)]
-       , s@(fn, lhs, _) <- Map.findWithDefault [] field (stByField stores)
-       , not (linkKept fl s && plain s)
+       , s@(fn, lhs, rhs) <- Map.findWithDefault [] field (stByField stores)
+       , not (linkKept fl s && plainAssign fn lhs rhs)
        ]
-    ++ [ (fnName fn, [(e, fl, TakesAddress)])
+    ++ [ (mFn, [(val, fl, StoresLink)])
+       | fl <- lists
+       , field <- [(flNode fl, flNext fl), (flHolder fl, flFirst fl)]
+       , (mFn, val) <- Map.findWithDefault [] field (stInitialised stores)
+       , not (alreadyStored field val)
+       ]
+    ++ [ (mFn, [(e, fl, TakesAddress)])
        | fl <- lists
        , let fields = [(flNode fl, flFlag fl), (flNode fl, flNext fl), (flHolder fl, flFirst fl)]
        , any (`Set.member` stAddressed stores) fields
-       , fn <- fns
-       , e@(Fix (UnaryExpr o x)) <- subnodes (fnBody fn)
+       , (mFn, types, ns) <- (Nothing, envGlobals env, concatMap topSubnodes nodes)
+           : [ (Just (fnName fn), fnTypes fn, subnodes (fnBody fn)) | fn <- fns ]
+       , e@(Fix (UnaryExpr o x)) <- ns
        , o `elem` [C.UopAddress, C.UopIncr, C.UopDecr]
-       , Just field <- [fieldOf env (fnTypes fn) x]
+       , Just field <- [fieldOf env types x]
        , field `elem` fields
        ]
-    ++ [ (fnName fn, [(lhs, fl, Overwrites)])
+    ++ [ (Just (fnName fn), [(lhs, fl, Overwrites)])
        | fl <- lists
-       , st <- holding fl
+       , st <- Set.toList (holding fl)
        , (fn, lhs, _) <- Map.findWithDefault [] st (stWhole stores)
        ]
-    ++ [ (fnName fn, [(d, fl, Overwrites)])
+    ++ [ (Just (fnName fn), [(d, fl, Overwrites)])
        | not (null lists)
        , fn <- fns
        , Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) <- subnodes (fnBody fn)
        , d <- bytesSet f args
        , Just st <- [typeOfExpr env (fnTypes fn) (stripped d) >>= \t -> pathStep env t Deref >>= structName env]
        , fl <- lists
-       , st `elem` holding fl
+       , Set.member st (holding fl)
        ]
   where
     zero = zeroIn (stZeros stores)
-    pathOf = readPathOf . stripped
-    -- True if the store is a plain @=@ assignment rather than a compound
-    -- assignment.
-    plain (fn, lhs, rhs) = Fix (AssignExpr lhs C.AopEq rhs) `elem` subnodes (fnBody fn)
-    -- The node struct and any struct embedding it by value.
-    holding fl = around env (Set.singleton (flNode fl))
+    -- Skip initialiser expressions already emitted as field stores by
+    -- 'Desugar.storeInitialisers'.
+    alreadyStored field val = any (\(_, _, rhs) -> rhs == val) (Map.findWithDefault [] field (stByField stores))
+    -- The node struct and any struct embedding it by value (including arrays).
+    holding fl = structsAround env (Set.singleton (flNode fl))
     linkKept fl (fn, lhs, rhs) = zero rhs
-        || or [ fl' == fl && (pathOf lhs, pathOf rhs) `elem` map just (pushStores fl x h) | (fl', x, h) <- pushesIn env fn ]
-        || or [ pathOf lhs == Just (firstOf fl h) && pathOf rhs == Just (Path nx []) | (_, h, nx, _) <- sweeps env [fl] (fnTypes fn) (fnBody fn) ]
-    just (a, b) = (Just a, Just b)
+        || (lhs, rhs) `elem`
+            ([ st | (fl', ss) <- pushesIn env fn, fl' == fl, st <- ss ]
+             ++ [ st | (_, _, _, st) <- sweeps env [fl] (fnTypes fn) (fnBody fn) ])
 
 firstOf :: Flagged -> Text -> Path
 firstOf fl h = Path h [Deref, Field (flFirst fl)]
-
--- | Expected @(lhs, rhs)@ link stores of a push after the flag is set.
-pushStores :: Flagged -> Text -> Text -> [(Path, Path)]
-pushStores fl x h =
-    [ (Path x [Deref, Field (flNext fl)], firstOf fl h)
-    , (firstOf fl h, Path x [])
-    ]
 
 isTrue :: Node -> Bool
 isTrue e = case stripped e of
@@ -622,17 +681,17 @@ isTrue e = case stripped e of
     Fix (LiteralExpr C.Int (L _ _ "1"))     -> True
     _                                       -> False
 
--- | Recognizes list pushes in @fn@, returning @(list, nodeVar, holderVar)@
--- where neither variable is modified in @fn@:
+-- | Recognizes list pushes in @fn@, returning @(list, [(l2, r2), (l3, r3)])@
+-- for the exact AST link stores where neither variable is modified in @fn@:
 --
 -- @
 -- x->flag = true;
 -- x->next = h->first;
 -- h->first = x;
 -- @
-pushesIn :: Env -> Fn -> [(Flagged, Text, Text)]
+pushesIn :: Env -> Fn -> [(Flagged, [(Node, Node)])]
 pushesIn env fn =
-    [ (fl, x, h)
+    [ (fl, [(l2, r2), (l3, r3)])
     | Fix (CompoundStmt stmts) <- subnodes (fnBody fn)
     , (Fix (ExprStmt (Fix (AssignExpr l1 C.AopEq r1))), Fix (ExprStmt (Fix (AssignExpr l2 C.AopEq r2))), Fix (ExprStmt (Fix (AssignExpr l3 C.AopEq r3))))
         <- zip3 stmts (drop 1 stmts) (drop 2 stmts)
@@ -644,18 +703,21 @@ pushesIn env fn =
     , Just (holder, first') <- [fieldOf env (fnTypes fn) l3]
     , flag' == flag, first' == first, node' == node
     , let fl = Flagged holder first node next flag (only holder first && only node next)
-    , [(pathOf l2, pathOf r2), (pathOf l3, pathOf r3)] == [ (Just a, Just b) | (a, b) <- pushStores fl x h ]
+    , pathOf l2 == Just (Path x [Deref, Field next])
+    , pathOf r2 == Just (firstOf fl h)
+    , pathOf l3 == Just (firstOf fl h)
+    , pathOf r3 == Just (Path x [])
     , all (`Set.notMember` fnChanged fn) [x, h]
     , pointee l2 == Just node, pointee l3 == Just node
     ]
   where
-    pathOf = readPathOf . stripped
     pointee e = typeOfExpr env (fnTypes fn) (stripped e) >>= \t -> pathStep env t Deref >>= structName env
     only st f = null [ () | (st', fields) <- Map.toList (envStructs env), st' /= st, Just t <- [Map.lookup f fields], ctPointers t > 0 ]
 
 -- | Recognizes loops in @body@ that drain a flagged list from the front,
--- returning @(list, holderVar, nextVar, call)@ where @call@ receives
--- @h->first@ and @h@ is never assigned in @body@:
+-- returning @(list, call, headArgIndex, (l3, r3))@ where @call@ receives
+-- @h->first@ at @headArgIndex@, @h@ and @nx@ are never modified or
+-- address-taken in the loop body, and @(l3, r3)@ is the exact advance store:
 --
 -- @
 -- while (h->first != nullptr) {
@@ -664,25 +726,26 @@ pushesIn env fn =
 --     h->first = next;
 -- }
 -- @
-sweeps :: Env -> [Flagged] -> Map Text CType -> Node -> [(Flagged, Text, Text, Node)]
+sweeps :: Env -> [Flagged] -> Map Text CType -> Node -> [(Flagged, Node, Int, (Node, Node))]
 sweeps env lists types body =
-    [ (fl, h, nx, call)
-    | Fix (WhileStmt c (Fix (CompoundStmt [s1, Fix (ExprStmt call@(Fix (FunctionCall _ args))), Fix (ExprStmt (Fix (AssignExpr l3 C.AopEq r3)))]))) <- subnodes body
+    [ (fl, call, argIdx, (l3, r3))
+    | Fix (WhileStmt c loopBody@(Fix (CompoundStmt [s1, Fix (ExprStmt call@(Fix (FunctionCall _ args))), Fix (ExprStmt (Fix (AssignExpr l3 C.AopEq r3)))]))) <- subnodes body
     , Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ nx) [])) (Just e1)) <- [s1]
     , Just first@(Path h [Deref, Field f]) <- [notNull c]
     , Just (holder, _) <- [fieldOf env types l3]
     , fl <- lists
     , (holder, f) == (flHolder fl, flFirst fl)
     , pathOf e1 == Just (Path h [Deref, Field f, Deref, Field (flNext fl)])
-    , length (filter ((== Just first) . pathOf) args) == 1
+    , [argIdx] <- [[ k | (k, arg) <- zip [0 ..] args, pathOf arg == Just first ]]
     , pathOf l3 == Just first
     , pathOf r3 == Just (Path nx [])
-    , h `notElem` [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- subnodes body ]
+    , let changed = changedIn loopBody
+    , Set.notMember h changed
+    , Set.notMember nx changed
     ]
-  where
-    pathOf = readPathOf . stripped
 
--- | Call nodes in @body@ that process the head node inside a recognized sweep
--- loop (where the node is guaranteed to be on the list).
-sweptIn :: Env -> [Flagged] -> Map Text CType -> Node -> [Node]
-sweptIn env lists types body = [ call | (_, _, _, call) <- sweeps env lists types body ]
+-- | Call sites in @body@ that process the head node inside a recognized sweep
+-- loop (where that specific argument is guaranteed to be on the list):
+-- @(list, call, headArgIndex)@.
+sweptIn :: Env -> [Flagged] -> Map Text CType -> Node -> [(Flagged, Node, Int)]
+sweptIn env lists types body = [ (fl, call, k) | (fl, call, k, _) <- sweeps env lists types body ]

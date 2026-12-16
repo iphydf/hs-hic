@@ -408,9 +408,8 @@ collectTypes node = case node of
     LiteralExpr Int lit          -> return [IntLit (fmap TIdName lit)]
 
     DeclSpecArray n Nothing        -> return [arrayNullability n (Array Nothing [])]
-    -- Recognize a single literal, constant name, or enum member as the size;
-    -- any other expression (e.g., a sum) still yields one Unconstrained
-    -- dimension.
+    -- Recognise a literal, constant name or enum member as the size. Other
+    -- expressions (such as sums) yield an Unconstrained dimension.
     DeclSpecArray n (Just arr)     -> return [arrayNullability n (Array Nothing [dimension arr])]
     CallbackDecl ty name         -> return [Var (fmap TIdName name) (TypeRef FuncRef (fmap TIdName ty) [])]
     VarDecl ty name []           -> return $ map (Var (fmap TIdName name)) ty
@@ -423,8 +422,8 @@ collectTypes node = case node of
     EnumConsts (Just dcl) mems   -> enum dcl mems
     EnumDecl dcl mems _          -> enum dcl mems
     Typedef [BuiltinType ty] dcl [] -> insert dcl (AliasDescr dcl [] (BuiltinType ty))
-    -- Array typedefs (e.g., `typedef uint8_t Key[32];`) carry their dimensions
-    -- on the declarator, just like variable declarations.
+    -- Array typedefs (such as `typedef uint8_t Key[32];`) place dimensions on
+    -- the declarator like variable declarations.
     Typedef [ty] dcl arrs          -> case normalizeDescr [unVar (foldArray dcl arrs ty)] of
                                       ([ty'], ts) -> insert dcl (AliasDescr dcl ts ty')
                                       _ -> error "normalizeDescr returned empty list"

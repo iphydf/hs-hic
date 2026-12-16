@@ -17,8 +17,8 @@ import           Language.Hic.TypeSystem.Core.Transition.Types
 getTargetState :: (Eq a)
                => ProductState
                -> (a -> Bool) -- ^ Predicate for polarity terminals (identity or
-                              -- zero), which bypass target equality at an
-                              -- invariant level
+                              -- zero) that skip target equality in invariant
+                              -- contexts
                -> (a -> (Nullability, Ownership, Constness)) -- ^ Qualifier lookup
                -> Constness   -- ^ Qualifier of the current Left node
                -> Constness   -- ^ Qualifier of the current Right node

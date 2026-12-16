@@ -195,12 +195,11 @@ refreshVars mkTid vars = do
         return (tid, nodeId)
         ) [0..length vars - 1] vars
 
--- | Give a function signature fresh local type variables for any global
--- template parameters it references. The global analysis numbers each
--- definition's parameters from 0, so a signature referencing a typedef's
--- parameter (such as a callback typedef's @void *@) would otherwise share that
--- variable with every other function using the typedef; a @void *@ written
--- directly in the signature already has its own local variable.
+-- | Assign fresh local type variables to global template parameters referenced
+-- by a function signature. Global analysis numbers definition parameters from
+-- 0. Without fresh variables, signatures referencing a typedef parameter (like
+-- a callback @void *@) would share a variable across functions. A @void *@
+-- written directly in the signature already has a local variable.
 ownSignature :: Word32 -> State TranslatorState Word32
 ownSignature nid = do
     vars <- Set.filter isGlobal <$> collectRefinableVars nid

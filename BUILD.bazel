@@ -144,7 +144,7 @@ haskell_library(
         "src/Language/Hic/Refined/**/*.hs",
         "src/Language/Hic/Refined/*.hs",
     ]),
-    # The checks spend their time here: these take 3% off it.
+    # Checks spend most time here; these flags save 3%.
     ghcopts = [
         "-fexpose-all-unfoldings",
         "-fspecialise-aggressively",
@@ -207,6 +207,7 @@ haskell_library(
     deps = [
         "//hs-cimple",
         "//third_party/haskell:base",
+        "//third_party/haskell:data-fix",
         "//third_party/haskell:text",
     ],
 )

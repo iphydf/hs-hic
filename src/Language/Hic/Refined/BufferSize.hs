@@ -3,19 +3,19 @@
 {-# LANGUAGE OverloadedStrings     #-}
 {-# LANGUAGE StrictData            #-}
 
--- | Buffer size analysis across each function: arguments passed to sized array
--- parameters (@x[_Nonnull SIZE]@) must have at least that many elements.
+-- | Check buffer sizes per function. Arguments passed to sized array parameters
+-- (@x[_Nonnull SIZE]@) must have at least that many elements.
 --
--- A pointer's size comes from its origin: an array, an array parameter, a
--- pointer parameter followed by its length, an array field, or a function
--- return value. Pointer arithmetic reduces the remaining size, and guards on
--- lengths (@if (length < 33) return -1;@) refine lower bounds.
+-- Pointer size depends on the origin: an array, an array parameter, a pointer
+-- parameter paired with a length, an array field or a function return value.
+-- Pointer arithmetic reduces the remaining size. Guards on lengths (@if (length
+-- < 33) return -1;@) refine lower bounds.
 --
--- Struct fields are tracked like local variables. A buffer field paired with a
--- length field (such as @data@ and @data_length@) is assumed to have at least
--- as many elements as its length states when read. That invariant is checked
--- wherever external code can observe them: at calls receiving their enclosing
--- object, and at function return.
+-- We track struct fields like local variables. When reading a buffer field
+-- paired with a length field (such as @data@ and @data_length@), we assume the
+-- buffer has at least that many elements. We check this invariant whenever
+-- external code can observe the object, both at calls receiving the enclosing
+-- object and at function return.
 module Language.Hic.Refined.BufferSize
     ( checkBufferSizes
     , checkBufferSizesWith
@@ -48,7 +48,7 @@ import           Data.List                                 (elemIndex, find,
                                                             intersect,
                                                             isPrefixOf,
                                                             isSuffixOf, nub,
-                                                            sort)
+                                                            partition, sort)
 import           Data.Map.Strict                           (Map)
 import qualified Data.Map.Strict                           as Map
 import           Data.Maybe                                (catMaybes,
@@ -65,7 +65,8 @@ import           Language.Cimple                           (Lexeme (..),
 import qualified Language.Cimple                           as C
 import           Language.Cimple.Pretty                    (showNodePlain)
 import           Language.Hic.Core.AstUtils                (getAlexPosn,
-                                                            getLexeme)
+                                                            getLexeme,
+                                                            getParamName)
 import           Language.Hic.Core.DataFlow                (CFG, CFGNode (..),
                                                             DataFlow (..),
                                                             buildCFG, fixpoint)
@@ -89,7 +90,6 @@ import           Language.Hic.Refined.Effects              (Effects (..), Loc,
                                                             footprint,
                                                             functionTargets,
                                                             mayChange,
-                                                            ownArrayIn,
                                                             rawStructs,
                                                             releasedAt,
                                                             scopeMacros,
@@ -108,16 +108,15 @@ import           Text.Read                                 (readMaybe)
 data FunctionCtx l = FunctionCtx
     { fcEnv         :: Env
     , fcTypes       :: Map Text CType
-      -- ^ Types of parameters, locals, and globals.
+      -- ^ Maps parameters, locals and globals to types.
     , fcParams      :: Set.Set Text
       -- ^ Function parameters; an array parameter is assumed to have at least
       -- its declared element count.
     , fcArgs        :: [Text]
       -- ^ Parameter names in declaration order.
     , fcEscaped     :: Set.Set Text
-      -- ^ Variables modifiable by a call or pointer store: address-taken
-      -- variables, local arrays whose element addresses may escape, and
-      -- globals.
+      -- ^ Contains variables a call or pointer store can modify: address-taken
+      -- variables, globals and local arrays with escaping element addresses.
     , fcPaths       :: Map Text PathInfo
       -- ^ Memory locations referenced in the function, tracked like local
       -- variables.
@@ -161,8 +160,8 @@ data FunctionCtx l = FunctionCtx
       -- ^ Minimum element count among arrays stored into each local pointer
       -- array ('eachSizesIn').
     , fcElements    :: Set.Set Text
-      -- ^ Local numeric arrays whose elements are summarized as a single
-      -- abstract value ('elementsIn').
+      -- ^ Set of local numeric arrays summarised as a single abstract element
+      -- ('elementsIn').
     , fcDivisions   :: [C.Node (Lexeme Text)]
       -- ^ Division expressions tracked in this function ('divided').
     , fcFresh       :: Map Text Text
@@ -173,9 +172,9 @@ data FunctionCtx l = FunctionCtx
       -- ^ Parameters declared @_Nonnull@ and never reassigned, guaranteed
       -- non-null by the nullability checker.
     , fcSlots       :: Map Text (C.Node (Lexeme Text))
-      -- ^ Local pointers initialized once to a table element address
-      -- (@&t->handlers[i]@), mapped to their index expression; 'slotVar'
-      -- records that index value at initialization ('callbackSlots').
+      -- ^ Maps local pointers initialised to @&t->handlers[i]@ to the index
+      -- expression. 'slotVar' records the index value at initialisation
+      -- ('callbackSlots').
     , fcParamCopies :: Map Text Text
       -- ^ Pointer parameters copied at function entry into an immutable
       -- local pointer (possibly with a cast), mapped to that local. Linear
@@ -186,8 +185,7 @@ data FunctionCtx l = FunctionCtx
       -- 'newOrigin' to the index of the first @nullptr@ element.
     }
 
--- | Precomputed indices over a function's tracked paths and buffer/length
--- pairs.
+-- | Precomputed index over tracked paths and buffer/length pairs.
 data PathIndex = PathIndex
     { ixWith    :: Map Text [Text]
       -- ^ Maps each variable to the tracked paths that depend on it.
@@ -235,8 +233,8 @@ data Pair = Pair
       -- elements.
     , prCountType  :: Maybe IntType
     , prLengthKey  :: Maybe (Text, Text)
-      -- ^ Enclosing @(struct, field)@ of the length, used to look up global
-      -- field ranges ('envFieldRanges').
+      -- ^ Enclosing @(struct, field)@ for looking up global field ranges
+      -- ('envFieldRanges').
     , prCountKey   :: Maybe (Text, Text)
     , prStride     :: Maybe Text
       -- ^ Variable holding the byte size per element, for byte buffers with
@@ -254,7 +252,7 @@ instance DataFlow Identity FunctionCtx Text Facts () where
     widen ctx old new = return (keepElements ctx new (withinTypes ctx (widenFacts old new)))
     widenLoop ctx stmts paths old new = return (capped ctx paths new (keepElements ctx new (withinTypes ctx (widenFactsKeeping (unchangedIn ctx stmts) old new))))
     transfer ctx _ _ facts stmt = return (stepFacts ctx facts stmt, Set.empty)
-    atLoopHead ctx paths = let sums = loopSums ctx paths; written = writtenIn (concat paths) in \before -> return . sums (sizedApart written before)
+    atLoopHead ctx paths = let sums = loopSums ctx paths; written = writtenIn (concat paths) in \before back -> return . sums (sizedApart written before) back
 
 -- | Variables assigned, incremented, decremented, address-taken, or declared
 -- in the given statements.
@@ -342,32 +340,60 @@ stepGuesses ctx facts stmts =
         VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) _      -> [v]
         _                                                -> []
 
--- | Derive loop-invariant upper bounds for linear combinations of loop
--- counters (local integers and pointer offsets) whose net change along every
--- loop path is non-positive, even though individual terms may grow. Counters
--- must only be updated by constants, path-local immutable variables (e.g.
--- @data += n; length -= n;@), or constant pointer-advancing calls. Candidate
--- combinations depend only on the loop paths and are precomputed once.
-loopSums :: FunctionCtx Text -> [[C.Node (C.Lexeme Text)]] -> Facts -> Facts -> Facts
+-- | Derive loop-invariant upper bounds for linear combinations of loop counters
+-- (local integers and pointer offsets) with non-positive net change along every
+-- loop path, even if individual terms grow. Counters must update
+-- unconditionally by constants, path-local immutable variables (e.g. @data +=
+-- n; length -= n;@) or constant pointer-advancing calls. Candidate invariants
+-- must also satisfy back-edge facts to rule out unsigned wraparound. We
+-- precompute candidate combinations from the loop paths.
+loopSums :: FunctionCtx Text -> [[C.Node (C.Lexeme Text)]] -> Facts -> Facts -> Facts -> Facts
 loopSums ctx paths
-    | null sums = const id
-    | otherwise = \before joined -> case (before, joined) of
-        (Facts{}, Facts{}) -> foldl' (flip addIneq) joined
-            -- Bound by the entry value expressed in loop-invariant variables
-            -- if available (preserving symbolic bounds), otherwise a constant.
-            [ ineq
-            | c <- sums
-            , ineq <- take 1 ([ entry `linMinus` Lin c 0 | entry <- entryAs (normalise before (Lin c 0)) ]
-                              -- For a pointer cursor, try a symbolic upper
-                              -- bound in loop-invariant variables.
-                              ++ [ bound `linMinus` Lin c 0 | any (isJust . cursorOf') (Map.keys c), bound <- take 1 (filter (not . Map.null . linVars) (boundsIn unwritten before (Lin c 0))) ]
-                              ++ numberOf before c)
-                      -- Also include the numeric entry bound when a cursor
-                      -- moves by a fixed multiple (> 2) of another counter,
-                      -- even if a symbolic bound was already added.
-                      ++ [ n | any (isJust . cursorOf') (Map.keys c), any ((> 2) . abs) (Map.elems c), n <- numberOf before c ] ]
+    | null sums = const (const id)
+    | otherwise = \before back joined -> case (before, back, joined) of
+        (Facts{}, Facts{}, Facts{}) ->
+            let candidateIneqs = nubOrd
+                    [ ineq
+                    | c <- sums
+                    , ineq <- take 1 ([ entry `linMinus` Lin c 0 | entry <- entryAs (normalise before (Lin c 0)) ]
+                                      -- For a pointer cursor, try a symbolic
+                                      -- upper bound in loop-invariant
+                                      -- variables.
+                                      ++ [ bound `linMinus` Lin c 0 | any (isJust . cursorOf') (Map.keys c), bound <- take 1 (filter (not . Map.null . linVars) (boundsIn unwritten before (Lin c 0))) ]
+                                      ++ numberOf before c)
+                              -- Also include the numeric entry bound when a
+                              -- cursor moves by a fixed multiple (> 2) of
+                              -- another counter, even if a symbolic bound was
+                              -- already added.
+                              ++ [ n | any (isJust . cursorOf') (Map.keys c), any ((> 2) . abs) (Map.elems c), n <- numberOf before c ] ]
+                -- Fast path: accept candidates already proved on the joined
+                -- back-edge. On branching loops (@length paths > 1@), verify
+                -- remaining candidates (e.g. multi-variable or scaled sums
+                -- dropped at internal joins) simultaneously along every
+                -- single-iteration path via greatest-fixpoint elimination
+                -- (Houdini). Single-path loops have no internal joins, so a
+                -- candidate that fails on @back@ is already refuted.
+                (direct, pending) = partition (holdsOn back) candidateIneqs
+                verified
+                    | null pending || null (drop 1 paths) = direct
+                    | otherwise = direct ++ houdini (foldl' (flip addIneq) joined direct) pending
+            in foldl' (flip addIneq) joined verified
         _ -> joined
   where
+    holdsOn fs ineq =
+        maybe False (>= 0) (lowerLin fs ineq)
+        || maybe False (>= 0) (lowerLin (typedFacts ctx fs ineq) ineq)
+    houdini base xs
+        | null xs = []
+        | otherwise =
+            let seed = foldl' (flip addIneq) base xs
+                stepPath remaining p
+                    | null remaining = []
+                    | otherwise = case foldl' (stepFacts ctx) seed p of
+                        Unreached -> remaining
+                        fs        -> filter (holdsOn fs) remaining
+                kept = foldl' stepPath xs paths
+            in if length kept == length xs then kept else houdini base kept
     written = Set.fromList [ v | p <- steps, (v, _) <- p ]
     unwritten = (`Set.notMember` written)
     numberOf before c = [ Lin (Map.map negate c) hi | Just hi <- [upperLin before (Lin c 0)] ]
@@ -384,8 +410,8 @@ loopSums ctx paths
         , c <- candidates
         , let terms = [ [ linScale n (Map.findWithDefault (linConstant 0) v d) | (v, n) <- Map.toList c ] | d <- deltas ]
         , all (\ts -> let l = foldl' linPlus (linConstant 0) ts in Map.null (linVars l) && linConst l <= 0) terms
-        -- Skip combinations where no term ever grows (already implied by
-        -- individual counters).
+        -- Skip combinations with no growing term. Individual counters already
+        -- imply these.
         , any (any (\l -> not (Map.null (linVars l)) || linConst l > 0)) terms
         ]
     steps = map stepsOn paths
@@ -415,13 +441,15 @@ loopSums ctx paths
         go 0 _        = [[]]
         go _ []       = [[]]
         go m (y : ys) = map (y :) (go (m - 1) ys) ++ go m ys
-    -- Per-statement updates along one loop path: a constant, a path-local
-    -- immutable variable, or Nothing (unknown). Local pointers track their
-    -- offset ('offsetVar').
+    -- Per-statement update along a loop path: a constant, a path-local
+    -- immutable variable or Nothing (unknown). Conditional updates record
+    -- Nothing to exclude the affected counter instead of treating it as
+    -- unconditional or unchanged. Local pointers track offsets via 'offsetVar'.
     stepsOn way =
-        [ (counter v, k)
+        [ (counter v, if always then k else Nothing)
         | (i, stmt) <- zip [0 :: Int ..] way
-        , Fix n <- subnodes stmt
+        , not (isAssumed stmt)
+        , (always, Fix n) <- evaluatedExprs stmt
         , (v, k) <- case n of
             UnaryExpr C.UopIncr (Fix (VarExpr (L _ _ v))) -> [(v, Just (linConstant 1))]
             UnaryExpr C.UopDecr (Fix (VarExpr (L _ _ v))) -> [(v, Just (linConstant (-1)))]
@@ -474,7 +502,7 @@ loopSums ctx paths
     -- path (excluding declarations).
     moved = Set.fromList
         [ v
-        | way <- paths, stmt <- way, Fix n <- subnodes stmt
+        | way <- paths, stmt <- way, not (isAssumed stmt), (_, Fix n) <- evaluatedExprs stmt
         , v <- case n of
             AssignExpr (Fix (VarExpr (L _ _ v))) _ _         -> [v]
             UnaryExpr o (Fix (VarExpr (L _ _ v))) | o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] -> [v]
@@ -493,8 +521,8 @@ loopSums ctx paths
         Range (Just a) (Just b) | a == b, null [ () | Fix (VarExpr (L _ _ v)) <- subnodes e, not (Map.member v (envConstants (fcEnv ctx))) ] -> Just a
         _ -> Nothing
 
--- | Clamp integer ranges in 'Facts' to what their C types can hold, restoring
--- type bounds after widening drops them.
+-- | Clamp integer ranges in 'Facts' to the C type bounds. This restores type
+-- limits after widening drops them.
 withinTypes :: FunctionCtx Text -> Facts -> Facts
 withinTypes _ Unreached = Unreached
 withinTypes ctx facts = mapRanges clamp facts
@@ -648,8 +676,8 @@ sentinelCappedIn ctx paths new
         LiteralExpr C.Int (L _ _ "1") -> True
         _                             -> False
 
--- | Whether a path stays within its root variable's own storage (only struct
--- fields and array indexing, never dereferencing a pointer).
+-- | Return True if a path stays within the root variable storage (only struct
+-- fields and array indexing, without pointer dereferences).
 inOwnMemory :: FunctionCtx Text -> Path -> Bool
 inOwnMemory ctx (Path root steps) = maybe False (go steps . resolveType env) (Map.lookup root (fcTypes ctx))
   where
@@ -664,7 +692,7 @@ inOwnMemory ctx (Path root steps) = maybe False (go steps . resolveType env) (Ma
 exprType :: FunctionCtx Text -> C.Node (Lexeme Text) -> Maybe CType
 exprType ctx = typeOfExpr (fcEnv ctx) (fcTypes ctx)
 
--- | Lower-bound element count of an array type's outermost dimension.
+-- | Return the lower-bound element count of the outermost array dimension.
 arrayElements :: CType -> Maybe Size
 arrayElements t = case ctDims t of
     (Range (Just n) _ : _) -> Just (elements n)
@@ -778,8 +806,8 @@ bytesOf ctx facts e = case sizeOf ctx facts e of
   where
     env = fcEnv ctx
 
--- | Size of an argument in the parameter's unit: bytes if the parameter takes
--- a byte buffer, otherwise the argument's own element count.
+-- | Compute argument size in parameter units: bytes for a byte buffer
+-- parameter, otherwise the argument element count.
 argumentSize :: FunctionCtx Text -> Facts -> Param -> C.Node (Lexeme Text) -> Maybe Size
 argumentSize ctx facts param arg
     | isByteType (fcEnv ctx) (elementOf (resolveType (fcEnv ctx) (paramType param))) = bytesOf ctx facts arg
@@ -820,8 +848,8 @@ sizeOf ctx facts e@(Fix node) = case cursorOf ctx facts e of
         UnaryExpr C.UopAddress _ -> Just (elements 1)
         FunctionCall f _
             | Just (_, sig) <- signatureOf ctx f, Just sz <- allocated ctx facts (sigReturn sig) e -> Just sz
-        -- Call returning a buffer whose size is a linear function of its
-        -- arguments ('envReturnsSized').
+        -- Call returning a buffer with a linear argument-dependent size
+        -- ('envReturnsSized').
         FunctionCall fe@(Fix (VarExpr (L _ _ f))) args
             | Map.notMember f (fcTypes ctx)
             , Just (Lin vars c) <- Map.lookup f (envReturnsSized (fcEnv ctx))
@@ -988,7 +1016,7 @@ heldKey ctx e = do
         guard (Set.member (st, g) (envHeld (fcEnv ctx)))
         return (heldName st g, f)
   where
-    -- Access through a local pointer always pointing into one field's array.
+    -- Access through a local pointer always targeting a specific field array.
     through = case unFix e of
         PointerAccess (Fix (VarExpr (L _ _ v))) _ -> Map.lookup v (fcHeldIn ctx)
         _                                         -> Nothing
@@ -1049,7 +1077,7 @@ data IntValue = IntValue
     , ivAtMost  :: ~[Lin]
       -- ^ Linear expressions that upper-bound the value.
     , ivAtLeast :: ~[Lin]
-      -- ^ Linear expressions that lower-bound the value.
+      -- ^ Linear lower bounds for this value.
     }
 
 -- | Construct an 'IntValue' from a range, recording an exact constant form
@@ -1066,9 +1094,9 @@ exactForm iv = case ivForm iv of
     Just (l, Nothing) -> Just l
     _                 -> Nothing
 
--- | Linear upper bounds for an 'IntValue': its exact form (or a form exact
--- modulo @2^n@ when the form is non-negative and the value lies in
--- @[0, 2^n - 1]@, since truncation can only decrease it) plus 'ivAtMost'.
+-- | Return linear upper bounds for an 'IntValue': the exact form plus
+-- 'ivAtMost'. Include a form exact modulo @2^n@ if it is non-negative and the
+-- value lies in @[0, 2^n - 1]@, because truncation only decreases it.
 upperForms :: Facts -> IntValue -> [Lin]
 upperForms facts iv = own ++ ivAtMost iv
   where
@@ -1079,7 +1107,8 @@ upperForms facts iv = own ++ ivAtMost iv
             , ivRange iv `within` Range (Just 0) (Just (2 ^ bits - 1)) -> [l]
         _ -> []
 
--- | Linear lower bounds for an 'IntValue': its exact form plus 'ivAtLeast'.
+-- | Return linear lower bounds for an 'IntValue': the exact form plus
+-- 'ivAtLeast'.
 lowerForms :: IntValue -> [Lin]
 lowerForms iv = maybe id (:) (exactForm iv) (ivAtLeast iv)
 
@@ -1455,11 +1484,11 @@ intValueOf ctx facts e@(Fix node) = case node of
                 (_, Nothing) -> bounded t (if fits numbers then numbers else anything)
         in value' { ivAtMost = atMost, ivAtLeast = if isJust (exactForm value') then [] else atLeast }
 
--- | Convert an 'IntValue' to integer type @to@. When @to@ preserves the value,
--- ranges and exact forms are kept intact. A form exact modulo at least as many
--- bits as @to@ (excluding @bool@) becomes exact again if its linear range fits
--- in @to@; otherwise its modulus narrows to @to@'s width. Non-negative values
--- remain bounded above by their original upper bounds.
+-- | Convert an 'IntValue' to integer type @to@. If @to@ preserves the value, we
+-- retain ranges and exact forms intact. A form exact modulo at least as many
+-- bits as @to@ (excluding @bool@) becomes exact again if the linear range fits
+-- in @to@; otherwise the modulus narrows to the width of @to@. Non-negative
+-- values retain the original upper bounds.
 convertValue :: FunctionCtx Text -> Facts -> Maybe IntType -> IntValue -> IntValue
 convertValue _ facts to (IntValue from r form atMost atLeast) = value
     { ivAtMost = (if kept || nonNegative then atMost else []) ++ narrowedForms
@@ -1467,8 +1496,8 @@ convertValue _ facts to (IntValue from r form atMost atLeast) = value
     }
   where
     nonNegative = maybe False (>= 0) (rLow r)
-    -- Truncating a non-negative value to a narrower unsigned type reduces it
-    -- modulo a power of 2, so its original linear form remains an upper bound.
+    -- Narrowing a non-negative value to an unsigned type reduces modulo a power
+    -- of 2. The original linear form remains an upper bound.
     narrowedForms = [ l | not kept, nonNegative, Just t <- [to], not (itSigned t), Just (l, Nothing) <- [form] ]
     value = case form of
         Just (_, Nothing) | kept -> IntValue to r form [] []
@@ -1482,7 +1511,7 @@ convertValue _ facts to (IntValue from r form atMost atLeast) = value
     kept = keepsValue from to r
     converted = if kept then r else maybe unknownRange itCanHold to
 
--- | Known range of an integer path, clamped to what its type can hold.
+-- | Return the known range of an integer path within the C type bounds.
 pathRange :: IntType -> Text -> Facts -> Range
 pathRange _ _ Unreached = unknownRange
 pathRange t n facts = intersectRange (itCanHold t) (Map.findWithDefault unknownRange n (fInts facts))
@@ -1506,9 +1535,9 @@ convertedUpper ctx facts to = upperForms facts . convertValue ctx facts to . int
 convertedRange :: FunctionCtx Text -> Facts -> Maybe IntType -> C.Node (Lexeme Text) -> Range
 convertedRange ctx facts to = ivRange . convertValue ctx facts to . intValue ctx facts
 
--- | Tight upper bound of an expression converted to @to@, returned only if
--- strictly smaller than both the expression's and target's type maxima
--- (avoiding absurd buffer requirements derived purely from type widths).
+-- | Return a tight upper bound for an expression converted to @to@. Only return
+-- a bound strictly below both source and target type maxima to avoid huge
+-- buffer requirements from type widths.
 boundedMost :: FunctionCtx Text -> Facts -> Maybe IntType -> C.Node (Lexeme Text) -> Maybe Integer
 boundedMost ctx facts to e = do
     most <- rHigh (convertedRange ctx facts to e)
@@ -1606,14 +1635,14 @@ paramSteps params = traverse $ \case
     Index i True -> (\k -> Index ("#" <> T.pack (show k)) True) <$> Map.lookup i params
     st -> Just st
 
--- | For each function whose non-null return statements all return the address
--- of the same memory path rooted at an unmodified parameter (with unmodified
--- parameter indices), record that 'ParamPlace'.
+-- | Record a 'ParamPlace' for any function where every non-null return
+-- statement returns the address of the same memory path rooted at an unmodified
+-- parameter with unmodified parameter indices.
 returnedPlaces :: [C.Node (Lexeme Text)] -> Map Text ParamPlace
 returnedPlaces nodes = Map.mapMaybe id $ Map.fromListWith (\a b -> if a == b then a else Nothing)
     [ (name, place)
     | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- concatMap subnodes nodes
-    , let names = Map.fromList (zip [ p | Fix (VarDecl _ (L _ _ p) _) <- params ] [0 ..])
+    , let names = Map.fromList [ (p, k) | (k, param) <- zip [0 ..] params, Just p <- [getParamName param] ]
           changed = assignedVars body
           returned e = case unFix e of
               ParenExpr x -> returned x
@@ -1636,7 +1665,7 @@ typeOfPlace ctx v = resolveType (fcEnv ctx) <$> case Map.lookup v (fcPaths ctx) 
     Just info -> piType info
     Nothing   -> Map.lookup v (fcTypes ctx)
 
--- | Tracked paths rooted at @v@ or indexed by @v@.
+-- | Return all paths starting at @v@ or indexed via @v@.
 pathsWith :: FunctionCtx Text -> Text -> [Text]
 pathsWith ctx v = Map.findWithDefault [] v (ixWith (fcIndex ctx))
 
@@ -1659,7 +1688,7 @@ placeRange ctx v facts = case Map.lookup v (fcPaths ctx) >>= piType >>= integerT
         Unreached -> unknownRange
         _         -> Map.findWithDefault unknownRange v (fInts facts)
 
--- | Materialize a place's 'placeRange' into 'Facts' for downstream queries.
+-- | Store 'placeRange' for a place into 'Facts' for downstream queries.
 withRange :: FunctionCtx Text -> Text -> Facts -> Facts
 withRange ctx v facts = setRange v (placeRange ctx v facts) facts
 
@@ -1673,9 +1702,9 @@ forgetPaths ctx ns = trust ctx (`elem` ns) (pairsTouching ctx ns) . forgetTyped 
 forgetTyped :: FunctionCtx Text -> [Text] -> Facts -> Facts
 forgetTyped ctx ns facts = foldl' (flip (typeRanged ctx)) (forgetPlaces ns facts) ns
 
--- | Re-establish buffer/length/count invariants for the given pairs: the
--- buffer has at least its length's elements, and any count is at most that
--- length. Existing facts on unchanged lengths or counts are preserved.
+-- | Restore buffer/length/count invariants for the given pairs: the buffer has
+-- at least length elements and any count is at most length. We preserve
+-- existing facts on unchanged lengths or counts.
 trust :: FunctionCtx Text -> (Text -> Bool) -> [Pair] -> Facts -> Facts
 trust ctx changed prs facts = foldl' one (foldl' forgotten facts prs) prs
   where
@@ -1697,9 +1726,9 @@ trust ctx changed prs facts = foldl' one (foldl' forgotten facts prs) prs
             Just n  -> setRange len (intersectRange holds (Range Nothing (Just n))) fs'
             Nothing -> setNewPointer (prBuffer pr) (prBuffer pr <> "#") (maybe Size Strided (prStride pr) (linVar len)) (setRange len holds fs')
 
--- | Global field range ('envFieldRanges') for a pair's length or count field
--- when its struct is in 'envFollowed', except when rooted at a freshly
--- allocated struct still being initialized ('fcFresh').
+-- | Return the global field range ('envFieldRanges') for a length or count
+-- field when the struct is in 'envFollowed'. Skip freshly allocated structs
+-- still under initialisation ('fcFresh').
 everGiven :: FunctionCtx Text -> Text -> Maybe (Text, Text) -> Range
 everGiven ctx n key = case key of
     Just k@(st, _) | Set.member st (envFollowed env), not filling -> Map.findWithDefault unknownRange k (envFieldRanges env)
@@ -1723,14 +1752,14 @@ pointsInto ctx (Fix node) = case node of
         | op `elem` [C.BopPlus, C.BopMinus] -> pointsInto ctx a ++ pointsInto ctx b
     TernaryExpr _ a b          -> pointsInto ctx a ++ pointsInto ctx b
     UnaryExpr C.UopAddress x   -> [ (canonical ctx p, True) | Just p <- [pathOf x] ]
-    -- An alias pointer acts as the address of its target path.
+    -- An alias pointer represents the address of the target path.
     VarExpr (L _ _ v) | Just place <- Map.lookup v (fcAliases ctx) -> [(place, True)]
     _                          -> [ (canonical ctx p, False) | Just p <- [pathOf (Fix node)] ]
 
 type Call = (C.Node (Lexeme Text), [C.Node (Lexeme Text)])
 
--- | Function calls among a statement's subexpressions, excluding CFG assumes
--- and @assert@.
+-- | Return function calls in statement subexpressions. Ignore CFG assumes and
+-- @assert@.
 callsIn :: [C.Node (Lexeme Text)] -> [Call]
 callsIn exprs = [ (f, args) | Fix (FunctionCall f args) <- exprs, not (isAssume f) ]
 
@@ -1750,11 +1779,11 @@ reachedVar :: FunctionCtx Text -> Text -> Bool
 reachedVar ctx v = Set.member v (fcEscaped ctx)
     || Set.member v (fcParams ctx) && maybe False (not . null . ctDims . resolveType (fcEnv ctx)) (Map.lookup v (fcTypes ctx))
 
--- | Tracked paths whose footprint may be modified by the given 'Effects'.
+-- | Return paths that the given 'Effects' may modify.
 changedBy :: FunctionCtx Text -> Effects -> [Text]
 changedBy ctx effects = [ n | (n, info) <- Map.toList (fcPaths ctx), mayChange (fcSummaries ctx) effects (piFoot info) ]
 
--- | Tracked paths reachable by a single call.
+-- | Return paths that a single call can modify.
 callReach :: FunctionCtx Text -> Call -> [Text]
 callReach ctx (_, args) = nub $ ixEscaped (fcIndex ctx) ++
     [ n
@@ -1827,13 +1856,19 @@ countedDown ctx facts = \case
 --
 -- The count field must never be assigned or address-taken, and must be
 -- incremented once (in @make@) and decremented once (in @drop@). @make@ must
--- increment right before returning a freshly allocated, immutable local and
--- return @nullptr@ on all other paths. @drop@ must guard the decrement with an
--- early-return check on an object flag (written only to @true@ inside @drop@),
--- then either set that flag in a returning branch or fall through to pass the
--- object to its final call. Under these conditions the count equals live
--- objects, assuming each released object belongs to the same holder (left to
--- lifetime checking).
+-- return @nullptr@ when the count reaches a constant bound it tests first,
+-- one the count's type can hold (so the count can't wrap round to 0), and
+-- increment right before returning a
+-- freshly allocated, immutable local, returning @nullptr@ on all other paths.
+-- @drop@ must return early when the object's flag is set (one of the terms of
+-- an @||@ guard tests the flag itself), and every later way out must set the
+-- flag to @true@ before returning, or else fall through to pass the object to
+-- its final call. The flag is only ever set to @true@, and only in @drop@.
+-- Neither the flag's struct nor the count's struct, nor a struct holding
+-- either by value, is ever written whole (assigned, or written as bytes by a
+-- call), which would reset either. Under these conditions
+-- the count equals live objects, assuming each released object belongs to the
+-- same holder (left to lifetime checking).
 countedFields :: [Function] -> [Counted]
 countedFields fns =
     [ Counted k (fnName up) (fnName down) at (Map.findWithDefault "" k structs)
@@ -1842,10 +1877,11 @@ countedFields fns =
     , fnDirect up, fnDirect down
     , made k up
     , Just (flag, at) <- [dropped k down]
-    , and [ fnName fn == fnName down && isTrue rhs | (fn, lhs, rhs) <- stores, fieldKey (fnCtx fn) (unParen lhs) == Just flag ]
+    , and [ fnName fn == fnName down && op == C.AopEq && isTrue rhs | (fn, lhs, op, rhs) <- stores, fieldKey (fnCtx fn) (unParen lhs) == Just flag ]
+    , Set.notMember (fst k) wholes, Set.notMember (fst flag) wholes
     ]
   where
-    -- Struct type of the counted objects, taken from the creator's return type.
+    -- Struct type for the counted objects from the creator return type.
     structs = Map.fromList
         [ (k, ctName t)
         | fn <- fns
@@ -1861,8 +1897,30 @@ countedFields fns =
         , o `elem` [C.UopIncr, C.UopDecr, C.UopAddress]
         , Just k <- [fieldKey (fnCtx fn) (unParen x)]
         ]
-    stores = [ (fn, lhs, rhs) | fn <- fns, Fix (AssignExpr lhs _ rhs) <- subnodes (fnDefn fn) ]
-    stored = Set.fromList [ k | (fn, lhs, _) <- stores, Just k <- [fieldKey (fnCtx fn) (unParen lhs)] ]
+    stores = [ (fn, lhs, op, rhs) | fn <- fns, Fix (AssignExpr lhs op rhs) <- subnodes (fnDefn fn) ]
+    stored = Set.fromList [ k | (fn, lhs, _, _) <- stores, Just k <- [fieldKey (fnCtx fn) (unParen lhs)] ]
+    -- Get the structs a write can reset whole. A struct assignment does it,
+    -- and so do bytes ('rawStructs') and a library function writing through a
+    -- pointer to one. Zeros count: they reset a count. A struct inside one of
+    -- these is reset too.
+    wholes = case fns of
+        fn : _ -> structsWithin (fcEnv (fnCtx fn))
+            (Set.fromList (assigned ++ written) <> rawStructs (fcSummaries (fnCtx fn)))
+        []     -> Set.empty
+    assigned = [ ctName t | (fn, lhs, _, _) <- stores, Just t <- [structValue fn lhs] ]
+    written =
+        [ ctName t
+        | fn <- fns
+        , Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) <- subnodes (fnDefn fn)
+        , Just ks <- [Platform.bytesWrittenThrough f]
+        , (j, arg) <- zip [0 ..] args, j `elem` ks
+        , Just p <- [exprType (fnCtx fn) (uncast arg)]
+        , let t = resolveType (fcEnv (fnCtx fn)) p
+        , (ctPointers t == 1 && null (ctDims t)) || (ctPointers t == 0 && not (null (ctDims t)))
+        ]
+    structValue fn e = do
+        t <- resolveType (fcEnv (fnCtx fn)) <$> exprType (fnCtx fn) (unParen e)
+        if ctPointers t == 0 && null (ctDims t) && Map.member (ctName t) (envStructs (fcEnv (fnCtx fn))) then Just t else Nothing
     isTrue e = case unFix (unParen e) of
         LiteralExpr C.Bool (L _ _ "true") -> True
         _                                 -> False
@@ -1877,7 +1935,27 @@ countedFields fns =
             Set.notMember v (assignedVars (fnDefn fn))
             && [ () | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v') _)) (Just e)) <- before, v' == v, allocates fn e ] == [()]
             && and [ isNullptr e | Fix (Return (Just e)) <- concatMap subnodes before ]
+            && any (guardsCount k fn) before
         _ -> False
+    -- Match @if (h->count >= N) { return nullptr; }@ (or @>@ or mirrored @<=@
+    -- and @<@) to stop the increment from wrapping round.
+    guardsCount k fn = \case
+        Fix (IfStmt cond (Fix (CompoundStmt [Fix (Return (Just e))])) Nothing) | isNullptr e ->
+            case unFix (unParen cond) of
+                BinaryExpr a op b
+                    | op `elem` [C.BopGe, C.BopGt], isCount a -> fits (op == C.BopGt) b
+                    | op `elem` [C.BopLe, C.BopLt], isCount b -> fits (op == C.BopLt) a
+                _ -> False
+        _ -> False
+      where
+        env = fcEnv (fnCtx fn)
+        isCount x = fieldKey (fnCtx fn) (unParen x) == Just k
+        -- Check the bound fits the type of the count. After the test, the
+        -- count is at most the bound, or one more with @>@.
+        fits strict n = case (rHigh (envConstRange env n), top) of
+            (Just bound, Just most) -> bound + (if strict then 1 else 0) <= most
+            _                       -> False
+        top = Map.lookup (fst k) (envStructs env) >>= Map.lookup (snd k) >>= integerType env >>= rHigh . itHolds
     allocates fn e = case unFix (stripped e) of
         FunctionCall (Fix (VarExpr (L _ _ f))) _ -> Map.member f (envAllocSizes (fcEnv (fnCtx fn)))
         _                                        -> False
@@ -1887,17 +1965,28 @@ countedFields fns =
         (before, _ : after@(_ : _)) -> listToMaybe
             [ (flag, at)
             | Fix (IfStmt cond (Fix (CompoundStmt [Fix (Return Nothing)])) Nothing) <- before
-            , e@(Fix (PointerAccess (Fix (VarExpr (L _ _ t))) _)) <- subnodes cond
+            , e@(Fix (PointerAccess (Fix (VarExpr (L _ _ t))) _)) <- disjuncts cond
             , t `elem` fnArgs fn, Set.notMember t (assignedVars (fnDefn fn))
             , Just flag <- [fieldKey (fnCtx fn) e]
-            , or [ fieldKey (fnCtx fn) (unParen lhs) == Just flag && isTrue rhs && returns (last block)
-                 | Fix (IfStmt _ (Fix (CompoundStmt block@(_ : _))) Nothing) <- after
-                 , Fix (ExprStmt (Fix (AssignExpr lhs C.AopEq rhs))) <- block ]
+            , let flagged = [ block | Fix (IfStmt _ (Fix (CompoundStmt block@(_ : _))) Nothing) <- after, setsFlag flag block ]
+            , not (null flagged)
+            , length [ () | Fix Return{} <- concatMap subnodes after ] == length flagged
             , Fix (ExprStmt (Fix (FunctionCall _ args))) <- [last after]
             , t `elem` [ a | Fix (VarExpr (L _ _ a)) <- map stripped args ]
             , (at, t') <- zip [0 ..] (fnArgs fn), t' == t
             ]
         _ -> Nothing
+      where
+        -- A block that sets the flag and returns without any other exit.
+        setsFlag flag block =
+            returns (last block)
+            && length [ () | Fix Return{} <- concatMap subnodes block ] == 1
+            && or [ fieldKey (fnCtx fn) (unParen lhs) == Just flag && isTrue rhs
+                  | Fix (ExprStmt (Fix (AssignExpr lhs C.AopEq rhs))) <- block ]
+    -- The terms of an @||@ chain, each with parentheses removed.
+    disjuncts e = case unFix (unParen e) of
+        BinaryExpr a C.BopOr b -> disjuncts a ++ disjuncts b
+        _                      -> [unParen e]
     returns = \case
         Fix (Return _) -> True
         _              -> False
@@ -2008,8 +2097,8 @@ roomFor env e = case unFix (unParen e) of
             BinaryExpr m C.BopMinus (Fix (LiteralExpr C.Int (L _ _ "1"))) -> (ctName st, f, m, 0)
             _                                                              -> (ctName st, f, n, 1)
 
--- | Whether an AST node assigns, increments, decrements, or takes the address
--- of @v@.
+-- | Return True if an AST node assigns, increments, decrements or addresses
+-- @v@.
 changesVar :: Text -> NodeF (Lexeme Text) (C.Node (Lexeme Text)) -> Bool
 changesVar v = \case
     AssignExpr (Fix (VarExpr (L _ _ v'))) _ _ -> v' == v
@@ -2037,7 +2126,7 @@ transferOne ctx spared facts stmt@(Fix node) = case node of
             Nothing -> forgetVar name facts'
     VarDeclStmt d mInit -> case declType (fcEnv ctx) d of
         -- Preserve paths through a parameter copy ('fcParamCopies') instead of
-        -- forgetting them as fresh.
+        -- resetting them.
         Just (name, ty) -> roomy name mInit (zeroed (sized d name mInit (declare ctx name ty mInit ((if name `elem` fcParamCopies ctx then id else fresh name mInit) (forgetVar name changed)))))
         Nothing         -> changed
     _ -> changed
@@ -2055,13 +2144,7 @@ transferOne ctx spared facts stmt@(Fix node) = case node of
     calls = callsIn exprs
     effectsOf (f, args) = callEffects (fcSummaries ctx) (fcTypes ctx) (reachedVar ctx) (const Nothing) f args
     effects = foldMap effectsOf calls
-    -- Local arrays passed to a call with unknown effects may be modified.
-    ownGiven = [ v | call@(_, args) <- calls, anything (effectsOf call), a <- args, Just v <- [ownArrayIn (fcEnv ctx) (fcTypes ctx) (reachedVar ctx) a] ]
-    anything = \case
-        Anything      -> True
-        AnythingBut _ -> True
-        Only _        -> False
-    called = forgetTyped ctx (unspared (writtenThrough ctx calls)) (forgetPaths ctx (unspared (changedBy ctx effects ++ concatMap (pathsWith ctx) ownGiven)) marked)
+    called = forgetTyped ctx (unspared (writtenThrough ctx calls)) (forgetPaths ctx (unspared (changedBy ctx effects)) marked)
     unspared = filter (`notElem` spared)
     marked = foldl' (\fs n -> setRange (sparedMark n) (exactly 1) fs) snapshotted spared
     -- Snapshot pre-call values of places in 'envMadeChanges' or @inOut@.
@@ -2091,7 +2174,7 @@ transferOne ctx spared facts stmt@(Fix node) = case node of
             placeName ctx p { pathSteps = pathSteps p ++ [Field field] }
         _ -> argPlace ctx args (ParamPlace k [Deref, Field field])
     givenNoMore fs = foldl' (flip addIneq) fs (concat [ [linVar (beforeVar n) `linMinus` linVar n, linVar n] | n <- inOut ])
-    -- Apply postcondition ranges ('envLeaves') and bounds ('envLeavesSums').
+    -- Apply postcondition 'envLeaves' ranges and 'envLeavesSums' bounds.
     leftBy fs = case statementCall of
         Just (fe, f, args) ->
             let ranged = foldl' (leaveAt args) fs (Map.toList (Map.findWithDefault Map.empty f (envLeaves (fcEnv ctx))))
@@ -2109,7 +2192,7 @@ transferOne ctx spared facts stmt@(Fix node) = case node of
         AssignExpr _ C.AopEq x                         -> callOf x
         FunctionCall fe@(Fix (VarExpr (L _ _ f))) args -> Just (fe, f, args)
         _                                              -> Nothing
-    -- Instantiate a postcondition linear inequality in the caller's terms.
+    -- Instantiate a postcondition linear inequality in caller terms.
     leftSum fe f args fs (g, b) = fromMaybe fs $ do
         sig <- Map.lookup f (envFunctions (fcEnv ctx))
         l <- madeSum ctx fe sig args fs g
@@ -2174,10 +2257,10 @@ transferOne ctx spared facts stmt@(Fix node) = case node of
         , Deref `notElem` rest
         , isJust (piType info >>= integerType (fcEnv ctx))
         ]
-    -- Record a symbolic array size when its dimension is a non-constant linear
-    -- expression (e.g. involving symbolic @sizeof@), or a per-declaration
-    -- origin and exact length for an initialized 1D array so same-named arrays
-    -- in distinct blocks keep their own lengths and 'fcSentinels' entries.
+    -- Record a symbolic array size for a non-constant linear dimension (e.g.
+    -- with symbolic @sizeof@). For an initialised 1D array, record a
+    -- per-declaration origin and exact length so same-named arrays in distinct
+    -- blocks retain separate lengths and 'fcSentinels' entries.
     sized (Fix (VarDecl _ _ (Fix (DeclSpecArray _ (Just dim)) : _))) name _ fs
         | Just l <- formOf ctx fs dim, not (Map.null (linVars l)) = setNewPointer name (arrayOrigin name) (Size l) fs
     sized d@(Fix (VarDecl _ _ [Fix (DeclSpecArray _ mDim)])) name (Just (Fix (InitialiserList xs))) fs
@@ -2187,7 +2270,7 @@ transferOne ctx spared facts stmt@(Fix node) = case node of
             Nothing -> Just (elements (toInteger (length xs)))
             Just dim -> case rangeOf ctx noFacts dim of
                 Range (Just lo) (Just hi) | lo == hi -> Just (elements lo)
-                _ -> Nothing
+                _                                    -> Nothing
         = setNewPointer name origin sz fs
     sized _ _ _ fs = fs
     -- Reset paths rooted at a newly declared variable. Trust buffer/length
@@ -2241,9 +2324,8 @@ lengthSize ctx facts e = case formOf ctx facts e of
     Just l  -> Just (Size l)
     Nothing -> elements <$> rLow (rangeOf ctx facts e)
 
--- | Invalidate tracked paths whose address is taken in a statement, using
--- callee effect summaries when a struct variable's address is only passed to
--- calls with known footprints.
+-- | Invalidate paths addressed in a statement. Use callee effect summaries when
+-- a struct address only passes to calls with known footprints.
 addressTaken :: FunctionCtx Text -> [Text] -> [(Call, Effects)] -> [C.Node (Lexeme Text)] -> Facts -> Facts
 addressTaken ctx spared calls exprs facts = foldl' forget facts
     [ p | Fix (UnaryExpr C.UopAddress x) <- exprs, Just p <- [canonical ctx <$> pathOf x], maybe True (`notElem` spared) (placeName ctx p) ]
@@ -2256,9 +2338,9 @@ addressTaken ctx spared calls exprs facts = foldl' forget facts
         Just v -> forgetPlaces [v] (forgetPaths ctx [ n | n <- partsOf p, n /= v ] fs)
         Nothing -> forgetPaths ctx (partsOf p) fs
     partsOf p = [ n | (n, q) <- Map.findWithDefault [] (pathRoot p) (ixByRoot (fcIndex ctx)), q `isPartOf` p ]
-    -- Return the call effects if a struct variable's address is taken solely
-    -- as arguments to calls with precise ('Only') effect summaries, so only
-    -- fields those calls may write are invalidated.
+    -- Return call effects when a struct address only passes to calls with
+    -- precise ('Only') summaries. We then invalidate only fields those calls
+    -- may write.
     givenTo p = do
         guard (null (pathSteps p))
         t <- resolveType (fcEnv ctx) <$> Map.lookup (pathRoot p) (fcTypes ctx)
@@ -2294,7 +2376,7 @@ outTarget ctx arg = case unFix arg of
     UnaryExpr C.UopAddress x -> placeOf ctx x
     _                        -> pathOf arg >>= \p -> placeName ctx p { pathSteps = pathSteps p ++ [Deref] }
 
--- | Set an integer variable's range to the full range of its C type.
+-- | Reset an integer variable to the full C type range.
 typeRanged :: FunctionCtx Text -> Text -> Facts -> Facts
 typeRanged ctx v facts = case Map.lookup v (fcTypes ctx) >>= integerType (fcEnv ctx) of
     Just t  -> setRange v (itCanHold t) facts
@@ -2408,12 +2490,11 @@ madeTerm ctx untouched sig args fs (ParamPlace k steps, n) = do
 elementVar :: Text -> Text
 elementVar a = a <> "[*]"
 
--- | Find non-escaped 1D local integer arrays whose elements are only read or
--- assigned with @=@ (never address-taken, incremented/decremented, or
--- compound-assigned) and have no cyclic element-to-element data dependency
--- (which would require widening to converge). Uninitialized arrays and VLAs
--- start with no summary range until the first store (assuming reads follow
--- writes).
+-- | Find non-escaped 1D local integer arrays that only read or assign elements
+-- with @=@ (never address-taken, incremented/decremented or compound-assigned)
+-- without cyclic element-to-element dependencies (avoiding widening).
+-- Uninitialised arrays and VLAs start without a summary range until the first
+-- store (reads follow writes).
 elementsIn :: Env -> Set.Set Text -> C.Node (Lexeme Text) -> Set.Set Text
 elementsIn env escaped body = Set.filter (\a -> Set.notMember a (reach (Set.toList (deps a)) Set.empty)) candidates
   where
@@ -2455,7 +2536,7 @@ elementsGiven ctx before stmt after
             setRange (elementVar a) (foldl' hull (exactly 0) (map (given a) es)) after
         _ -> foldl' store after
             [ (a, given a rhs)
-            | Fix (AssignExpr (Fix (ArrayAccess (Fix (VarExpr (L _ _ a))) _)) C.AopEq rhs) <- concatMap subnodes (statementExprs stmt)
+            | Fix (AssignExpr (Fix (ArrayAccess (Fix (VarExpr (L _ _ a))) _)) C.AopEq rhs) <- statementExprs stmt
             , Set.member a (fcElements ctx) ]
   where
     -- First store sets the summary range; subsequent stores hull into it.
@@ -2539,8 +2620,8 @@ newOrigin p e = p <> "#" <> maybe "" (\(C.AlexPn o _ _) -> T.pack (show o)) (get
 -- upper/lower bounds ('upperForms') otherwise.
 setInt :: FunctionCtx Text -> Text -> CType -> C.Node (Lexeme Text) -> Facts -> Facts
 setInt ctx v ty e facts = case unParen e of
-    -- Inlined call whose body is a pure ternary: combine the call's direct
-    -- summary facts with per-branch relational bounds from 'fromSides'.
+    -- For an inlined pure-ternary call, combine direct summary facts with
+    -- per-branch relational bounds from 'fromSides'.
     e' | Just (Fix (TernaryExpr c a b)) <- unParen <$> inlinedCall ctx e', all changesNothing [c, a, b] ->
         fromSides v (related [c, a, b]) (setInt ctx v ty a (narrow ctx True c facts)) (setInt ctx v ty b (narrow ctx False c facts)) plain
     -- Pure ternary with no single linear form: evaluate both branches and join.
@@ -2550,9 +2631,9 @@ setInt ctx v ty e facts = case unParen e of
   where
     plain = strung (named (countedBuffers ctx v ty e (returned (unlessNone ctx v ty e facts (givenNone ctx v ty e facts (setIntValue ctx v ty e facts))))))
     -- For @v = strlen(p) + c@, @p@ must have at least @strlen(p) + 1@ elements
-    -- remaining (including the NUL terminator), so @size(p) >= v + 1 - c@.
-    -- Only applied when @p@'s size uses its own unknown size symbol (concrete
-    -- or external sizes are lower bounds, and the string could be longer).
+    -- remaining (including NUL). This gives @size(p) >= v + 1 - c@. Apply this
+    -- only when @p@ uses an unknown size symbol. Concrete or external sizes are
+    -- lower bounds and the string could be longer.
     strung fs = case (stringLength (unParen e), fs) of
         (Just (s@(Fix (VarExpr (L _ _ p))), c), Facts{})
             | Just t <- Map.lookup p (fcTypes ctx)
@@ -2582,7 +2663,7 @@ setInt ctx v ty e facts = case unParen e of
             , Just lb <- formOf ctx facts b
             , not (linMentions v la || linMentions v lb) ->
                 let d = la `linMinus` lb
-                    -- Linear form that is >= 0 iff comparison @k@ holds.
+                    -- Linear form >= 0 iff comparison @k@ is true.
                     holdsWhere k = case k of
                         CLt -> linConstant (-1) `linMinus` d
                         CLe -> linScale (-1) d
@@ -2703,14 +2784,14 @@ countedBuffers ctx v ty e facts = case unParen e of
         | isPairMember ctx name = fs
         | otherwise             = setNewPointer name (newOrigin name e) (Size (linVar v)) fs
 
--- | Caller-side tracked places whose buffers receive at least the call's return
--- value in elements ('envCounted'), when every possible callee's return type
--- satisfies @right@.
+-- | Return caller-side places receiving at least the return value in buffer
+-- elements ('envCounted'), when every possible callee return type satisfies
+-- @right@.
 countedBy :: FunctionCtx Text -> (Maybe IntType -> Bool) -> C.Node (Lexeme Text) -> [C.Node (Lexeme Text)] -> [Text]
 countedBy ctx right fe args = mapMaybe (argPlace ctx args) (countedPlaces ctx right fe)
 
--- | Parameter places in 'envCounted' common to every possible callee whose
--- return type satisfies @right@.
+-- | Parameter places in 'envCounted' common to all callees with return types
+-- satisfying @right@.
 countedPlaces :: FunctionCtx Text -> (Maybe IntType -> Bool) -> C.Node (Lexeme Text) -> [ParamPlace]
 countedPlaces ctx right fe = case calleesOf ctx fe of
     gs@(_ : _)
@@ -2728,8 +2809,8 @@ calleesOf ctx fe = case fe of
     Fix (VarExpr (L _ _ name)) | not (Map.member name (fcTypes ctx)) -> [name]
     _ -> maybe [] (targetsOf (fcSummaries ctx) . ctName . resolveType (fcEnv ctx)) (exprType ctx fe)
 
--- | Post-call linear upper bounds from 'envAtMostPlaces' for a call (or
--- ternary of calls), paired with the callee's integer return type.
+-- | Return post-call linear upper bounds from 'envAtMostPlaces' for a call or
+-- ternary of calls with the integer return type.
 placesReturnedAtMost :: FunctionCtx Text -> C.Node (Lexeme Text) -> [(Lin, Maybe IntType)]
 placesReturnedAtMost ctx (Fix e) = case e of
     ParenExpr x -> placesReturnedAtMost ctx x
@@ -2749,9 +2830,9 @@ placesReturnedAtMost ctx (Fix e) = case e of
     env = fcEnv ctx
 
 -- | Track a 0/1 sentinel indicator ('noneVar') for an unsigned variable in
--- 'fcCompared' whose type maximum @k@ represents "none": sets @z = 1@ when
--- assigned @k@, @z = 0@ when assigned @< k@ (if already tracked), and @[0, 1]@
--- otherwise, linked by @k*z <= v <= k - 1 + z@.
+-- 'fcCompared' where type maximum @k@ means "none". Set @z = 1@ when assigned
+-- @k@, @z = 0@ when assigned @< k@ (if already tracked) and @[0, 1]@ otherwise.
+-- Link them with @k*z <= v <= k - 1 + z@.
 givenNone :: FunctionCtx Text -> Text -> CType -> C.Node (Lexeme Text) -> Facts -> Facts -> Facts
 givenNone ctx v ty e before after = case integerType (fcEnv ctx) ty of
     Just t | Set.member v (fcCompared ctx), not (itSigned t), Just k <- rHigh (itHolds t) ->
@@ -2843,22 +2924,33 @@ setIntValue ctx v ty e facts =
                   ++ [ linVar v `linMinus` l | l <- ivAtLeast iv, not (linMentions v l) ])
 
 -- | Apply all assignments, increments, and decrements in a statement in
--- evaluation order.
+-- evaluation order, handling short-circuiting @&&@/@||@ and @?:@ path-
+-- sensitively and skipping unevaluated @sizeof@ operands.
 assignments :: FunctionCtx Text -> Facts -> C.Node (Lexeme Text) -> Facts
-assignments ctx facts0 stmt = foldl' apply facts0 (collect stmt)
+assignments ctx = go
   where
-    collect (Fix node) = case node of
-        AssignExpr lhs op rhs -> collect rhs ++ [Left (lhs, op, rhs)]
-        UnaryExpr C.UopIncr x -> collect x ++ [Right (x, 1)]
-        UnaryExpr C.UopDecr x -> collect x ++ [Right (x, -1)]
-        -- Nested statements have their own CFG nodes.
-        IfStmt c _ _          -> collect c
-        WhileStmt c _         -> collect c
-        DoWhileStmt _ c       -> collect c
-        ForStmt i _ _ _       -> collect i
-        SwitchStmt c _        -> collect c
-        CompoundStmt _        -> []
-        _                     -> concatMap collect (toList node)
+    go Unreached _ = Unreached
+    go fs e = stepEval fs (go fs)
+        (\truth a b ->
+            let fa = go fs a
+            in if hasSideAssign b
+               then joinFacts (sizeHints ctx) (narrow ctx (not truth) a fa) (go (narrow ctx truth a fa) b)
+               else fa)
+        (\c a b ->
+            let fc = go fs c
+            in if hasSideAssign a || hasSideAssign b
+               then joinFacts (sizeHints ctx) (go (narrow ctx True c fc) a) (go (narrow ctx False c fc) b)
+               else fc)
+        (\(Fix node) -> case node of
+            AssignExpr lhs op rhs -> apply (go fs rhs) (Left (lhs, op, rhs))
+            UnaryExpr C.UopIncr x -> apply (go fs x) (Right (x, 1))
+            UnaryExpr C.UopDecr x -> apply (go fs x) (Right (x, -1))
+            _                     -> foldl' go fs node)
+        e
+    hasSideAssign = anyEvaluated $ \case
+        Fix AssignExpr{}                                    -> True
+        Fix (UnaryExpr o _) | o `elem` [C.UopIncr, C.UopDecr] -> True
+        _                                                   -> False
     typeOfVar = typeOfPlace ctx
     apply before = \case
         Left (lhs, op, rhs) -> case placeOf ctx lhs of
@@ -2997,6 +3089,11 @@ undefinedIn t other = itSigned t && promote t == t && maybe False (\o -> commonT
 narrow :: FunctionCtx Text -> Bool -> C.Node (Lexeme Text) -> Facts -> Facts
 narrow _ _ _ Unreached   = Unreached
 narrow ctx truth e facts
+    -- Fold constant boolean and integer conditions directly.
+    | Fix (LiteralExpr C.Bool (L _ _ "true")) <- unParen e = if truth then facts else Unreached
+    | Fix (LiteralExpr C.Bool (L _ _ "false")) <- unParen e = if truth then Unreached else facts
+    | Fix (LiteralExpr C.Int (L _ _ n)) <- unParen e, Just k <- parseIntLiteral n =
+        if (k /= 0) == truth then facts else Unreached
     -- Fold comparisons of compile-time constants directly.
     | Fix (BinaryExpr a op b) <- unParen e
     , Just cmp <- comparison op
@@ -3114,10 +3211,10 @@ settled ctx truth cond facts = case checkedCall ctx cond of
   where
     spared = [ n | n <- keptPlaces ctx cond, Map.member (sparedMark n) (fInts facts) ]
 
--- | When a branch condition establishes that a call succeeded, apply its
--- success postconditions in the caller's terms (for unmodified arguments):
--- allocated buffer sizes ('envMadeSizes'), pointer stores ('envMadeStores'),
--- linear invariants ('envMadeSums'), and deltas ('envMadeChanges').
+-- | When a branch confirms a call succeeded, apply success postconditions in
+-- caller terms for unmodified arguments: allocated sizes ('envMadeSizes'),
+-- pointer stores ('envMadeStores'), linear invariants ('envMadeSums') and
+-- deltas ('envMadeChanges').
 madeBy :: FunctionCtx Text -> Bool -> C.Node (Lexeme Text) -> Facts -> Facts
 madeBy _ _ _ Unreached = Unreached
 madeBy ctx truth (Fix node) facts = case node of
@@ -3169,8 +3266,8 @@ madeBy ctx truth (Fix node) facts = case node of
                 , Just b' <- [low (Lin g 0)]
                 , b' > b ]
         Unreached -> Unreached
-    -- Bound a place's change relative to its pre-call snapshot ('beforeVar')
-    -- plus a linear combination of integer arguments.
+    -- Bound place changes relative to the pre-call snapshot ('beforeVar') plus
+    -- a linear combination of integer arguments.
     changedTo untouched sig args fs (pl, lin, lo, hi) = fromMaybe fs $ do
         name <- argPlace ctx args pl
         terms <- traverse (\(v, n) -> do
@@ -3241,9 +3338,9 @@ narrowed ctx truth (Fix node) facts = case node of
     BinaryExpr a op b
         | op `elem` [C.BopEq, C.BopNe], isNullptr b -> nullAs (truth == (op == C.BopEq)) a
         | op `elem` [C.BopEq, C.BopNe], isNullptr a -> nullAs (truth == (op == C.BopEq)) b
-    -- Integer comparison in the operands' common type: valid when conversion
-    -- preserves both values, or for @==@ when the operands' range span is less
-    -- than @2^bits@ of the common type.
+    -- Compare integers in the common type. This is valid if conversion
+    -- preserves both values or, for @==@, if the operand range span is below
+    -- @2^bits@ of the common type.
     BinaryExpr a op b
         | Just op' <- comparison op
         , let op'' = if truth then op' else negateCmp op'
@@ -3272,8 +3369,8 @@ narrowed ctx truth (Fix node) facts = case node of
   where
     nullAs isNull p = sentinel isNull p (marked isNull p (lengthless isNull p))
     -- If @*q != nullptr@ (or @q[i] != nullptr@) for a pointer into a
-    -- sentinel-terminated @const@ local array whose element @k@ is literal
-    -- @nullptr@, the accessed offset cannot equal @k@.
+    -- sentinel-terminated @const@ local array with literal @nullptr@ at element
+    -- @k@, the accessed offset cannot equal @k@.
     sentinel isNull p fs
         | not isNull
         , Just (o, off) <- indexed p
@@ -3297,8 +3394,8 @@ narrowed ctx truth (Fix node) facts = case node of
                 related = nub [ w | g <- Map.keys ineqs, Map.member z g, w <- Map.keys g, w /= z ]
             in foldl' (\acc w -> setRange w (intersectRange (Map.findWithDefault unknownRange w (fInts acc)) (rangeOfLin acc (linVar w))) acc) fs' related
         _ -> fs
-    -- If a parameter or paired buffer still at offset 0 of its original origin
-    -- is null, its paired length must be 0. Allocations use a different origin
+    -- If a parameter or paired buffer at offset 0 of the original origin is
+    -- null, the paired length must be 0. Allocations use a distinct origin,
     -- because a failed allocation says nothing about the requested size.
     lengthless isNull p
         | isNull
@@ -3402,8 +3499,8 @@ data Failure = Failure
     , flKind        :: FailureKind
     , flKnown       :: Maybe Integer
     , flRequirement :: Maybe (Text, Integer)
-      -- ^ Variable whose lower bound the check depends on, paired with the
-      -- minimum value required for that variable.
+      -- ^ Return the variable constraining the check and the minimum value
+      -- required for that variable.
     , flDeficit     :: Maybe (Lin, Lin)
       -- ^ @(availableSize, requiredSize)@ as linear expressions, used to infer
       -- buffer requirements on caller-supplied parameters ('sizeName').
@@ -3439,7 +3536,7 @@ data FailureKind
       -- ^ Paired buffer may be shorter than its length field (with optional
       -- upper bound on length) ('BufferShorterThanLength').
     | CountOverCapacity Text Text
-      -- ^ Count field may exceed its paired capacity field
+      -- ^ Count field may exceed the paired capacity field
       -- ('CountAboveCapacity').
     | AssertFails Text
       -- ^ Assertion condition cannot be proved ('AssertMayFail').
@@ -3453,11 +3550,11 @@ data FailureKind
       -- ^ Unsigned expression @what@ converted to signed type @ty@ may exceed
       -- @ty@'s maximum ('TooBigForSigned').
     | OutOfBounds Text Text Range
-      -- ^ Index @ix@ into @arr@ with range @r@ may be out of bounds
+      -- ^ Index @ix@ into @arr@ (range @r@) may exceed bounds
       -- ('IndexOutOfBounds').
     | MovedPast Text Text Range
-      -- ^ Pointer @ptr@ advanced by @by@ (range @r@) may move past the end of
-      -- its buffer ('PointerPastEnd').
+      -- ^ Pointer @ptr@ advanced by @by@ (range @r@) may pass the buffer end
+      -- ('PointerPastEnd').
     | Overflows (Maybe Integer) (Maybe Integer) Integer Integer
       -- ^ Signed arithmetic result @[lo, hi]@ may overflow type bounds
       -- @[least, most]@ ('SignedOverflow').
@@ -3468,8 +3565,8 @@ data FailureKind
       -- ^ Lookup table @t@ (indexing buffer @b@) escapes to untracked context
       -- @f@ ('HeldNotFollowed').
     | HeldShrinks Text Text Text
-      -- ^ Length @l@ of buffer @b@ may shrink while lookup table @t@ still
-      -- holds indices into it ('HeldBufferShrinks').
+      -- ^ Buffer @b@ length @l@ may shrink while lookup table @t@ still stores
+      -- indices into @b@ ('HeldBufferShrinks').
 
 failureError :: FilePath -> Failure -> ErrorInfo p
 failureError file fl =
@@ -3683,7 +3780,7 @@ heldGiven ctx stmt facts = case binding of
 -- buffers must not shrink while the table is non-empty.
 heldFailures :: FunctionCtx Text -> Facts -> C.Node (Lexeme Text) -> [Failure]
 heldFailures ctx facts stmt =
-    concat [ puts fs fe args | (fs, (fe, args)) <- callsWithFacts ctx facts stmt ]
+    concat [ puts fs fe args | (fs, _, Fix (FunctionCall fe args)) <- evaluated ]
     ++ [ failure (getLexeme e) (HeldUnfollowed "" (showNodePlain x) (buffer x hi))
        | (_, _, e@(Fix (UnaryExpr C.UopAddress x))) <- evaluated
        , e `notElem` given
@@ -3738,48 +3835,79 @@ heldFailures ctx facts stmt =
             _ -> [ failure (getLexeme fe) (HeldUnfollowed (showNodePlain fe) (showNodePlain x) (buffer x hi)) ]
         ]
 
+-- | Dispatch a statement or expression according to C's evaluation rules:
+-- unevaluated contexts ('SizeofExpr', nested 'CompoundStmt'), statement
+-- header expressions, short-circuiting @&&@ ('True') / @||@ ('False') and
+-- @?:@, or plain unconditional evaluation of the node.
+stepEval
+    :: a
+    -> (C.Node (Lexeme Text) -> a)
+    -> (Bool -> C.Node (Lexeme Text) -> C.Node (Lexeme Text) -> a)
+    -> (C.Node (Lexeme Text) -> C.Node (Lexeme Text) -> C.Node (Lexeme Text) -> a)
+    -> (C.Node (Lexeme Text) -> a)
+    -> C.Node (Lexeme Text)
+    -> a
+{-# INLINE stepEval #-}
+stepEval onSkip onOnly onShort onBranch onPlain e@(Fix node) = case node of
+    SizeofExpr _            -> onSkip
+    CompoundStmt _          -> onSkip
+    IfStmt c _ _            -> onOnly c
+    WhileStmt c _           -> onOnly c
+    DoWhileStmt _ c         -> onOnly c
+    ForStmt i _ _ _         -> onOnly i
+    SwitchStmt c _          -> onOnly c
+    BinaryExpr a C.BopAnd b -> onShort True a b
+    BinaryExpr a C.BopOr b  -> onShort False a b
+    TernaryExpr c a b       -> onBranch c a b
+    _                       -> onPlain e
+
+-- | Test whether any evaluated subexpression satisfies @p@ (skipping
+-- unevaluated @sizeof@ operands and nested statements).
+anyEvaluated :: (C.Node (Lexeme Text) -> Bool) -> C.Node (Lexeme Text) -> Bool
+{-# INLINE anyEvaluated #-}
+anyEvaluated p = go
+  where
+    go = stepEval False go (\_ a b -> go a || go b) (\c a b -> go c || go a || go b)
+        (\e@(Fix n) -> p e || any go n)
+
+-- | Walk all evaluated subexpressions of a statement or expression, pairing
+-- each node with 'True' when evaluated unconditionally and 'False' when
+-- guarded by @&&@, @||@, or @?:@.
+evaluatedExprs :: C.Node (Lexeme Text) -> [(Bool, C.Node (Lexeme Text))]
+evaluatedExprs e0 = go True e0 []
+  where
+    go always = stepEval id (go always) (\_ a b -> go always a . go False b) (\c a b -> go always c . go False a . go False b)
+        (\e@(Fix n) rest -> (always, e) : foldr (go always) rest n)
+
+-- | Walk evaluated subexpressions of a statement with path-sensitive 'Facts'
+-- narrowed across @&&@, @||@, and @?:@, tracking address-of context (@&@)
+-- and prepending @f addr facts expr@ at each node.
+walkEvalFacts :: FunctionCtx Text -> (Bool -> Facts -> C.Node (Lexeme Text) -> [a] -> [a]) -> Facts -> C.Node (Lexeme Text) -> [a]
+{-# INLINE walkEvalFacts #-}
+walkEvalFacts ctx f facts0 e0 = go False facts0 e0 []
+  where
+    go _ Unreached _ rest = rest
+    go addr facts e rest = stepEval rest (\c -> go False facts c rest)
+        (\truth a b -> f addr facts e (go False facts a (go False (narrow ctx truth a facts) b rest)))
+        (\c a b -> f addr facts e (go False facts c (go addr (narrow ctx True c facts) a (go addr (narrow ctx False c facts) b rest))))
+        (\(Fix node) -> f addr facts e $ case node of
+            UnaryExpr C.UopAddress x -> go True facts x rest
+            ParenExpr x              -> go addr facts x rest
+            _                        -> foldr (go False facts) rest node)
+        e
+
 -- | Function calls in a statement paired with path-sensitive 'Facts' refined
 -- across @&&@, @||@, and @?:@.
 callsWithFacts :: FunctionCtx Text -> Facts -> C.Node (Lexeme Text) -> [(Facts, Call)]
-callsWithFacts ctx = go
-  where
-    go Unreached _ = []
-    go facts (Fix node) = case node of
-        IfStmt c _ _              -> go facts c
-        WhileStmt c _             -> go facts c
-        DoWhileStmt _ c           -> go facts c
-        ForStmt i _ _ _           -> go facts i
-        SwitchStmt c _            -> go facts c
-        CompoundStmt _            -> []
-        TernaryExpr c a b         -> go facts c ++ go (narrow ctx True c facts) a ++ go (narrow ctx False c facts) b
-        BinaryExpr a C.BopAnd b   -> go facts a ++ go (narrow ctx True a facts) b
-        BinaryExpr a C.BopOr b    -> go facts a ++ go (narrow ctx False a facts) b
-        FunctionCall f args       -> (facts, (f, args)) : concatMap (go facts) (f : args)
-        _                         -> concatMap (go facts) (toList node)
+callsWithFacts ctx = walkEvalFacts ctx $ \_ fs e rest -> case unFix e of
+    FunctionCall f args -> (fs, (f, args)) : rest
+    _                   -> rest
 
 -- | Evaluated subexpressions of a statement (skipping unevaluated @sizeof@
 -- operands), paired with path-sensitive 'Facts' and a flag indicating
 -- address-of context (under @&@, where one-past-the-end indexing is valid).
 evaluatedWithFacts :: FunctionCtx Text -> Facts -> C.Node (Lexeme Text) -> [(Facts, Bool, C.Node (Lexeme Text))]
-evaluatedWithFacts ctx = go False
-  where
-    go _ Unreached _ = []
-    go addr facts e@(Fix node) = case node of
-        IfStmt c _ _              -> go False facts c
-        WhileStmt c _             -> go False facts c
-        DoWhileStmt _ c           -> go False facts c
-        ForStmt i _ _ _           -> go False facts i
-        SwitchStmt c _            -> go False facts c
-        CompoundStmt _            -> []
-        SizeofExpr _              -> []
-        TernaryExpr c a b         -> here ++ go False facts c ++ go addr (narrow ctx True c facts) a ++ go addr (narrow ctx False c facts) b
-        BinaryExpr a C.BopAnd b   -> here ++ go False facts a ++ go False (narrow ctx True a facts) b
-        BinaryExpr a C.BopOr b    -> here ++ go False facts a ++ go False (narrow ctx False a facts) b
-        UnaryExpr C.UopAddress x  -> here ++ go True facts x
-        ParenExpr x               -> here ++ go addr facts x
-        _                         -> here ++ concatMap (go False facts) (toList node)
-      where
-        here = [(facts, addr, e)]
+evaluatedWithFacts ctx = walkEvalFacts ctx (\addr fs e rest -> (fs, addr, e) : rest)
 
 -- | Check that index @i@ into buffer @a@ is non-negative and strictly less
 -- than the buffer's element count (or @<=@ when @addr@ is 'True').
@@ -4147,7 +4275,7 @@ callFailures ctx facts = check
                                             , shorterThan (narrow ctx False c fs) param lenInt arg b ] of
             []    -> Nothing
             sides -> Just (minimum [ k | (k, _, _) <- sides ], maximum [ m | (_, m, _) <- sides ], Nothing)
-        -- Strided buffer checked against a multiple of its stride.
+        -- Check a strided buffer against a multiple of the stride.
         _ | Just (Strided s l) <- argumentSize ctx fs param arg, Just (n, r) <- stridesOf ctx fs s lenArg ->
             measured fs (Just (Size l)) [n] r Nothing
         _ | Just count <- elementCount param arg lenArg ->
@@ -4197,9 +4325,9 @@ callFailures ctx facts = check
         Lin vars c | [(v, 1)] <- Map.toList vars -> Just (v, needed - c)
         _                                        -> Nothing
 
--- | Check integer comparisons and flags inside an @assert@, recording deficits
--- so assertions on parameters become caller requirements. Entry-assert
--- preconditions are skipped here and checked at call sites ('callFailures').
+-- | Check integer comparisons and flags inside an @assert@ and record deficits
+-- as caller requirements on parameters. Skip entry-assert preconditions here;
+-- 'callFailures' checks them at call sites.
 assertFailures :: FunctionCtx Text -> Facts -> C.Node (Lexeme Text) -> [Failure]
 assertFailures ctx facts (Fix (ExprStmt (Fix (FunctionCall (Fix (VarExpr (L _ _ "assert"))) [cond]))))
     | Just (L _ _ name) <- fcLoc ctx
@@ -4278,20 +4406,10 @@ unheld ctx facts cond =
 -- reported here and assumed absent elsewhere; linear forms are tightened using
 -- relational facts before reporting.
 overflowFailures :: FunctionCtx Text -> Facts -> C.Node (Lexeme Text) -> [Failure]
-overflowFailures ctx = go
+overflowFailures ctx = walkEvalFacts ctx (\_ facts e rest -> check facts e ++ rest)
   where
     env = fcEnv ctx
-    go Unreached _ = []
-    go facts e@(Fix node) = case node of
-        IfStmt c _ _ -> go facts c
-        WhileStmt c _ -> go facts c
-        DoWhileStmt _ c -> go facts c
-        ForStmt i _ _ _ -> go facts i
-        SwitchStmt c _ -> go facts c
-        CompoundStmt _ -> []
-        TernaryExpr c a b -> go facts c ++ go (narrow ctx True c facts) a ++ go (narrow ctx False c facts) b
-        BinaryExpr a C.BopAnd b -> go facts a ++ go (narrow ctx True a facts) b
-        BinaryExpr a C.BopOr b -> go facts a ++ go (narrow ctx False a facts) b
+    check facts e@(Fix node) = case node of
         BinaryExpr a op b
             | op `elem` [C.BopPlus, C.BopMinus, C.BopMul]
             , not (pointerSide ctx facts a || pointerSide ctx facts b) ->
@@ -4299,11 +4417,10 @@ overflowFailures ctx = go
                     ib = intValue ctx facts b
                     t = binaryType op (ivType ia) (ivType ib)
                 in past facts e t (rangeArith op (converted facts t ia) (converted facts t ib)) (exactForm (intValue ctx facts e))
-                    ++ go facts a ++ go facts b
         UnaryExpr C.UopMinus x ->
             let ix = intValue ctx facts x
                 t = promote <$> ivType ix
-            in past facts e t (rangeArith C.BopMinus (exactly 0) (converted facts t ix)) (exactForm (intValue ctx facts e)) ++ go facts x
+            in past facts e t (rangeArith C.BopMinus (exactly 0) (converted facts t ix)) (exactForm (intValue ctx facts e))
         AssignExpr lhs op rhs
             | Just bop <- lookup op [(C.AopPlus, C.BopPlus), (C.AopMinus, C.BopMinus), (C.AopMul, C.BopMul)]
             , Just t <- exprType ctx lhs >>= integerType env
@@ -4311,14 +4428,12 @@ overflowFailures ctx = go
             , undefinedIn t (ivType ir) ->
                 let sumForm = guard (bop /= C.BopMul) >> (if bop == C.BopPlus then linPlus else linMinus) <$> formOf ctx facts lhs <*> exactForm ir
                 in past facts e (Just t) (rangeArith bop (rangeOf ctx facts lhs) (converted facts (Just t) ir)) sumForm
-                    ++ go facts lhs ++ go facts rhs
         UnaryExpr op x
             | Just k <- lookup op [(C.UopIncr, 1), (C.UopDecr, -1)]
             , Just t <- exprType ctx x >>= integerType env
             , undefinedIn t (Just intType) ->
                 past facts e (Just t) (rangeArith C.BopPlus (rangeOf ctx facts x) (exactly k)) ((`linPlus` linConstant k) <$> formOf ctx facts x)
-                    ++ go facts x
-        _ -> concatMap (go facts) (toList node)
+        _ -> []
     converted facts t = ivRange . convertValue ctx facts t
     past facts e t numbers form =
         [ Failure (getLexeme e) (Overflows (rLow r) (rHigh r) least most) Nothing Nothing Nothing
@@ -4850,7 +4965,7 @@ withSummaries env fn = fn
         p <- lookup k (zip [0 ..] (fnArgs fn))
         steps' <- argSteps (\j -> lookup j (zip [0 ..] (fnArgs fn))) steps
         linScale n . linVar <$> if null steps then Just p else throughCopy p steps' <|> placeName (fnCtx fn) (Path p steps')
-    -- Resolve a dereferenced parameter path through its local alias
+    -- Resolve a dereferenced parameter path via the local alias
     -- ('fcParamCopies').
     throughCopy p steps = do
         Deref : _ <- Just steps
@@ -4896,8 +5011,8 @@ assignedVars (Fix node) = case node of
     UnaryExpr C.UopAddress (Fix (VarExpr (L _ _ v))) -> Set.singleton v
     _                                                -> foldMap assignedVars node
 
--- | Identifiers used outside direct callee position (identifying functions
--- whose addresses are taken as function pointers).
+-- | Return identifiers used outside direct call position to find address-taken
+-- function pointers.
 usedAsValues :: C.Node (Lexeme Text) -> Set.Set Text
 usedAsValues (Fix node) = case node of
     FunctionCall (Fix (VarExpr _)) args -> foldMap usedAsValues args
@@ -4909,7 +5024,7 @@ analyse fn =
     let cfg = runIdentity (buildCFG (fnCtx fn) (fnDefn fn) (fnInit fn))
     in fst (runIdentity (fixpoint (fnCtx fn) (fnName fn) cfg))
 
--- | Facts before each statement of each block.
+-- | Entry facts for every statement in the CFG.
 statementFacts :: Function -> CFG Text Facts -> [(Facts, C.Node (Lexeme Text))]
 statementFacts fn cfg = concatMap block (Map.elems cfg)
   where
@@ -4960,7 +5075,7 @@ returnInto fn stmts = case nub <$> traverse into returns of
     returns = [ (facts, e) | (facts, Fix (Return (Just e))) <- stmts, facts /= Unreached, sizeOf ctx facts e /= Just NullPointer ]
     into (fs, e) = do
         (o, off, _) <- cursorOf ctx fs e
-        -- Match the parameter whose entry buffer origin equals @o@.
+        -- Match the parameter with entry buffer origin @o@.
         k <- listToMaybe [ k | (k, p) <- zip [0 ..] (fnArgs fn), arrayOrigin p == o ]
         l <- byPosition fn (normalise fs off)
         return (k, l)
@@ -5070,7 +5185,7 @@ returnAtMostUnless fn values0 = do
     let most = returnAtMostBut fn (== exactly k) values0
     (k, most) <$ guard (not (Map.null most))
 
--- | Like 'returnAtMost', excluding returns whose range satisfies @but@.
+-- | Like 'returnAtMost', but ignore returns with ranges matching @but@.
 returnAtMostBut :: Function -> (Range -> Bool) -> Maybe (IntType, [(Facts, IntValue, IntValue)]) -> Map Int Integer
 returnAtMostBut fn but values0 = case values0 of
     Just (t, values) ->
@@ -5305,10 +5420,10 @@ boundFields withBytes functions0 mentions bounds (done, env) = go candidates
         held = Map.filterWithKey (\k b -> maybe True (maybe False (<= b) . rHigh) (Map.lookup k given)) caps
 
 -- | Collect @(fieldKey, actualRange, optimisticRange)@ for every integer field
--- modified by a function (direct stores, inlined 'envParamStores' calls, and
--- whole-struct copies into held arrays). A store provably @<=@ the field's
--- prior value contributes only its lower bound; the optimistic range
--- additionally assumes unsigned decrements do not wrap.
+-- a function modifies via direct stores, inlined 'envParamStores' calls or
+-- whole-struct copies into held arrays. A store provably @<=@ the prior field
+-- value contributes only a lower bound. The optimistic range also assumes
+-- unsigned decrements do not wrap.
 fieldRanges :: Function -> [(Facts, C.Node (Lexeme Text))] -> [((Text, Text), Range, Range)]
 fieldRanges fn stmts =
     [ (key, actual, if takenDown facts lhs value && rLow (itCanHold t) == Just 0 then exactly 0 else actual)
@@ -5429,12 +5544,12 @@ paramStores nodes = Map.filter (not . null) $ Map.mapWithKey (\name -> filter (a
             [ (f, j, k)
             | Fix (AssignExpr (Fix (PointerAccess (Fix (VarExpr (L _ _ p))) (L _ _ f))) C.AopEq rhs) <- subnodes body
             , Fix (VarExpr (L _ _ q)) <- [unParen rhs]
-            , Just j <- [lookup p (zip names [0 ..])]
-            , Just k <- [lookup q (zip names [0 ..])]
+            , Just j <- [Map.lookup p paramIdx]
+            , Just k <- [Map.lookup q paramIdx]
             , Set.notMember p changed, Set.notMember q changed
             ])
         | (name, params, body) <- defs
-        , let names = [ v | param <- params, Fix (VarDecl _ (L _ _ v) _) <- take 1 [ d | d@(Fix VarDecl{}) <- subnodes param ] ]
+        , let paramIdx = Map.fromList [ (v, k) | (k, param) <- zip [0 ..] params, Just v <- [getParamName param] ]
               changed = assignedVars body <> Set.fromList [ v | Fix (UnaryExpr C.UopAddress (Fix (VarExpr (L _ _ v)))) <- subnodes body ]
         ]
     -- Require every call site to pass a held-array element and at least two
@@ -5474,9 +5589,9 @@ isAllocation env e = case stripped e of
     Fix (FunctionCall (Fix (VarExpr (L _ _ g))) _) -> Map.member g (envAllocSizes env) || Set.member g (envZeroed env)
     _                                              -> False
 
--- | Local struct pointers initialized or assigned a single-struct allocation
--- (size @sizeof(S)@), returned as @(var, structName, call)@. Their fields are
--- tracked until the pointer escapes ('madeFields').
+-- | Find local struct pointers receiving a single-struct allocation
+-- (@sizeof(S)@) and return @(var, structName, call)@. We track struct fields
+-- until the pointer escapes ('madeFields').
 freshObjects :: FunctionCtx Text -> C.Node (Lexeme Text) -> [(Text, Text, C.Node (Lexeme Text))]
 freshObjects ctx body =
     [ (v, st, call)
@@ -5496,10 +5611,10 @@ freshObjects ctx body =
     isOne (Fix (LiteralExpr C.Int (L _ _ "1"))) = True
     isOne _                                     = False
 
--- | Structs whose fields may start zero-initialized or be overwritten via
--- untyped pointer calls in this function (excluding allocations tracked by
--- 'freshObjects'): untracked allocations, or struct pointers passed to a
--- non-releasing call expecting a different pointer type (e.g. @void *@).
+-- | Find structs with fields that may start zero-initialised or change via
+-- untyped pointer calls (outside 'freshObjects' allocations). This includes
+-- untracked allocations and struct pointers passed to non-releasing calls
+-- expecting another pointer type (e.g. @void *@).
 startedIn :: FunctionCtx Text -> C.Node (Lexeme Text) -> [Text]
 startedIn ctx body = nubOrd (allocated' ++ given)
   where
@@ -5564,8 +5679,7 @@ madeFields fn stmts =
     isV v x = case stripped x of
         Fix (VarExpr (L _ _ w)) -> w == v
         _                       -> False
-    -- Testing @v@ alone as a boolean condition only checks nullability, not
-    -- escape.
+    -- A bare boolean test on @v@ checks nullability, not escape.
     letGo v stmt = not (isV v stmt) && goesOut v stmt
     goesOut v (Fix node) = case node of
         VarExpr (L _ _ w) -> w == v
@@ -5581,8 +5695,8 @@ madeFields fn stmts =
             | (k, a) <- zip [0 ..] args ]
         _ -> any (goesOut v) (toList node)
 
--- | Unions and struct types with non-zero initializers, whose field values are
--- treated as unconstrained.
+-- | Return unions and structs with non-zero initialisers. We treat those field
+-- values as unconstrained.
 initialisedWith :: Env -> C.Node (Lexeme Text) -> [Text]
 initialisedWith env (Fix node) = case node of
     Union (L _ _ name) _ -> name : rest
@@ -5602,20 +5716,17 @@ initialisedWith env (Fix node) = case node of
         LiteralExpr C.Bool (L _ _ "false")      -> True
         _                                       -> False
 
--- | All subexpressions evaluated directly by a statement, stopping at nested
--- statements (which have their own CFG nodes).
+-- | All subexpressions evaluated directly by a statement, skipping
+-- unevaluated @sizeof@ operands and nested statements (which have their own
+-- CFG nodes).
 statementExprs :: C.Node (Lexeme Text) -> [C.Node (Lexeme Text)]
-statementExprs n@(Fix node) = n : case node of
-    IfStmt c _ _    -> statementExprs c
-    WhileStmt c _   -> statementExprs c
-    DoWhileStmt _ c -> statementExprs c
-    ForStmt i _ _ _ -> statementExprs i
-    SwitchStmt c _  -> statementExprs c
-    CompoundStmt _  -> []
-    _               -> concatMap statementExprs (toList node)
+statementExprs e0 = go e0 []
+  where
+    go = stepEval id go (\_ a b -> go a . go b) (\c a b -> go c . go a . go b)
+        (\e@(Fix n) rest -> e : foldr go rest n)
 
--- | Pointer fields of structs (recursively) initialized by non-zero top-level
--- initializers outside functions, whose sizes are not tracked.
+-- | Return struct pointer fields recursively initialised by non-zero top-level
+-- initialisers outside functions; we leave sizes untracked.
 initialisedFields :: Env -> C.Node (Lexeme Text) -> [(Text, Text)]
 initialisedFields env (Fix node) = case node of
     FunctionDefn{} -> []
@@ -5710,8 +5821,8 @@ eachSize ctx e = case unFix (unParen e) of
         | Just n <- Map.lookup a (fcEachSizes ctx) -> Just (elements n)
     _ -> Nothing
 
--- | Pointer-array parameters whose elements are only read via indexing (never
--- written to, incremented/decremented, or address-taken).
+-- | Find pointer-array parameters with elements only read by indexing (never
+-- written, incremented/decremented or address-taken).
 holdingParams :: Env -> [(Text, CType)] -> C.Node (Lexeme Text) -> Set.Set Text
 holdingParams env own body = Set.fromList [ p | (p, ty) <- own, pointerArray env ty, onlyIndexed (const False) p body ]
 
@@ -5885,8 +5996,8 @@ madeChanges fn stmts = do
     ctx = fnCtx fn
     env = fcEnv ctx
 
--- | Tracked integer paths rooted at function parameters that the body assigns,
--- increments, or decrements (snapshotted at entry via 'entryVar').
+-- | Return parameter-rooted integer paths that the body assigns, increments or
+-- decrements. We snapshot them at entry via 'entryVar'.
 storedPlaces :: FunctionCtx Text -> C.Node (Lexeme Text) -> [Text]
 storedPlaces ctx body = nub
     [ n
@@ -5996,10 +6107,10 @@ succeededFacts fn stmts = do
     zero = Fix (LiteralExpr C.Int (L (C.AlexPn 0 0 0) C.LitInteger "0"))
     nullptrExpr = Fix (LiteralExpr C.ConstId (L (C.AlexPn 0 0 0) C.IdVar "nullptr"))
 
--- | Double-pointer out-parameters (@T **@) whose pointee is left unmodified on
--- every path leading to a failure return (@false@ for @bool@ functions,
--- non-zero for integer functions): no store, address-of, or modifying call may
--- affect the pointee along any backward-reachable block.
+-- | Find double-pointer out-parameters (@T **@) with unmodified pointees on
+-- every path to a failure return (@false@ for @bool@, non-zero for integer
+-- functions). No store, address-of or modifying call may affect the pointee in
+-- any backward-reachable block.
 keptOnFail :: Function -> CFG Text Facts -> [(Facts, C.Node (Lexeme Text))] -> [ParamPlace]
 keptOnFail fn cfg stmts = fromMaybe [] $ do
     sig <- Map.lookup (fnName fn) (envFunctions env)
@@ -6214,11 +6325,11 @@ isAssumed :: C.Node (Lexeme Text) -> Bool
 isAssumed (Fix (ExprStmt (Fix (FunctionCall (Fix (VarExpr (L _ _ f))) _)))) = "__tokstyle_assume_" `T.isPrefixOf` f
 isAssumed _ = False
 
--- | Retrieve linear invariants stored alongside callback @g@ ('envStoredSums')
--- over sibling fields passed as arguments to a dispatched callback call. An
--- invariant holds when every registration site writing its value fields
--- records it (for a specialized copy, restricted to its own site plus
--- unplanned sites if that site writes the fields).
+-- | Retrieve linear invariants stored with callback @g@ ('envStoredSums') over
+-- sibling fields passed to a dispatched callback. An invariant applies when
+-- every registration site writing the value fields records that invariant. For
+-- a specialised copy, restrict to the copy site plus unplanned sites if that
+-- site writes the fields.
 storedSumsAt :: FunctionCtx Text -> C.Node (Lexeme Text) -> Text -> Text -> Maybe Text -> [C.Node (Lexeme Text)] -> Map (Map ParamPlace Integer) Integer
 storedSumsAt ctx b st g site args
     | Set.member g (rdNamed (envRegistered env)) = Map.empty
@@ -6298,12 +6409,11 @@ callbackSums fn stmts = Map.fromListWith Map.union
         top <- rHigh (itCanHold t)
         return (maybe True (maybe False (< top) . rHigh) (Map.lookup (st, f) (envFieldRanges env))))
 
--- | Collect ranges stored into integer value fields of callback-holding
--- structs ('envRegistered'), keyed by @(struct, field)@, callback (or
--- 'Nothing' for callback-agnostic stores), and store site. Registration calls
--- record provided arguments under the callback and mark omitted value fields
--- unknown; direct stores from a registrar's own parameters are deferred to its
--- callers.
+-- | Collect ranges stored into integer value fields of callback structs
+-- ('envRegistered') keyed by @(struct, field)@, callback (or 'Nothing' for
+-- callback-agnostic stores) and store site. Registration calls record provided
+-- arguments under the callback and mark omitted fields unknown. Defer direct
+-- stores from registrar parameters to callers.
 callbackValues :: Function -> [(Facts, C.Node (Lexeme Text))] -> Map (Text, Text) (Map (Maybe Text) (Map Text Range))
 callbackValues fn stmts = Map.fromListWith (Map.unionWith (Map.unionWith hull))
     [ (k, Map.singleton g (Map.singleton site r)) | (k, g, site, r) <- fromCalls ++ fromStores ]
@@ -6349,7 +6459,7 @@ callbackValues fn stmts = Map.fromListWith (Map.unionWith (Map.unionWith hull))
         [ ((st, v), Nothing, storeSite own l, range)
         | (facts, stmt) <- stmts
         , facts /= Unreached
-        , e <- concatMap subnodes (statementExprs stmt)
+        , e <- statementExprs stmt
         , (l, range0) <- case unFix e of
             AssignExpr l C.AopEq rhs -> [(l, \st v -> if ownParam st v rhs then Nothing else Just (fromMaybe unknownRange (valueAt facts st v rhs)))]
             AssignExpr l _ _ -> [(l, \_ _ -> Just unknownRange)]
@@ -6408,8 +6518,8 @@ planCopies env stored fns = (callbackCopies, map supersede fns, concat (Map.elem
     copiesOf = Map.mapWithKey (\g cs -> [ copy fn key (routes fn key) | (key, _) <- cs, fn <- Map.findWithDefault [] g defs ]) callbackCopies
     copy fn key callees = fn { fnKey = key, fnCallees = callees, fnSuperseded = False }
     supersede fn = if Map.member (fnName fn) callbackCopies then fn { fnSuperseded = True } else fn
-    -- Direct calls from a callback to closed functions passing an integer
-    -- expression tainted by the callback's parameters, as @(offset, callee)@.
+    -- Find direct calls from a callback to closed functions passing
+    -- parameter-tainted integer expressions. Return @(offset, callee)@.
     passing fn =
         [ (offset, h)
         | Fix (FunctionCall (Fix (VarExpr (L (C.AlexPn offset _ _) _ h))) args) <- subnodes (fnDefn fn)
@@ -6418,7 +6528,7 @@ planCopies env stored fns = (callbackCopies, map supersede fns, concat (Map.elem
         , Map.member h defs
         , any (\a -> isJust (exprType (fnCtx fn) a >>= integerType env) && any (`Set.member` tainted fn) (valueVars a)) args
         ]
-    -- Integer parameters and locals transitively computed from them.
+    -- Collect integer parameters and locals derived from parameters.
     tainted fn = go (Set.fromList [ p | p <- fnArgs fn, isJust (Map.lookup p (fcTypes (fnCtx fn)) >>= integerType env) ])
       where
         go set =
@@ -6697,11 +6807,11 @@ calledOffGraph Analysed{anFunction = fn, anCfg = cfg} = Set.fromList [ f | (pos,
     inGraph = Set.fromList (callsOf (concatMap cfgStmts (Map.elems cfg)))
     callsOf nodes = [ (pos, f) | n <- nodes, Fix (FunctionCall (Fix (VarExpr (L (C.AlexPn pos _ _) _ f))) _) <- subnodes n ]
 
--- | Under 'ClosedExcept', find address-taken functions whose indirect calls
--- are all within the analyzed program, along with the closed function pointer
--- types and their targets. Excludes functions or pointer types that escape via
--- exports, public struct fields, globals, casts, untyped slots, undefined
--- callees, or indirect calls in macros/top-level expressions.
+-- | Under 'ClosedExcept', find address-taken functions with all indirect calls
+-- inside the analysed program, plus closed function pointer types and targets.
+-- Exclude functions or pointer types escaping via exports, public struct
+-- fields, globals, casts, untyped slots, undefined callees or indirect calls in
+-- macros and top-level expressions.
 throughOnly :: Env -> World -> Map Text [Text] -> [(FilePath, [C.Node (Lexeme Text)])] -> (Set.Set Text, Map Text [Text])
 throughOnly env world targets files = case world of
     ClosedExcept out | not unseenThrough ->
@@ -6710,6 +6820,7 @@ throughOnly env world targets files = case world of
             only = Set.fromList
                 [ g
                 | g <- concat (Map.elems targets)
+                , Set.member g defined
                 , Set.notMember g out, Set.notMember g escaping
                 , all (not . open) (typesOf g) ]
         in (only, Map.filter (\gs -> not (null gs) && all (`Set.member` only) gs) targets)
@@ -6776,8 +6887,8 @@ calledOffGraphThrough Analysed{anFunction = fn, anCfg = cfg} = Set.fromList
         , Just (C.AlexPn pos _ _) <- [getAlexPosn f]
         ]
 
--- | Deduplicate 'Overflows' reports at the same source location by taking the
--- widest range across CFG copies of a statement.
+-- | Deduplicate 'Overflows' reports at the same source location using the union
+-- range across CFG statement copies.
 overflowsOnce :: [Failure] -> [Failure]
 overflowsOnce fls = Map.elems (Map.fromListWith widest [ (flLoc fl, fl) | fl <- fls ])
   where
@@ -6786,8 +6897,8 @@ overflowsOnce fls = Map.elems (Map.fromListWith widest [ (flLoc fl, fl) | fl <- 
             a { flKind = Overflows (min <$> alo <*> blo) (max <$> ahi <*> bhi) least most }
         _ -> a
 
--- | Analysis result for one function: its instantiated 'Function', solved CFG,
--- per-statement entry facts, and extracted 'Summary'.
+-- | Analysis result for a function: instantiated 'Function', solved CFG,
+-- per-statement entry facts and extracted 'Summary'.
 data Analysed = Analysed
     { anFunction :: Function
     , anCfg      :: CFG Text Facts
@@ -6927,7 +7038,7 @@ namedSummaries env analysed = env
         let both = Map.intersectionWith max m m'
         (k, both) <$ guard (not (Map.null both))
 
--- | Function names whose per-name summary fields differ between two 'Env's.
+-- | Return function names with differing per-name summaries between two 'Env's.
 namedChanges :: Env -> Env -> Set.Set Text
 namedChanges a b = Set.unions
     [ changedKeys (envReturns a) (envReturns b)
@@ -6957,12 +7068,11 @@ namedChanges a b = Set.unions
 changedKeys :: (Ord k, Eq v) => Map k v -> Map k v -> Set.Set k
 changedKeys a b = Set.filter (\k -> Map.lookup k a /= Map.lookup k b) (Map.keysSet a <> Map.keysSet b)
 
--- | Analyze functions in bottom-up SCC order (callees before callers),
--- updating per-name summaries incrementally as each function finishes. Reuses
--- cached results from @before@ when @changedFor@ is false and all summary
--- inputs are unchanged, then re-analyzes any function whose inputs changed
--- later in the pass (e.g. due to recursion cycles or newly inferred
--- self-requirements).
+-- | Analyse functions in bottom-up SCC order (callees before callers) and
+-- update per-name summaries incrementally. Reuse cached results from @before@
+-- when @changedFor@ is false and summary inputs are unchanged. Re-analyse any
+-- function with inputs modified later in the pass, such as recursion cycles or
+-- newly inferred self-requirements.
 calleesFirst :: Env -> [(Function, Set.Set Text)] -> (Int -> Bool) -> Map Int (Analysed, [Named]) -> (Map Int (Analysed, [Named]), Env)
 calleesFirst env0 functionsUsing changedFor before = (Map.mapWithKey again done, envDone)
   where
@@ -7039,8 +7149,8 @@ data Named = Named
     (Maybe [(Map ParamPlace Integer, Integer)]) (Maybe (Map Int Integer))
     deriving (Eq)
 
--- | Subset of 'Named' assumed at a function's entry (requirements, relations,
--- needs, and pointee bounds).
+-- | Return the 'Named' subset assumed at function entry: requirements,
+-- relations, needs and pointee bounds.
 assumedOf :: Env -> Text -> Named
 assumedOf env name = Named Nothing Nothing Nothing Nothing (Map.lookup name (envRequires env))
     (Map.lookup name (envRelations env)) Nothing (Map.lookup name (envNeeds env)) Nothing Nothing Nothing Nothing Nothing Nothing
@@ -7073,8 +7183,8 @@ summaryRounds = 30
 data FieldPhase
     = FirstRound
     | Checking (Map (Text, Text) Range) (Set.Set (Text, Text)) (Map (Text, Text) Integer)
-      -- ^ Conservative first-round fallback ranges, fields already tightened
-      -- once, and watched fields with their prior upper bounds.
+      -- ^ Store conservative first-round fallback ranges, tightened fields and
+      -- watched fields with prior upper bounds.
     | FallingBack (Map (Text, Text) Range)
     | Safe
 
@@ -7083,7 +7193,7 @@ data Sizes = Sizes
     { szAnalysed  :: [Analysed]
     , szSummaries :: Summaries
     , szClosed    :: Set.Set Text
-      -- ^ Functions whose callers are all visible in the analyzed program.
+      -- ^ Set of functions with all callers visible in the analysed program.
     , szCounted   :: [Counted]
       -- ^ Live-object count fields detected by 'countedFields'.
     , szUnreached :: Set.Set Text
@@ -7115,9 +7225,9 @@ sizeCounted = szCounted
 sizeUnreached :: Sizes -> Set.Set Text
 sizeUnreached = szUnreached
 
--- | Find functions in @direct@ (closed, never address-taken) that can never
--- run, starting from @unnamed@ (functions with no calls) and propagating to
--- functions whose callers are all dead.
+-- | Find unreachable functions in @direct@ (closed, never address-taken). Start
+-- from @unnamed@ (functions without calls) and propagate to functions where all
+-- callers are dead.
 neverRun :: Set.Set Text -> Set.Set Text -> [Function] -> Set.Set Text
 neverRun direct unnamed fns = go (unnamed `Set.intersection` direct)
   where
@@ -7127,7 +7237,7 @@ neverRun direct unnamed fns = go (unnamed `Set.intersection` direct)
         let dead' = dead <> Set.filter (\f -> maybe False (`Set.isSubsetOf` dead) (Map.lookup f callers)) direct
         in if dead' == dead then dead else go dead'
 
--- | Functions whose callers are all visible in the analyzed program.
+-- | Return functions with all callers visible in the analysed program.
 sizeClosed :: Sizes -> Set.Set Text
 sizeClosed = szClosed
 
@@ -7157,8 +7267,8 @@ data Known = Known
       -- ^ Whether the first integer place is provably strictly less than the
       -- second at the given position.
     , knownMayNeedNonNull :: C.Node (Lexeme Text) -> [(Bool, C.Node (Lexeme Text))] -> Maybe IntType -> C.Node (Lexeme Text) -> [Text] -> Bool
-      -- ^ Whether a call's length argument may be >= 1 while all of the buffer
-      -- argument's lengths are <= 0, under the given branch conditions.
+      -- ^ Return True if a length argument may be >= 1 while all buffer
+      -- argument lengths are <= 0 under the given branch conditions.
     }
 
 -- | Statement-level 'Known' queries indexed by @(file, fnPos)@ and then
@@ -7299,7 +7409,7 @@ analyseBufferSizesWith world parsed =
         unnamed = Set.fromList [ name | (_, nodes) <- files, node <- nodes, Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) _) <- subnodes node ]
             `Set.difference` (called <> fst asValues <> foldMap (foldMap namesIn . snd) parsed)
         namesIn node = Set.fromList [ v | Fix (VarExpr (L _ _ v)) <- subnodes node ]
-        storeSummaries = summarise env0 (case world of { ClosedExcept out -> Just out; OpenWorld -> Nothing }) (returnedPlaces (concatMap snd files)) (concatMap snd files)
+        storeSummaries = summarise env0 (case world of { ClosedExcept out -> Just out; OpenWorld -> Nothing }) (returnedPlaces (concatMap snd files)) files
         functionTypes = functionTargets env0 (concatMap snd files)
         (through, closedTypes) = throughOnly env0 world functionTypes files
         functionsWith e = concat [ concatMap (functionsOf e storeSummaries world asValues called through file) nodes | (file, nodes) <- files ]
@@ -7344,9 +7454,8 @@ analyseBufferSizesWith world parsed =
         closed' = (closed <> Map.keysSet closedTypes)
             `Set.difference` foldMap (calledOffGraph . fst) first
             `Set.difference` foldMap (\t -> Set.insert t (Set.fromList (Map.findWithDefault [] t closedTypes))) (foldMap (calledOffGraphThrough . fst) first)
-        -- Structs (and nested by-value member structs) whose fields may be
-        -- arbitrarily written via unions, non-zero initializers, or raw byte
-        -- stores.
+        -- Structs (and nested by-value members) with fields that unions,
+        -- non-zero initialisers or raw byte stores may overwrite.
         withBytes = inStructs (Set.fromList (concatMap (concatMap (initialisedWith env0) . snd) files) <> rawStructs storeSummaries)
         inStructs set =
             let set' = set <> Set.fromList
@@ -7357,15 +7466,15 @@ analyseBufferSizesWith world parsed =
                     , ctPointers u == 0
                     , Map.member (ctName u) (envStructs env0) ]
             in if set' == set then set else inStructs set'
-        -- Opaque structs (defined only in @.c@ files) constructed exclusively
-        -- via tracked 'freshObjects' allocations: their initial field ranges
-        -- come from 'madeFields' rather than defaulting to 0.
+        -- Opaque structs (defined only in @.c@ files) constructed solely via
+        -- 'freshObjects' allocations. Initial field ranges derive from
+        -- 'madeFields' instead of defaulting to 0.
         defined suffix = Set.fromList [ n | (file, nodes) <- files, suffix file, node <- nodes, Fix (Struct (L _ _ n) _) <- subnodes node ]
         opaque = defined (".c" `isSuffixOf`) `Set.difference` defined (not . (".c" `isSuffixOf`))
         followed = Set.fromList (concatMap (Map.elems . fcFresh . fnCtx) functions0)
         started = Set.fromList (concatMap (concatMap (declaredStructs env0) . snd) files ++ concat [ startedIn (fnCtx fn) (fnDefn fn) | fn <- functions0 ])
         fresh = (opaque `Set.intersection` followed) `Set.difference` (started <> withBytes)
-        -- Keep only live-object counters whose maker and releaser are both
+        -- Retain only live-object counters where both maker and releaser are
         -- closed.
         counted = filter (\cn -> all (`Set.member` closed') [cnMaker cn, cnReleaser cn]) (countedFields functions0)
         withClosed = known { envClosed = closed', envFollowed = fresh, envGrowing = growingFields known withBytes (concatMap snd files), envLive = Set.fromList (map cnCount counted) }
@@ -7488,7 +7597,7 @@ analyseBufferSizesWith world parsed =
                     let given' = ranges fst
                         kept = Map.filterWithKey (\k r -> maybe True (`within` r) (Map.lookup k given')) (envFieldRanges env)
                         tighter = Map.filterWithKey (\k g -> Set.notMember k tightened && g /= unknownRange && maybe False (\r -> g `within` r && g /= r) (Map.lookup k kept)) given'
-                        -- Watched field whose upper bound dropped by 1 again:
+                        -- Watched field upper bound dropped by 1 again;
                         -- accelerate via 'below'.
                         lower = Map.mapMaybeWithKey (\k hi -> below k hi =<< Map.lookup k given') (Map.intersection watched kept)
                         early = Map.mapMaybeWithKey (\k g -> watch k g >>= \hi -> guard (any (< hi) (comparedWith k)) >> below k (hi + 1) g) tighter
@@ -7496,14 +7605,14 @@ analyseBufferSizesWith world parsed =
                 | otherwise -> (envFieldRanges env, Checking safe tightened watched)
             FallingBack safe -> (safe, Safe)
             Safe -> (envFieldRanges env, Safe)
-        -- Recompute caller-supplied argument ranges and sums for closed
-        -- functions from the latest round's summaries.
+        -- Recompute caller argument ranges and sums for closed functions from
+        -- the latest round summaries.
         given = Map.filter (not . Map.null) $ Map.map (Map.filter (/= unknownRange)) $ (`Map.restrictKeys` envClosed env) $
             givenThrough (envThrough env) (Map.intersectionWith hull) (Map.unionsWith (Map.unionWith hull) (map (suGives . anSummary) analysed))
         givenSums = Map.map Map.toList $ Map.filter (not . Map.null) $ (`Map.restrictKeys` envClosed env) $
             givenThrough (envThrough env) (Map.intersectionWith min) (Map.unionsWith (Map.intersectionWith min) (map (suGivesSums . anSummary) analysed))
-        -- Closed functions (named callees, specialized copies, or unused
-        -- functions) with no reachable call sites in this round.
+        -- Closed functions (named callees, specialised copies or unused)
+        -- without reachable call sites in this round.
         unreached = (envClosed env `Set.intersection` (calledByName <> copyKeys <> envUnnamed env)) `Set.difference` foldMap (Map.keysSet . suGives . anSummary) analysed
         calledByName = Set.fromList [ f | fn <- functions0, Fix (FunctionCall (Fix (VarExpr (L _ _ f))) _) <- subnodes (fnDefn fn) ]
         -- Specialized copy keys ('planCopies').
