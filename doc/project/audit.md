@@ -260,7 +260,7 @@ without separating layer 4.
     elapsed, `112.11 GB` heap, `611.8 MB` max residency, 17 pre-existing
     warnings) produces an empty non-timing diff vs Fix #16.
 
-- [ ] **Flat `static` function namespaces across files (15 modules) [HIGH;
+- [x] **Flat `static` function namespaces across files (15 modules) [HIGH;
   LOW on `c-toxcore`]**
   - All summary, getter, precondition, and contract maps are keyed by bare
     `Text` function name across `Desugar`, `Env`, `Held`, `Copies`, `Escape`,
@@ -274,11 +274,26 @@ without separating layer 4.
     `static`-vs-global collisions (enforced by unity builds and `tokstyle`'s
     `DeclaredOnce`), though 12 `static` function names also appear as locals or
     parameters in other files (conservative false-escaping only).
-  - *Fix*: Alpha-rename file-local `static` functions in `Desugar.hs` (before
-    `inlineGetters` and `nameConditionCalls`, modeled on `Effects.scopeMacros`),
-    keeping same-file `#ifdef` multi-defs unified, limiting to `.c` files,
-    respecting local/param shadowing, and stripping the suffix for diagnostics
-    and pre-desugar lookups (`BufferSize.hs:7418`).
+  - *Fixed (Fix #19)*: Added `scopeStatics` (run inside `desugar` right after
+    `settleDefined`, before `storeInitialisers` / `inlineGetters`) and
+    `unscopeStatic` in `Desugar.hs`. Only colliding `static` functions in `.c`
+    files (appearing in more than one distinct `.c` `FilePath` or matching any
+    non-`static` declaration/definition) are alpha-renamed with a per-`FilePath`
+    `#tu<n>` suffix, keeping same-file `#ifdef` variants and `splitBuilds`
+    copies unified, renaming matching `CallbackDecl` entries, and respecting
+    parameter, local, `ForStmt`, and `PreprocDefineMacro` shadowing. Stripped
+    the suffix in `BufferSize.failureError`, `Nullability.nullErrors` (exporting
+    shared `unscopeNullUse`), and `Lifetimes.checkLifetimes`; scoped pre-desugar
+    `parsedNamesByFile` lookups in `BufferSize.unnamed` to the defining file for
+    renamed statics; and added the `call \`elem\` subnodes defn` guard to
+    `Lifetimes.cxTrims`. Added 3 regression specs in `BufferSizeSpec.hs`
+    (cross-file isolation + shadowing, `static`-vs-global + clean diagnostics,
+    and same-file `#ifdef` unification). `bazel test //hs-hic:testsuite` passes
+    (`2447 examples, 0 failures, 15 pending` in `31.7s`, 0 new warnings: 17
+    pre-existing); `-c opt` `c-toxcore` (`83.60s` CPU / `83.56s` elapsed,
+    `110.06 GB` heap, `628.9 MB` max residency, 16 pre-existing warnings)
+    produces an empty non-timing diff vs Fix #18 (`205` in `toxcore` + `toxav`,
+    `222` in `third_party/cmp`).
 
 - [x] **Missing libc nullability contracts
   (`Nullability.hs:267-276, 1357-1382`; `Libraries.hs:38-92`;
@@ -1325,9 +1340,7 @@ false-positive risk, and reachability (Fixes #1-#9 are already ticked above):
 7. **`Integers.hs` + `BufferSize.hs` conversions and UB:** *(done)*
 8. **`BufferSize.hs` aliasing and pair-member invalidation:** *(done)*
 9. **High-blast-radius `Lifetimes.hs` fixes:** *(done)*
-10. **Flat `static` function namespaces:** alpha-rename file-local `static`
-    functions in `Desugar.hs` before `inlineGetters`/`nameConditionCalls`
-    (covers all 15 modules; low urgency on `c-toxcore` with 0 collisions).
+10. **Flat `static` function namespaces:** *(done)*
 11. **CLI/build (Section 5.1) + active AST-lifting bugs (Section 3):**
     `hic-check.hs`, `stack.yaml`/`hic.cabal` `cimple >=0.0.33`, scripts/Bazel;
     then `Iteration.stripHic` crash, `TaggedUnionMemberAccess` `isPtr` +

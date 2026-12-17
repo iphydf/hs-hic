@@ -7206,3 +7206,51 @@ spec = describe "Buffer sizes" $ do
                     , "void bad_struct_byte(St *_Nonnull s) { if (s->x < 4) { uint8_t *p = (uint8_t *)s; *p = 2; assert(s->x < 4); } }"
                     ]
                 errs `shouldMatchList` ["assert x == 1", "assert s->x < 4"]
+
+        describe "scoped static function namespaces" $ do
+            it "isolates colliding static functions across .c files and respects local shadowing" $ do
+                errs <- filesSizeErrors
+                    [ ("a.c",
+                        [ "static uint32_t helper(uint32_t x) { return x < 4 ? x : 0; }"
+                        , "uint8_t ok_a(uint32_t x) { uint8_t a[8] = {0}; return a[helper(x)]; }"
+                        , "uint8_t ok_shadow(uint32_t helper) { return helper < 8 ? (uint8_t)helper : 0; }"
+                        , "uint8_t ok_local_shadow(void) { uint32_t helper = 1; return (uint8_t)helper; }"
+                        ])
+                    , ("b.c",
+                        [ "static uint32_t helper(uint32_t x) { return x < 100 ? x : 0; }"
+                        , "uint8_t bad_b(uint32_t x) { uint8_t a[8] = {0}; return a[helper(x)]; }"
+                        ])
+                    ]
+                errs `shouldSatisfy` any ("a[helper(x)]" `T.isInfixOf`)
+                length errs `shouldBe` 1
+
+            it "isolates colliding static functions from globals and preserves diagnostic names" $ do
+                errs <- filesSizeErrors
+                    [ ("a.c",
+                        [ "static uint32_t helper(void) { return 2; }"
+                        , "uint8_t ok_a(void) { uint8_t a[4] = {0}; return a[helper()]; }"
+                        ])
+                    , ("b.c",
+                        [ "uint32_t helper(void) { return 10; }"
+                        , "uint8_t bad_b(void) { uint8_t a[4] = {0}; return a[helper()]; }"
+                        ])
+                    ]
+                errs `shouldSatisfy` (not . any ("#" `T.isInfixOf`))
+                length errs `shouldBe` 1
+
+            it "keeps same-file #ifdef static function variants unified" $ do
+                errs <- filesSizeErrors
+                    [ ("a.c",
+                        [ "#ifdef USE_ALT"
+                        , "static uint32_t helper(void) { return 1; }"
+                        , "#else"
+                        , "static uint32_t helper(void) { return 2; }"
+                        , "#endif /* USE_ALT */"
+                        , "uint8_t ok_a(void) { uint8_t a[4] = {0}; return a[helper()]; }"
+                        ])
+                    , ("b.c",
+                        [ "static uint32_t helper(void) { return 10; }"
+                        , "uint8_t bad_b(void) { uint8_t a[4] = {0}; return a[helper()]; }"
+                        ])
+                    ]
+                length errs `shouldBe` 1

@@ -85,7 +85,8 @@ import           Language.Hic.Refined.BufferSize.Facts
 import           Language.Hic.Refined.BufferSize.Held      (withHeld)
 import           Language.Hic.Refined.BufferSize.Integers
 import           Language.Hic.Refined.BufferSize.Paths
-import           Language.Hic.Refined.Desugar              (desugar)
+import           Language.Hic.Refined.Desugar              (desugar,
+                                                            unscopeStatic)
 import           Language.Hic.Refined.Effects              (Effects (..),
                                                             Loc (..), Summaries,
                                                             callEffects,
@@ -3619,30 +3620,31 @@ failureError :: FilePath -> Failure -> ErrorInfo p
 failureError file fl =
     ErrorInfo (flLoc fl) [InFile file] err []
   where
+    u = unscopeStatic
     err = case flKind fl of
-        TooShort f i needed            -> ArgumentTooShort f i needed (flKnown fl)
-        TooSmall f i needed            -> ArgumentTooSmall f i needed (flKnown fl)
-        TooBig f i most                -> ArgumentTooBig f i most (flKnown fl)
-        PointsTooHigh f i most         -> PointeeTooBig f i most (flKnown fl)
-        Unbalanced f terms c           -> ArgumentsUnbalanced f terms c (flKnown fl)
-        ShorterThanLength f i j most   -> ArgumentShorterThanLength f i j (flKnown fl) most
-        ShorterThanNeeded f i most     -> ArgumentShorterThanNeeded f i (flKnown fl) most
-        EachShorterThanNeeded f i most -> PointersShorterThanNeeded f i (flKnown fl) most
-        PairShorterThanLength pr most  -> BufferShorterThanLength (prBuffer pr) (prLength pr) (flKnown fl) most
-        CountOverCapacity c capacity   -> CountAboveCapacity c capacity
-        HeldOutOfBounds v t b r        -> HeldIndexOutOfBounds v t b (rLow r) (rHigh r)
-        HeldUnfollowed f t b           -> HeldNotFollowed f t b
-        HeldShrinks l t b              -> HeldBufferShrinks l t b
+        TooShort f i needed            -> ArgumentTooShort (u f) i needed (flKnown fl)
+        TooSmall f i needed            -> ArgumentTooSmall (u f) i needed (flKnown fl)
+        TooBig f i most                -> ArgumentTooBig (u f) i most (flKnown fl)
+        PointsTooHigh f i most         -> PointeeTooBig (u f) i most (flKnown fl)
+        Unbalanced f terms c           -> ArgumentsUnbalanced (u f) terms c (flKnown fl)
+        ShorterThanLength f i j most   -> ArgumentShorterThanLength (u f) i j (flKnown fl) most
+        ShorterThanNeeded f i most     -> ArgumentShorterThanNeeded (u f) i (flKnown fl) most
+        EachShorterThanNeeded f i most -> PointersShorterThanNeeded (u f) i (flKnown fl) most
+        PairShorterThanLength pr most  -> BufferShorterThanLength (u (prBuffer pr)) (u (prLength pr)) (flKnown fl) most
+        CountOverCapacity c capacity   -> CountAboveCapacity (u c) (u capacity)
+        HeldOutOfBounds v t b r        -> HeldIndexOutOfBounds (u v) (u t) (u b) (rLow r) (rHigh r)
+        HeldUnfollowed f t b           -> HeldNotFollowed (u f) (u t) (u b)
+        HeldShrinks l t b              -> HeldBufferShrinks (u l) (u t) (u b)
         Overflows lo hi least most     -> SignedOverflow lo hi least most
-        DivByZero what                 -> DivisionByZero what
-        DivOverflow what               -> DivisionOverflow what
-        BadShift what r width          -> InvalidShift what (rLow r) (rHigh r) width
-        AssertFails cond               -> AssertMayFail cond
-        PreconditionFails f cond       -> PreconditionMayFail f cond
-        OutOfBounds arr ix r           -> IndexOutOfBounds arr ix (flKnown fl) (rLow r) (rHigh r)
-        MovedPast ptr by r             -> PointerPastEnd ptr by (flKnown fl) (rLow r) (rHigh r)
-        ToUnsigned what ty r           -> NegativeToUnsigned what ty (rLow r)
-        ToSigned what ty r             -> TooBigForSigned what ty (rHigh r)
+        DivByZero what                 -> DivisionByZero (u what)
+        DivOverflow what               -> DivisionOverflow (u what)
+        BadShift what r width          -> InvalidShift (u what) (rLow r) (rHigh r) width
+        AssertFails cond               -> AssertMayFail (u cond)
+        PreconditionFails f cond       -> PreconditionMayFail (u f) (u cond)
+        OutOfBounds arr ix r           -> IndexOutOfBounds (u arr) (u ix) (flKnown fl) (rLow r) (rHigh r)
+        MovedPast ptr by r             -> PointerPastEnd (u ptr) (u by) (flKnown fl) (rLow r) (rHigh r)
+        ToUnsigned what ty r           -> NegativeToUnsigned (u what) ty (rLow r)
+        ToSigned what ty r             -> TooBigForSigned (u what) ty (rHigh r)
 
 -- | Map a compound assignment operator to its underlying binary operator.
 assignToBinOp :: C.AssignOp -> Maybe C.BinaryOp
@@ -7591,10 +7593,21 @@ analyseBufferSizesWith world parsed =
             , Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- subnodes node
             , let own = mapMaybe (declType e) params ]
         -- Functions neither directly called nor used as values (checking the
-        -- pre-desugar AST too so inlined helper names still count as used).
-        unnamed = Set.fromList [ name | (_, nodes) <- files, node <- nodes, Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) _) <- subnodes node ]
-            `Set.difference` (called <> fst asValues <> foldMap (foldMap namesIn . snd) parsed)
-        namesIn node = Set.fromList [ v | Fix (VarExpr (L _ _ v)) <- subnodes node ]
+        -- pre-desugar AST too so inlined helper names still count as used;
+        -- scoped colliding static functions match only within their own file).
+        parsedNamesByFile = Set.fromList [ (file, v) | (file, ns) <- parsed, node <- ns, Fix (VarExpr (L _ _ v)) <- subnodes node ]
+        parsedNamesAll = Set.map snd parsedNamesByFile
+        seenInParsed file name =
+            let bare = unscopeStatic name
+            in if bare == name then Set.member name parsedNamesAll else Set.member (file, bare) parsedNamesByFile
+        unnamed = Set.fromList
+            [ name
+            | (file, nodes) <- files, node <- nodes
+            , Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) _) <- subnodes node
+            , Set.notMember name called
+            , Set.notMember name (fst asValues)
+            , not (seenInParsed file name)
+            ]
         storeSummaries = summarise env0 (case world of { ClosedExcept out -> Just out; OpenWorld -> Nothing }) (returnedPlaces (concatMap snd files)) files
         functionTypes = functionTargets env0 (concatMap snd files)
         (through, closedTypes) = throughOnly env0 world functionTypes files

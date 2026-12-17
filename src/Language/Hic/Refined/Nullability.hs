@@ -26,6 +26,7 @@ module Language.Hic.Refined.Nullability
     , nullErrors
     , notNullAt
     , notNullReturned
+    , unscopeNullUse
     ) where
 
 import           Control.Applicative                      ((<|>))
@@ -85,7 +86,8 @@ import           Language.Hic.Refined.BufferSize.Integers (IntType (..),
                                                            Range (..),
                                                            parseIntLiteral)
 import           Language.Hic.Refined.BufferSize.Paths
-import           Language.Hic.Refined.Desugar             (desugar)
+import           Language.Hic.Refined.Desugar             (desugar,
+                                                           unscopeStatic)
 import           Language.Hic.Refined.Effects             (Loc (..), Summaries,
                                                            callEffects,
                                                            expandIn, footprint,
@@ -1902,9 +1904,18 @@ analyseNullability sizes parsed =
 -- | Convert nullability failures into 'ErrorInfo' diagnostics.
 nullErrors :: Nulls -> [ErrorInfo p]
 nullErrors nulls =
-    [ ErrorInfo (flLoc fl) [InFile file] (MayBeNull (flWhat fl) (flUse fl) (flSurely fl)) []
+    [ ErrorInfo (flLoc fl) [InFile file] (MayBeNull (unscopeStatic (flWhat fl)) (unscopeNullUse (flUse fl)) (flSurely fl)) []
     | (file, fl) <- nuFailures nulls
     ]
+
+-- | Strip 'scopeStatics' disambiguation suffixes from a 'NullUse' description.
+unscopeNullUse :: NullUse -> NullUse
+unscopeNullUse = \case
+    ArgumentOf f i -> ArgumentOf (unscopeStatic f) i
+    StoredIn p     -> StoredIn (unscopeStatic p)
+    ReturnedFrom f -> ReturnedFrom (unscopeStatic f)
+    UsedBy f       -> UsedBy (unscopeStatic f)
+    u              -> u
 
 -- | Run 'analyseNullability' and return all 'nullErrors'.
 checkNullability :: Sizes -> [(FilePath, [C.Node (Lexeme Text)])] -> [ErrorInfo p]

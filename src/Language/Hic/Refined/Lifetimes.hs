@@ -95,7 +95,8 @@ import           Language.Hic.Refined.BufferSize.Integers (Range (..))
 import           Language.Hic.Refined.BufferSize.Paths
 import           Language.Hic.Refined.Counted             (Trim (..), trimCalls,
                                                            trims)
-import           Language.Hic.Refined.Desugar             (desugar)
+import           Language.Hic.Refined.Desugar             (desugar,
+                                                           unscopeStatic)
 import           Language.Hic.Refined.Effects             (IndirectTargets (..),
                                                            Loc (..), Summaries,
                                                            callEffects,
@@ -113,7 +114,8 @@ import           Language.Hic.Refined.Linked              (Flagged (..),
                                                            queues, sweptIn,
                                                            unlinksIn)
 import           Language.Hic.Refined.Nullability         (Nulls, notNullAt,
-                                                           notNullReturned)
+                                                           notNullReturned,
+                                                           unscopeNullUse)
 import           Language.Hic.Refined.Owners              (ownerBreaks)
 import           Language.Hic.Refined.SameObjects         (Fn (..), Same (..),
                                                            SameFacts (..),
@@ -4383,7 +4385,7 @@ checkLifetimes sizes nulls parsed =
         least = leastBefore sizes
         constPs = constParamsOf nodes
         fnsWith done =
-            [ (file, ctx { cxLeast = Map.findWithDefault Map.empty (file, pos) least, cxNotNull = notNullAt nulls file, cxReturned = notNullReturned nulls file, cxQueues = qs, cxLinks = links, cxOnce = onces, cxInside = insides, cxSelf = selves, cxReports = not (byNameOnly (cxName ctx)), cxFlagged = fls, cxHolding = nodeFields, cxSwept = sweptIn env fls (cxTypes ctx) defn, cxBreaks = breaksIn broken (cxName ctx) defn, cxUncounted = [ (getLexeme n, what, cn, how) | (n, what, cn, how) <- Map.findWithDefault [] (Just (cxName ctx)) uncounted, n `elem` subnodes defn ], cxLetGo = letGoIn (cxName ctx) defn, cxAsks = asks, cxTrims = [ (position call, tr) | (call, tr) <- Map.findWithDefault [] (cxName ctx) trimmed ], cxExternal = sizeExternal sizes, cxConstPs = constPs }, defn)
+            [ (file, ctx { cxLeast = Map.findWithDefault Map.empty (file, pos) least, cxNotNull = notNullAt nulls file, cxReturned = notNullReturned nulls file, cxQueues = qs, cxLinks = links, cxOnce = onces, cxInside = insides, cxSelf = selves, cxReports = not (byNameOnly (cxName ctx)), cxFlagged = fls, cxHolding = nodeFields, cxSwept = sweptIn env fls (cxTypes ctx) defn, cxBreaks = breaksIn broken (cxName ctx) defn, cxUncounted = [ (getLexeme n, what, cn, how) | (n, what, cn, how) <- Map.findWithDefault [] (Just (cxName ctx)) uncounted, n `elem` subnodes defn ], cxLetGo = letGoIn (cxName ctx) defn, cxAsks = asks, cxTrims = [ (position call, tr) | (call, tr) <- Map.findWithDefault [] (cxName ctx) trimmed, call `elem` subnodes defn ], cxExternal = sizeExternal sizes, cxConstPs = constPs }, defn)
             | (file, ns) <- files, (ctx, defn) <- concatMap (functionsIn env same lists held effects done) ns
             , let L pos _ _ = cxLoc ctx
             ]
@@ -4427,30 +4429,30 @@ checkLifetimes sizes nulls parsed =
             }
         groups = stronglyConnComp [ (name, name, callsOf ds) | (name, ds) <- Map.toList byName ]
         analyses = map snd (sortOn fst (concatMap snd (concat (fst (foldl' settle ([], Map.empty) groups)))))
-    in [ ErrorInfo (getLexeme n) [InFile file] (BreaksList (showNodePlain n) (flHolder fl <> "." <> flFirst fl) how) []
+    in [ ErrorInfo (getLexeme n) [InFile file] (BreaksList (unscopeStatic (showNodePlain n)) (flHolder fl <> "." <> flFirst fl) how) []
        | (file, ns) <- files
        , let tops = concatMap topSubnodes ns
        , (n, fl, how) <- nubOrd (Map.findWithDefault [] Nothing broken)
        , n `elem` tops
        ]
-       ++ [ ErrorInfo (getLexeme n) [InFile file] (BreaksCount what (fst (cnCount cn) <> "." <> snd (cnCount cn)) (cnMaker cn) (cnReleaser cn) how) []
+       ++ [ ErrorInfo (getLexeme n) [InFile file] (BreaksCount (unscopeStatic what) (fst (cnCount cn) <> "." <> snd (cnCount cn)) (unscopeStatic (cnMaker cn)) (unscopeStatic (cnReleaser cn)) how) []
           | (file, ns) <- files
           , let tops = concatMap topSubnodes ns
           , (n, what, cn, how) <- nubOrdOn (\(n, what, cn, how) -> (n, what, cnCount cn, how)) (Map.findWithDefault [] Nothing uncounted)
           , n `elem` tops
           ]
        ++ concat
-        [ [ ErrorInfo (flLoc fl) [InFile file] (MayBeFreed (flWhat fl) (flUse fl)) [] | fl <- failuresOf stmts ]
-          ++ [ ErrorInfo loc [InFile file] (FreedOnList what flag) [] | (loc, what, flag) <- nubOrd [ (loc, what, flag) | (_, _, evs) <- stmts, Unshown loc what flag <- evs ] ]
-          ++ [ ErrorInfo loc [InFile file] (BreaksList what list how) [] | (loc, what, list, how) <- nubOrd (cxBreaks ctx) ]
-          ++ [ ErrorInfo loc [InFile file] (BreaksCount what (fst (cnCount cn) <> "." <> snd (cnCount cn)) (cnMaker cn) (cnReleaser cn) how) []
+        [ [ ErrorInfo (flLoc fl) [InFile file] (MayBeFreed (unscopeStatic (flWhat fl)) (unscopeNullUse (flUse fl))) [] | fl <- failuresOf stmts ]
+          ++ [ ErrorInfo loc [InFile file] (FreedOnList (unscopeStatic what) flag) [] | (loc, what, flag) <- nubOrd [ (loc, what, flag) | (_, _, evs) <- stmts, Unshown loc what flag <- evs ] ]
+          ++ [ ErrorInfo loc [InFile file] (BreaksList (unscopeStatic what) list how) [] | (loc, what, list, how) <- nubOrd (cxBreaks ctx) ]
+          ++ [ ErrorInfo loc [InFile file] (BreaksCount (unscopeStatic what) (fst (cnCount cn) <> "." <> snd (cnCount cn)) (unscopeStatic (cnMaker cn)) (unscopeStatic (cnReleaser cn)) how) []
              | (loc, what, cn, how) <- nubOrdOn (\(loc, what, cn, how) -> (loc, what, cnCount cn, how)) (cxUncounted ctx) ]
           -- Verify that the final call of a counted-object releaser
           -- unconditionally frees the object regardless of return value.
-          ++ [ ErrorInfo (getLexeme f) [InFile file] (BreaksCount what (fst (cnCount cn) <> "." <> snd (cnCount cn)) (cnMaker cn) (cnReleaser cn) NotLetGo) []
+          ++ [ ErrorInfo (getLexeme f) [InFile file] (BreaksCount (unscopeStatic what) (fst (cnCount cn) <> "." <> snd (cnCount cn)) (unscopeStatic (cnMaker cn)) (unscopeStatic (cnReleaser cn)) NotLetGo) []
              | (f, i, what, cn) <- cxLetGo ctx
              , not (any (\fr -> fsRoot fr == Param i && null (fsSteps fr) && not (fsUnlessNull fr) && fsSure fr) (calleeFrees ctx f)) ]
-          ++ [ ErrorInfo (Just (cxLoc ctx)) [InFile file] (LeftFreed what (cxName ctx)) []
+          ++ [ ErrorInfo (Just (cxLoc ctx)) [InFile file] (LeftFreed (unscopeStatic what) (unscopeStatic (cxName ctx))) []
              | what <- nubOrd
                  [ what
                  | (facts, returned, _) <- snd (endsOf ctx cfg stmts)

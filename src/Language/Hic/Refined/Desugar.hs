@@ -8,6 +8,8 @@
 -- inlining getter calls to field accesses and expanding statement macros).
 module Language.Hic.Refined.Desugar
     ( desugar
+    , scopeStatics
+    , unscopeStatic
     , inlineGetters
     , settleDefined
     , nameConditionCalls
@@ -17,12 +19,13 @@ module Language.Hic.Refined.Desugar
 
 import qualified Control.Monad.State                 as State
 import           Data.Bifunctor                      (bimap)
+import           Data.Char                           (isDigit)
 import           Data.Fix                            (Fix (..), unFix)
 import           Data.Foldable                       (traverse_)
-import           Data.List                           (mapAccumL)
+import           Data.List                           (isSuffixOf, mapAccumL)
 import           Data.Map.Strict                     (Map)
 import qualified Data.Map.Strict                     as Map
-import           Data.Maybe                          (isJust)
+import           Data.Maybe                          (isJust, mapMaybe)
 import           Data.Set                            (Set)
 import qualified Data.Set                            as Set
 import           Data.Text                           (Text)
@@ -30,14 +33,100 @@ import qualified Data.Text                           as T
 import           Language.Cimple                     (Lexeme (..), NodeF (..))
 import qualified Language.Cimple                     as C
 import           Language.Cimple.Pretty              (showNodePlain)
-import           Language.Hic.Core.AstUtils          (unwrapParam)
+import           Language.Hic.Core.AstUtils          (getParamName, unwrapParam)
 import           Language.Hic.Refined.BufferSize.Env (subnodes)
 
 type Node = C.Node (Lexeme Text)
 
 -- | Apply all desugaring passes in order.
 desugar :: [(FilePath, [Node])] -> [(FilePath, [Node])]
-desugar = unrollSmallLoops . nameConditionCalls . inlineGetters . storeInitialisers . settleDefined . writeOutMacros . splitBuilds . dropDisabled
+desugar = unrollSmallLoops . nameConditionCalls . inlineGetters . storeInitialisers . scopeStatics . settleDefined . writeOutMacros . splitBuilds . dropDisabled
+
+-- | Alpha-rename colliding file-local @static@ functions in @.c@ files so
+-- downstream analyses keyed by bare function name cannot mix unrelated
+-- translation units. Non-colliding names are left untouched. Same-file
+-- @#ifdef@ variants (and 'splitBuilds' copies sharing a 'FilePath') receive the
+-- same @#tu<n>@ suffix, and parameter/local shadowing is respected.
+scopeStatics :: [(FilePath, [Node])] -> [(FilePath, [Node])]
+scopeStatics files =
+    [ (path, if ".c" `isSuffixOf` path then rewriteFor path nodes else nodes)
+    | (path, nodes) <- files
+    ]
+  where
+    staticsOf nodes = Set.fromList
+        [ name
+        | Fix n <- concatMap subnodes nodes
+        , Fix (FunctionPrototype _ (L _ _ name) _) <- case n of
+            FunctionDefn C.Static proto _ -> [proto]
+            FunctionDecl C.Static proto   -> [proto]
+            _                             -> []
+        ]
+    globalsOf nodes = Set.fromList
+        [ name
+        | Fix n <- concatMap subnodes nodes
+        , Fix (FunctionPrototype _ (L _ _ name) _) <- case n of
+            FunctionDefn sc proto _ | sc /= C.Static -> [proto]
+            FunctionDecl sc proto | sc /= C.Static   -> [proto]
+            _                                        -> []
+        ]
+    staticsByPath = Map.fromListWith (<>)
+        [ (path, staticsOf nodes) | (path, nodes) <- files, ".c" `isSuffixOf` path ]
+    pathIds = Map.fromList (zip (Map.keys staticsByPath) [1 :: Int ..])
+    staticCounts = Map.fromListWith (+)
+        [ (name, 1 :: Int) | names <- Map.elems staticsByPath, name <- Set.toList names ]
+    allGlobals = foldMap (globalsOf . snd) files
+    colliding name = Map.findWithDefault 0 name staticCounts > 1 || Set.member name allGlobals
+    rewriteFor path nodes =
+        let idx = Map.findWithDefault 0 path pathIds
+            rename = Map.fromList
+                [ (name, name <> "#tu" <> T.pack (show idx))
+                | name <- Set.toList (Map.findWithDefault Set.empty path staticsByPath)
+                , colliding name
+                ]
+        in if Map.null rename then nodes else map (go rename Set.empty) nodes
+    go rename shadowed (Fix node) = case node of
+        FunctionDefn C.Static (Fix (FunctionPrototype ret l ps)) body ->
+            let ps' = map (go rename shadowed) ps
+                shadowed' = shadowed <> Set.fromList (mapMaybe getParamName ps)
+            in Fix (FunctionDefn C.Static (Fix (FunctionPrototype (go rename shadowed ret) (renLex l) ps')) (go rename shadowed' body))
+        FunctionDecl C.Static (Fix (FunctionPrototype ret l ps)) ->
+            Fix (FunctionDecl C.Static (Fix (FunctionPrototype (go rename shadowed ret) (renLex l) (map (go rename shadowed) ps))))
+        FunctionDefn sc (Fix (FunctionPrototype ret l ps)) body ->
+            let ps' = map (go rename shadowed) ps
+                shadowed' = shadowed <> Set.fromList (mapMaybe getParamName ps)
+            in Fix (FunctionDefn sc (Fix (FunctionPrototype (go rename shadowed ret) l ps')) (go rename shadowed' body))
+        CallbackDecl ty l ->
+            Fix (CallbackDecl ty (renLex l))
+        PreprocDefineMacro l ps body ->
+            let shadowed' = shadowed <> Set.fromList [ p | Fix (MacroParam (L _ _ p)) <- ps ]
+            in Fix (PreprocDefineMacro l ps (go rename shadowed' body))
+        CompoundStmt stmts ->
+            Fix (CompoundStmt (snd (mapAccumL (stepStmt rename) shadowed stmts)))
+        ForStmt initS cond stepS body ->
+            let (shadowed', initS') = stepStmt rename shadowed initS
+            in Fix (ForStmt initS' (go rename shadowed' cond) (go rename shadowed' stepS) (go rename shadowed' body))
+        VarExpr l@(L _ _ v)
+            | Set.notMember v shadowed -> Fix (VarExpr (renLex l))
+            | otherwise                -> Fix (VarExpr l)
+        _ -> Fix (fmap (go rename shadowed) node)
+      where
+        renLex l@(L p c name) = maybe l (L p c) (Map.lookup name rename)
+    stepStmt rename shadowed s = case unFix s of
+        VarDeclStmt d@(Fix (VarDecl _ (L _ _ v) _)) mInit ->
+            (Set.insert v shadowed, Fix (VarDeclStmt (go rename shadowed d) (go rename shadowed <$> mInit)))
+        _ -> (shadowed, go rename shadowed s)
+
+-- | Strip @#tu<digits>@ disambiguation suffixes introduced by 'scopeStatics'
+-- from either a bare identifier or a rendered expression.
+unscopeStatic :: Text -> Text
+unscopeStatic t = case T.breakOn "#tu" t of
+    (_, rest) | T.null rest -> t
+    (pre, rest) ->
+        let after = T.drop 3 rest
+            (digits, tail') = T.span isDigit after
+        in if not (T.null digits)
+           then pre <> unscopeStatic tail'
+           else pre <> "#tu" <> unscopeStatic after
 
 -- | Strip enclosing parentheses from an expression.
 unparen :: Node -> Node
