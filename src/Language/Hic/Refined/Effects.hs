@@ -39,6 +39,7 @@ module Language.Hic.Refined.Effects
     , slotFlows
     , bytesThrough
     , rawStructs
+    , publicStructs
     , releasedAt
     ) where
 
@@ -895,6 +896,11 @@ bytesThrough sm types f args j = case f of
 -- | Struct types that raw byte writes may overwrite.
 rawStructs :: Summaries -> Set Text
 rawStructs sm = Set.fromList [ st | (st, 0) <- Set.toList (smRaw sm), Map.member st (envStructs (smEnv sm)) ]
+
+-- | Struct and union tags defined in public headers when analysing under
+-- 'ClosedExcept', or 'Nothing' under 'OpenWorld'.
+publicStructs :: Summaries -> Maybe (Set Text)
+publicStructs = smPublic
 
 -- | Compute types that raw byte writes may overwrite. Include pointees
 -- converted to another pointer type at a byte-writing call, cast, assignment or

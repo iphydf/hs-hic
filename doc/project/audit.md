@@ -306,7 +306,7 @@ without separating layer 4.
     `inlinedCall.fits` to `itHolds`). `preconditionsOf`/`neverReturns`
     (false-positive-only, 0 hits in `c-toxcore`) is intentionally deferred.
 
-- [ ] **Other localized bugs in `BufferSize`, `Nullability`, `Escape`, `Held`,
+- [x] **Other localized bugs in `BufferSize`, `Nullability`, `Escape`, `Held`,
   and `Callbacks` [MEDIUM-HIGH]**
   - `BufferSize/Callbacks.hs:100-107, 136`: `assignedIn` applies `nub`, making
     `length (filter (== obj) assigned) <= 1` always true (`w = w1; w->cb = h;
@@ -394,6 +394,28 @@ without separating layer 4.
     elapsed, `116.64 GB` heap, `598.4 MB` max residency) has 0 errors in
     `toxcore` + `toxav` and 0 non-timing diff vs Fix #13 (`222` in
     `third_party/cmp`).
+  - *Fixed* (Fix #15, `Effects.hs`, `BufferSize.hs`, `Nullability.hs`):
+    exported `publicStructs` (`smPublic`) from `Effects.hs`; computed
+    `externalStructs` in `BufferSize.hs` (all `.h` structs/unions under
+    `OpenWorld`, or `smPublic` under `ClosedExcept`, closed over
+    `structsWithin`), gated `growingFields`, `boundFields`, `envFieldRanges`,
+    and `envFields` on it, exported `sizeExternal`, and passed
+    `sizeWithBytes <> sizeExternal` into `Nullability.besideIn`. Added 5
+    regression specs in `BufferSizeSpec.hs` and `NullabilitySpec.hs`. `bazel
+    test //hs-hic:testsuite` passes (`2429 examples, 0 failures, 15 pending` in
+    `30.5s`, 0 new warnings); `-c opt` `c-toxcore` (`83.52s` CPU / `83.50s`
+    elapsed, `111.33 GB` heap, `611.1 MB` max residency, 17 pre-existing
+    warnings) reports 154 new findings (148 BufferSize, 6 Nullability: 81 in
+    `group_chats.c`, 40 `Messenger.c`, 23 `group_connection.c`, 5
+    `group_moderation.c`, 3 `friend_connection.c`, 2 `tox.c`; `222` unchanged
+    in `third_party/cmp`). All 154 come from the single transitive include
+    chain `toxav/groupav.h -> toxcore/group.h -> toxcore/Messenger.h ->
+    group_common.h, friend_connection.h` because `--called-outside` includes
+    `toxav/groupav.h`'s 7 functions called from unanalysed `toxav/toxav_old.c`
+    (which genuinely includes `Messenger.h` and dereferences `tox->m`); the
+    other 35 headers matching `--called-outside` add 0 findings. (Note:
+    `os_realloc`/`os_secure_realloc` remain untouched because `hs-cimple`
+    `Parser.y:752-756` rejects `GNU_ALLOC_SIZE` on `static` functions.)
 
 ## 1.2 Lifetimes, Effects, Handlers, Owners, Linked, Counted, SameObjects, Desugar
 
@@ -1203,10 +1225,7 @@ false-positive risk, and reachability (Fixes #1-#9 are already ticked above):
    *(done)*
 5. **Localized fixes in `Callbacks`, `Held`, `Escape`, `Nullability`,
    `BufferSize`, and `Env`:** *(done)*
-6. **Public-struct gating:** apply `smPublic` to `boundFields`,
-   `envFieldRanges`, `envFields`, `besideIn`, and `growingFields`. This has 0
-   impact under `ClosedExcept` and affects ~50 structs under `OpenWorld`.
-   Isolate in a separate pass.
+6. **Public-struct gating:** *(done)*
 7. **`Integers.hs` + `BufferSize.hs` conversions and UB:** first fix type and
    conversion rules (`size_t` vs `unsigned long`, `itHolds`, missing
    Cimple-valid types, `itMayBeSigned`, compound-assign/init conversions), then

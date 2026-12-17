@@ -61,6 +61,7 @@ import           Language.Hic.Core.Errors                 (Context (..),
 import           Language.Hic.Refined.BufferSize          (Known (..), Sizes,
                                                            leastBefore,
                                                            sizeClosed,
+                                                           sizeExternal,
                                                            sizeSummaries,
                                                            sizeUnreached,
                                                            sizeWithBytes)
@@ -1880,7 +1881,7 @@ analyseNullability sizes parsed =
             | n <= 0 = os
             | otherwise = let os' = outSetsIn (fnsWith decls0 { dOutSets = os }) in if os' == os then os else settle (n - 1) os'
         defns0 = [ (ctx, defn) | (ctx, _, defn) <- fns0 ]
-        decls = decls0 { dBeside = besideIn env (sizeWithBytes sizes) (verifiedSetters (sizeClosed sizes) defns0) defns0, dOutSets = outSets }
+        decls = decls0 { dBeside = besideIn env (sizeWithBytes sizes <> sizeExternal sizes) (verifiedSetters (sizeClosed sizes) defns0) defns0, dOutSets = outSets }
         least = leastBefore sizes
         summaries = sizeSummaries sizes
         events =

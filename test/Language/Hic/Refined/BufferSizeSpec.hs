@@ -6988,3 +6988,99 @@ spec = describe "Buffer sizes" $ do
             [ "static uint16_t add16(uint16_t a, uint16_t b) { return a + b; }"
             , "void bad(uint16_t a, uint16_t b) { if (a == 40000 && b == 40000) { uint32_t r = add16(a, b); assert(r == 80000); } }"
             ] `shouldBeShort` ["assert r == 80000"]
+
+        describe "public-struct and OpenWorld gating" $ do
+            it "gates envFieldRanges on header structs under OpenWorld and public structs under ClosedExcept" $ do
+                let pubHdr =
+                        [ "typedef struct Inner { uint32_t m; } Inner;"
+                        , "typedef struct Pub { uint32_t n; Inner in_val; } Pub;"
+                        , "void set_pub(Pub *_Nonnull p);"
+                        , "uint8_t read_pub(const Pub *_Nonnull p);"
+                        ]
+                    privHdr =
+                        [ "typedef struct Inner { uint32_t m; } Inner;"
+                        , "typedef struct Pub { uint32_t n; Inner in_val; } Pub;"
+                        ]
+                    fwdHdr =
+                        [ "typedef struct Pub Pub;"
+                        , "void set_pub(Pub *_Nonnull p);"
+                        , "uint8_t read_pub(const Pub *_Nonnull p);"
+                        ]
+                    impl =
+                        [ "void set_pub(Pub *_Nonnull p) { p->n = 4; p->in_val.m = 2; }"
+                        , "uint8_t read_pub(const Pub *_Nonnull p) { uint8_t a[8]; return a[p->n] + a[p->in_val.m]; }"
+                        ]
+                    out = ClosedExcept (Set.fromList ["set_pub", "read_pub"])
+                openErrs <- filesSizeErrors [("pub.h", pubHdr), ("impl.c", impl)]
+                openErrs `shouldSatisfy` ((== 2) . length)
+                pubErrs <- filesSizeErrorsIn out [("pub.h", pubHdr), ("impl.c", impl)]
+                pubErrs `shouldSatisfy` ((== 2) . length)
+                privErrs <- filesSizeErrorsIn out [("pub.h", fwdHdr), ("priv.h", privHdr), ("impl.c", impl)]
+                privErrs `shouldMatchList` []
+
+            it "gates boundFields on header structs under OpenWorld and public structs under ClosedExcept" $ do
+                let pubHdr =
+                        [ "typedef struct Cnt { uint32_t n; } Cnt;"
+                        , "void inc_cnt(Cnt *_Nonnull c);"
+                        , "uint8_t read_cnt(const Cnt *_Nonnull c);"
+                        ]
+                    privHdr = ["typedef struct Cnt { uint32_t n; } Cnt;"]
+                    fwdHdr = ["typedef struct Cnt Cnt;", "void inc_cnt(Cnt *_Nonnull c);", "uint8_t read_cnt(const Cnt *_Nonnull c);"]
+                    impl =
+                        [ "void inc_cnt(Cnt *_Nonnull c) { if (c->n >= 4) { return; } ++c->n; }"
+                        , "uint8_t read_cnt(const Cnt *_Nonnull c) { uint8_t a[8]; return a[c->n]; }"
+                        ]
+                    out = ClosedExcept (Set.fromList ["inc_cnt", "read_cnt"])
+                filesSizeErrors [("pub.h", pubHdr), ("impl.c", impl)] >>= (`shouldSatisfy` any ("a[c->n]" `T.isInfixOf`))
+                filesSizeErrorsIn out [("pub.h", pubHdr), ("impl.c", impl)] >>= (`shouldSatisfy` any ("a[c->n]" `T.isInfixOf`))
+                filesSizeErrorsIn out [("pub.h", fwdHdr), ("priv.h", privHdr), ("impl.c", impl)] >>= (`shouldMatchList` [])
+
+            it "gates envFields pointer sizes on header structs under OpenWorld and public structs under ClosedExcept" $ do
+                let pubHdr =
+                        [ "typedef struct Holder { uint8_t *buf; } Holder;"
+                        , "void init_h(Holder *_Nonnull h);"
+                        , "void read_h(const Holder *_Nonnull h);"
+                        ]
+                    privHdr = ["typedef struct Holder { uint8_t *buf; } Holder;"]
+                    fwdHdr = ["typedef struct Holder Holder;", "void init_h(Holder *_Nonnull h);", "void read_h(const Holder *_Nonnull h);"]
+                    impl =
+                        [ "void take8(const uint8_t b[8]);"
+                        , "void init_h(Holder *_Nonnull h) { uint8_t *p = (uint8_t *)malloc(8); if (p != nullptr) { h->buf = p; } }"
+                        , "void read_h(const Holder *_Nonnull h) { if (h->buf != nullptr) { take8(h->buf); } }"
+                        ]
+                    out = ClosedExcept (Set.fromList ["init_h", "read_h"])
+                filesSizeErrors [("pub.h", pubHdr), ("impl.c", impl)] >>= (`shouldSatisfy` any ("take8" `T.isInfixOf`))
+                filesSizeErrorsIn out [("pub.h", pubHdr), ("impl.c", impl)] >>= (`shouldSatisfy` any ("take8" `T.isInfixOf`))
+                filesSizeErrorsIn out [("pub.h", fwdHdr), ("priv.h", privHdr), ("impl.c", impl)] >>= (`shouldMatchList` [])
+
+            it "gates growingFields on public structs under ClosedExcept" $ do
+                let srvDef = "typedef struct Server { int *_Nullable socks; uint16_t num_socks; } Server;"
+                    pubHdr =
+                        [ srvDef
+                        , "void server_listen(Server *_Nonnull s);"
+                        ]
+                    fwdHdr =
+                        [ "typedef struct Server Server;"
+                        , "void server_listen(Server *_Nonnull s);"
+                        ]
+                    impl =
+                        [ "typedef void handler_cb(void *_Nullable obj, uint32_t key);"
+                        , "typedef struct Watch { handler_cb *_Nullable handler; void *_Nullable obj; uint32_t key; } Watch;"
+                        , "static Watch *_Nullable watch_add(handler_cb *_Nullable handler, void *_Nullable obj, uint32_t key) {"
+                        , "  Watch *w = (Watch *)calloc(1, sizeof(Watch));"
+                        , "  if (w == nullptr) { return nullptr; }"
+                        , "  w->handler = handler; w->obj = obj; w->key = key; return w;"
+                        , "}"
+                        , "void watch_run(const Watch *_Nonnull w) { if (w->handler != nullptr) { w->handler(w->obj, w->key); } }"
+                        , "static void on_listen(void *_Nullable obj, uint32_t key) {"
+                        , "  Server *s = (Server *)obj;"
+                        , "  if (s == nullptr) { return; }"
+                        , "  s->socks[key & 65535] = 1;"
+                        , "}"
+                        , "void server_listen(Server *_Nonnull s) {"
+                        , "  for (uint32_t i = 0; i < s->num_socks; ++i) { watch_add(on_listen, s, ((uint32_t)1 << 16) | i); }"
+                        , "}"
+                        ]
+                    out = ClosedExcept (Set.fromList ["watch_run", "server_listen"])
+                filesSizeErrorsIn out [("pub.h", pubHdr), ("impl.c", impl)] >>= (`shouldSatisfy` any ("s->socks" `T.isInfixOf`))
+                filesSizeErrorsIn out [("pub.h", fwdHdr), ("priv.h", [srvDef]), ("impl.c", impl)] >>= (`shouldMatchList` [])

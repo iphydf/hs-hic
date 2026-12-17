@@ -27,6 +27,7 @@ module Language.Hic.Refined.BufferSize
     , sizeCounted
     , sizeSummaries
     , sizeWithBytes
+    , sizeExternal
     , analyseBufferSizes
     , analyseBufferSizesWith
     , sizeErrors
@@ -91,6 +92,7 @@ import           Language.Hic.Refined.Effects              (Effects (..), Loc,
                                                             footprint,
                                                             functionTargets,
                                                             mayChange,
+                                                            publicStructs,
                                                             rawStructs,
                                                             releasedAt,
                                                             scopeMacros,
@@ -5414,7 +5416,7 @@ boundFields :: Set.Set Text -> [Function] -> [(Set.Set Text, Set.Set (Text, Text
 boundFields withBytes functions0 mentions bounds (done, env) = go candidates
   where
     current k = Map.findWithDefault unknownRange k (envFieldRanges env)
-    candidates = Map.filterWithKey (\k b -> Set.notMember (fst k) withBytes && maybe True (> b) (rHigh (current k))) bounds
+    candidates = Map.filterWithKey (\k b -> Set.notMember (T.takeWhile (/= '@') (fst k)) withBytes && maybe True (> b) (rHigh (current k))) bounds
     go caps
         | Map.null caps = Nothing
         | Map.size held == Map.size caps = Just (env', done')
@@ -7210,6 +7212,10 @@ data Sizes = Sizes
     , szWithBytes :: Set.Set Text
       -- ^ Structs (and nested by-value members) with fields that unions,
       -- non-zero initialisers or raw byte stores may overwrite.
+    , szExternal  :: Set.Set Text
+      -- ^ Structs and unions (closed over embedded by-value members) exposed to
+      -- external code: public-header aggregates under 'ClosedExcept', or all
+      -- header aggregates under 'OpenWorld'.
     }
 
 -- | Struct field counting live objects created by one function and released by
@@ -7258,6 +7264,11 @@ sizeSummaries = szSummaries
 
 sizeWithBytes :: Sizes -> Set.Set Text
 sizeWithBytes = szWithBytes
+
+-- | Structs and unions exposed to external code (closed over embedded by-value
+-- members), excluded from closed-world field invariants.
+sizeExternal :: Sizes -> Set.Set Text
+sizeExternal = szExternal
 
 sizeErrors :: Sizes -> [ErrorInfo p]
 sizeErrors Sizes{szAnalysed = analysed} = nubOrdOn (\e -> show (errLoc e, errContext e, errType e))
@@ -7480,6 +7491,19 @@ analyseBufferSizesWith world parsed =
                     , ctPointers u == 0
                     , Map.member (ctName u) (envStructs env0) ]
             in if set' == set then set else inStructs set'
+        headerAggregates = Set.fromList
+            [ n
+            | (file, nodes) <- files
+            , ".h" `isSuffixOf` file
+            , node <- nodes
+            , Fix m <- subnodes node
+            , n <- case m of
+                Struct (L _ _ s) _ -> [s]
+                Union (L _ _ s) _  -> [s]
+                _                  -> []
+            ]
+        externalStructs = structsWithin env0 (fromMaybe headerAggregates (publicStructs storeSummaries))
+        blocked = withBytes <> externalStructs
         -- Opaque structs (defined only in @.c@ files) constructed solely via
         -- 'freshObjects' allocations. Initial field ranges derive from
         -- 'madeFields' instead of defaulting to 0.
@@ -7491,7 +7515,7 @@ analyseBufferSizesWith world parsed =
         -- Retain only live-object counters where both maker and releaser are
         -- closed.
         counted = filter (\cn -> all (`Set.member` closed') [cnMaker cn, cnReleaser cn]) (countedFields functions0)
-        withClosed = known { envClosed = closed', envFollowed = fresh, envGrowing = growingFields known withBytes (concatMap snd files), envLive = Set.fromList (map cnCount counted) }
+        withClosed = known { envClosed = closed', envFollowed = fresh, envGrowing = growingFields known blocked (concatMap snd files), envLive = Set.fromList (map cnCount counted) }
         -- Detect callback registrations once closed functions are known, then
         -- re-analyze functions touching callback structs or registrars.
         registered = registeredIn withClosed withBytes (concatMap snd files)
@@ -7515,23 +7539,23 @@ analyseBufferSizesWith world parsed =
         (firstCopied, knownCopied)
             | null copies = (firstRegistered, knownRegistered)
             | otherwise = calleesFirst withCopies (zip functions1 (map fst mentions1)) reCopied firstRegistered
-        settledFirst = summaries initialised withBytes functions1 mentions1 FirstRound knownCopied summaryRounds firstCopied
+        settledFirst = summaries initialised blocked externalStructs functions1 mentions1 FirstRound knownCopied summaryRounds firstCopied
         -- Verify candidate field upper bounds ('comparedBounds') after initial
         -- convergence so nothing depends on unverified bounds, then re-settle
         -- with surviving bounds.
         bounds = Map.fromListWith max (concatMap comparedBounds functions1)
-        bounded' = boundFields withBytes functions1 mentions1 bounds settledFirst
-        settledAll = maybe (fst settledFirst) (\(env', done') -> fst (summaries initialised withBytes functions1 mentions1 Safe env' summaryRounds done')) bounded'
+        bounded' = boundFields blocked functions1 mentions1 bounds settledFirst
+        settledAll = maybe (fst settledFirst) (\(env', done') -> fst (summaries initialised blocked externalStructs functions1 mentions1 Safe env' summaryRounds done')) bounded'
         analysed = filter (not . fnSuperseded . anFunction) (map fst (Map.elems settledAll))
-    in Sizes analysed storeSummaries closed' counted (neverRun (closed' `Set.difference` fst asValues) unnamed functions0) withBytes
+    in Sizes analysed storeSummaries closed' counted (neverRun (closed' `Set.difference` fst asValues) unnamed functions0) withBytes externalStructs
   where
     -- Iterate interprocedural summaries (returns, field ranges/sizes, caller
     -- arguments, and requirements) to fixpoint, re-analyzing only functions
     -- affected by changed summaries. Any pointer field assigned an unknown
     -- size drops its size summary.
-    summaries initialised withBytes functions0 mentions phase env n done
+    summaries initialised withBytes externalStructs functions0 mentions phase env n done
         | not changed = (done, env)
-        | n <= 1, Checking safe _ _ <- phase = summaries initialised withBytes functions0 mentions (FallingBack safe) env' summaryRounds done'
+        | n <= 1, Checking safe _ _ <- phase = summaries initialised withBytes externalStructs functions0 mentions (FallingBack safe) env' summaryRounds done'
         | n <= 1 =
             let fallback = case phase of
                     FallingBack safe -> safe
@@ -7547,12 +7571,13 @@ analyseBufferSizesWith world parsed =
                     , envSlots = Map.empty
                     }
             in (fst (calleesFirst safeEnv (zip functions0 (map fst mentions)) (const True) done'), safeEnv)
-        | otherwise = summaries initialised withBytes functions0 mentions phase' env' (n - 1) done'
+        | otherwise = summaries initialised withBytes externalStructs functions0 mentions phase' env' (n - 1) done'
       where
         analysed = filter (not . fnSuperseded . anFunction) (map fst (Map.elems done))
         named = namedSummaries env analysed
-        fields = Map.mapMaybe id $ Map.fromListWith (\a b -> min <$> a <*> b)
-            (initialised ++ concatMap (suStores . anSummary) analysed)
+        fields = Map.filterWithKey (\(st, _) _ -> Set.notMember (T.takeWhile (/= '@') st) externalStructs) $
+            Map.mapMaybe id $ Map.fromListWith (\a b -> min <$> a <*> b)
+                (initialised ++ concatMap (suStores . anSummary) analysed)
         -- Aggregate integer field ranges across all stores (hulling with 0 for
         -- zero-initialized structs, or 'suMadeFields' for 'envFollowed'
         -- structs, and excluding @withBytes@ structs). Round 1 uses optimistic

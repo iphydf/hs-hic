@@ -1107,3 +1107,19 @@ spec = describe "Nullability" $ do
                     , "int bad_two(const StT *_Nonnull t) { return t->cb != nullptr ? *t->obj : 0; }"
                     ]
                 errs `shouldMatchList` ["deref s->obj", "deref t->obj"]
+
+            it "gates besideIn on header structs under OpenWorld and public structs under ClosedExcept" $ do
+                let check world files = do
+                        parsed <- traverse (traverse mustParseNodes) files
+                        return [ describe' (errType ei) | ei <- checkNullability (analyseBufferSizesWith world parsed) parsed ]
+                    pairDef = "typedef struct Pair { int *_Nullable cb; int *_Nullable obj; } Pair;"
+                    pubHdr = [pairDef, "void set_pair(Pair *_Nonnull p, int *_Nonnull x);", "int use_pair(const Pair *_Nonnull p);"]
+                    fwdHdr = ["typedef struct Pair Pair;", "void set_pair(Pair *_Nonnull p, int *_Nonnull x);", "int use_pair(const Pair *_Nonnull p);"]
+                    impl =
+                        [ "void set_pair(Pair *_Nonnull p, int *_Nonnull x) { p->cb = x; p->obj = x; }"
+                        , "int use_pair(const Pair *_Nonnull p) { return p->cb != nullptr ? *p->obj : 0; }"
+                        ]
+                    out = ClosedExcept (Set.fromList ["set_pair", "use_pair"])
+                check OpenWorld [("pub.h", pubHdr), ("impl.c", impl)] >>= (`shouldMatchList` ["deref p->obj"])
+                check out [("pub.h", pubHdr), ("impl.c", impl)] >>= (`shouldMatchList` ["deref p->obj"])
+                check out [("pub.h", fwdHdr), ("priv.h", [pairDef]), ("impl.c", impl)] >>= (`shouldMatchList` [])
