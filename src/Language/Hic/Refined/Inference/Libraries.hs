@@ -10,6 +10,8 @@ module Language.Hic.Refined.Inference.Libraries
     , inOutLengths
     , fieldLengths
     , fieldAtMost
+    , typeSizeAtMost
+    , outFieldAtLeast
     ) where
 
 import           Data.Bifunctor     (first)
@@ -181,6 +183,9 @@ libraryDecls = map (foldFix (Fix . first (fmap windowsName))) $ either (error . 
     , "    int64_t lease_obtained;"
     , "    int64_t lease_expires;"
     , "} Win_Ip_Adapter_Info;"
+    , "typedef union Win_Large_Integer {"
+    , "    int64_t QuadPart;"
+    , "} Win_Large_Integer;"
     ]
 
 -- | Maps placeholder struct names used in 'libraryDecls' back to the real
@@ -188,6 +193,7 @@ libraryDecls = map (foldFix (Fix . first (fmap windowsName))) $ either (error . 
 windowsName :: Text -> Text
 windowsName = \case
     "Win_Ip_Adapter_Info" -> "IP_ADAPTER_INFO"
+    "Win_Large_Integer"   -> "LARGE_INTEGER"
     t                     -> t
 
 -- | Maps callback typedef names to @(bufferParamIndex, lengthParamIndex)@
@@ -220,4 +226,22 @@ fieldAtMost = Map.fromList
 inOutLengths :: Map Text Text
 inOutLengths = Map.fromList
     [ ("ifconf", "ifc_len")
+    ]
+
+-- | Upper bounds on @sizeof@ for opaque OS types whose exact size varies by
+-- platform. POSIX guarantees @sockaddr_storage@ (128 bytes) holds every socket
+-- address family.
+typeSizeAtMost :: Map Text Integer
+typeSizeAtMost = Map.fromList
+    [ ("sockaddr_in", 128)
+    , ("sockaddr_in6", 128)
+    ]
+
+-- | Lower bounds written to struct fields of out-parameters by undeclared OS
+-- functions, as @(paramIndex, fieldName, lowerBound)@. On Windows XP and later,
+-- @QueryPerformanceFrequency@ always succeeds and writes a strictly positive
+-- frequency (counts per second) to @lpFrequency->QuadPart@.
+outFieldAtLeast :: Map Text [(Int, Text, Integer)]
+outFieldAtLeast = Map.fromList
+    [ ("QueryPerformanceFrequency", [(0, "QuadPart", 1)])
     ]

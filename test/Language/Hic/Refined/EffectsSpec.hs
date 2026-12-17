@@ -316,3 +316,20 @@ spec = describe "Effects" $ do
             let env = collectEnv nodes
                 sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
             Set.member "Bad" (rawStructs sm) `shouldBe` True
+
+        it "respects parameter shadowing inside doc-commented functions in slotFlows" $ do
+            nodes <- mustParseNodes
+                [ "typedef int outer_cb(void *obj);"
+                , "typedef int inner_cb(void *obj);"
+                , "typedef struct Box { outer_cb *outer; inner_cb *inner; } Box;"
+                , "static int shared_name(void *obj) { return obj != nullptr ? 1 : 0; }"
+                , "static int real_outer(void *obj) { return obj == nullptr ? 1 : 0; }"
+                , "/** Set outer callback using a parameter with the same name as a static function. */"
+                , "void set_outer(Box *b, outer_cb *shared_name) { b->outer = shared_name; }"
+                , "void set_inner(Box *b, inner_cb *cb) { b->inner = cb; }"
+                , "void init(Box *b) { set_inner(b, &shared_name); set_outer(b, &real_outer); }"
+                ]
+            let env = collectEnv nodes
+                sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
+            targetsOf sm "outer_cb" `shouldBe` ["real_outer"]
+            targetsOf sm "inner_cb" `shouldBe` ["shared_name"]

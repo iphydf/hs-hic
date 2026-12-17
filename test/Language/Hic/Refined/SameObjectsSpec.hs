@@ -229,18 +229,21 @@ spec = describe "SameObjects" $ do
                 ]
             Set.member ("Con", "parent") (sfKept sf) `shouldBe` False
 
-        it "does not treat a GNU_ALLOC_SIZE wrapper around realloc as fresh" $ do
+        it "infers a wrapper calling memory_realloc_cb as a reallocator, not fresh" $ do
             sf <- factsOf
-                [ "typedef struct Memory { int dummy; } Memory;"
-                , "GNU_ALLOC_SIZE(3) void *_Nullable mem_brealloc(const Memory *_Nonnull mem, void *_Nullable ptr, uint32_t size);"
+                [ "GNU_ALLOC_SIZE(3) typedef void *_Nullable memory_realloc_cb(void *_Nullable self, void *_Nullable ptr, uint32_t size);"
+                , "typedef struct Memory_Funcs { memory_realloc_cb *_Nonnull realloc_callback; } Memory_Funcs;"
+                , "typedef struct Memory { const Memory_Funcs *_Nonnull funcs; void *_Nullable user_data; } Memory;"
+                , "GNU_ALLOC_SIZE(3) void *_Nullable mem_brealloc(const Memory *_Nonnull mem, void *_Nullable ptr, uint32_t size) { return mem->funcs->realloc_callback(mem->user_data, ptr, size); }"
                 , "typedef struct Con { void *_Nullable parent; } Con;"
                 , "Con *_Nullable fake_new(const Memory *_Nonnull mem, void *_Nullable old, void *_Nullable parent) { Con *c = (Con *)mem_brealloc(mem, old, (uint32_t)sizeof(Con)); if (c == nullptr) { return nullptr; } c->parent = parent; return c; }"
                 ]
             Set.member ("Con", "parent") (sfKept sf) `shouldBe` False
 
-        it "does not treat an opaque GNU_ALLOC_SIZE function taking a mutable void * as fresh" $ do
+        it "infers a transitive wrapper calling realloc as a reallocator regardless of name" $ do
             sf <- factsOf
-                [ "GNU_ALLOC_SIZE(2) void *_Nullable resize_buf(void *_Nullable ptr, uint32_t size);"
+                [ "GNU_ALLOC_SIZE(2) void *_Nullable grow_slot(void *_Nullable ptr, uint32_t size) { return realloc(ptr, size); }"
+                , "GNU_ALLOC_SIZE(2) void *_Nullable resize_buf(void *_Nullable ptr, uint32_t size) { return grow_slot(ptr, size); }"
                 , "typedef struct Con { void *_Nullable parent; } Con;"
                 , "Con *_Nullable fake_new(void *_Nullable old, void *_Nullable parent) { Con *c = (Con *)resize_buf(old, (uint32_t)sizeof(Con)); if (c == nullptr) { return nullptr; } c->parent = parent; return c; }"
                 ]

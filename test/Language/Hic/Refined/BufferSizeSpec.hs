@@ -2175,7 +2175,7 @@ spec = describe "Buffer sizes" $ do
             items (add "(int)index" ++ [ "void shrink(Items *s) { s->items_capacity = 0; }" ])
                 `shouldBeShort` ["s->items_capacity shrinks under s->lookup for s->items"]
 
-        let counted drop =
+        let counted beforeClear =
                 [ "typedef struct Table { uint32_t n; uint32_t capacity; int *ids; } Table;"
                 , "int table_find(const Table *t, uint32_t k) { if (t->ids == nullptr || k >= t->n) { return -1; } return t->ids[k]; }"
                 , "bool table_add(Table *t, int id) { if (t->ids == nullptr || t->n >= t->capacity) { return false; } t->ids[t->n] = id; ++t->n; return true; }"
@@ -2192,7 +2192,7 @@ spec = describe "Buffer sizes" $ do
                 , "typedef struct Items { Item *items; uint32_t items_count; Table lookup; } Items;"
                 , "int get(const Items *s, uint32_t k) { const int i = table_find(&s->lookup, k); if (i == -1 || s->items == nullptr) { return 0; } return s->items[i].x; }"
                 , "bool add(Items *s, uint32_t index) { if (s->items == nullptr || index >= s->items_count) { return false; } return table_add(&s->lookup, (int)index); }"
-                , "void drop(Items *s) { " <> drop <> " s->items_count = 0; }"
+                , "void drop(Items *s) { " <> beforeClear <> " s->items_count = 0; }"
                 ]
         it "reports a count that may get smaller under a table that counts what it holds" $
             counted "" `shouldBeShort` ["s->items_count shrinks under s->lookup for s->items"]
@@ -7254,3 +7254,25 @@ spec = describe "Buffer sizes" $ do
                         ])
                     ]
                 length errs `shouldBe` 1
+
+        it "uses Windows QueryPerformanceFrequency and sockaddr size bounds from Libraries" $
+            [ "int64_t ok_qpf(void) {"
+            , "    LARGE_INTEGER freq;"
+            , "    LARGE_INTEGER count;"
+            , "    if (!QueryPerformanceFrequency(&freq)) { return 0; }"
+            , "    if (!QueryPerformanceCounter(&count)) { return 0; }"
+            , "    struct timespec sp = {0};"
+            , "    sp.tv_sec = count.QuadPart / freq.QuadPart;"
+            , "    if (freq.QuadPart < 1000000000) {"
+            , "        return (count.QuadPart % freq.QuadPart) * 1000000000 / freq.QuadPart;"
+            , "    }"
+            , "    return count.QuadPart % freq.QuadPart;"
+            , "}"
+            , "INT ok_sockaddr(void) {"
+            , "    struct sockaddr_in s4 = {0};"
+            , "    struct sockaddr_in6 s6 = {0};"
+            , "    INT n4 = sizeof(s4);"
+            , "    INT n6 = sizeof(s6);"
+            , "    return n4 < n6 ? n4 : n6;"
+            , "}"
+            ] `shouldBeShort` []

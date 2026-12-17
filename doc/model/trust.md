@@ -24,8 +24,13 @@ undocumented.
   `SIOCGIFCONF` fills).
 - `getaddrinfo` returns non-null `ai_addr` buffers with `ai_addrlen` bytes
   (`fieldLengths`). hic types `ai_addr` as `uint8_t *_Nonnull` instead of
-  `struct sockaddr *`. No address exceeds `sockaddr_storage`, because POSIX
-  sizes `sockaddr_storage` for every address family (`fieldAtMost`).
+  `struct sockaddr *`. No address exceeds `sockaddr_storage` (128 bytes),
+  because POSIX sizes `sockaddr_storage` for every address family
+  (`fieldAtMost` for `ai_addrlen`, `typeSizeAtMost` for `sockaddr_in` and
+  `sockaddr_in6`).
+- On Windows XP and later, `QueryPerformanceFrequency` always succeeds and
+  writes a strictly positive frequency (counts per second) to
+  `lpFrequency->QuadPart` (`outFieldAtLeast`).
 - We trust casts required by OS interfaces (`Platform`) according to each
   interface contract.
 - Code between `//!TOKSTYLE-` and `//!TOKSTYLE+` isn't looked at: it's the

@@ -92,13 +92,19 @@ rangeArith op (Range alo ahi) (Range blo bhi) = case op of
     -- addition.
     C.BopBitOr | Just c <- exact alo ahi, Just r <- below c blo bhi -> r
     C.BopBitOr | Just c <- exact blo bhi, Just r <- below c alo ahi -> r
-    -- Remainder of a non-negative dividend by a positive divisor, or masking
-    -- with a non-negative constant.
-    C.BopMod | Just lo <- alo, lo >= 0, Just k <- exact blo bhi, k > 0 -> Range (Just 0) (Just (maybe (k - 1) (min (k - 1)) ahi))
-    C.BopMod | Just lo <- alo, lo >= 0, Just b1 <- blo, b1 > 0 ->
-        Range (Just 0) (case (subtract 1 <$> bhi, ahi) of
-            (Just x, Just y) -> Just (min x y)
-            (x, y)           -> x <|> y)
+    -- C99/C11 remainder (truncation toward zero) by a positive divisor:
+    -- result has the dividend's sign and magnitude strictly below @bhi@.
+    C.BopMod | Just b1 <- blo, b1 > 0 ->
+        let bound f x y = case (x, y) of
+                (Just u, Just v) -> Just (f u v)
+                (u, v)           -> u <|> v
+            lo = case alo of
+                Just a1 | a1 >= 0 -> Just 0
+                _                 -> bound max ((1 -) <$> bhi) alo
+            hi = case ahi of
+                Just a2 | a2 <= 0 -> Just 0
+                _                 -> bound min (subtract 1 <$> bhi) ahi
+        in Range lo hi
     C.BopBitAnd | Just k <- exact blo bhi, k >= 0 -> Range (Just 0) (Just k)
     C.BopBitAnd | Just k <- exact alo ahi, k >= 0 -> Range (Just 0) (Just k)
     -- C-style integer division toward zero with a positive divisor.

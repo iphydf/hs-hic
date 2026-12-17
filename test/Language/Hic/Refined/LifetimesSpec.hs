@@ -3092,3 +3092,182 @@ spec = describe "Lifetimes" $ do
                     ]
             check (ClosedExcept (Set.fromList ["call_pub", "call_cpub", "call_sub"])) pubFiles >>= (`shouldMatchList` ["deref p"])
             check (ClosedExcept (Set.fromList ["call_opq"])) opqFiles >>= (`shouldMatchList` [])
+
+        it "does not drop frees deeper than maxSummaryFields across callers" $ do
+            errs <- freedErrors
+                [ "typedef struct L13 { int x; } L13;"
+                , "typedef struct L12 { L13 *_Nullable m; } L12;"
+                , "typedef struct L11 { L12 *_Nonnull l; } L11;"
+                , "typedef struct L10 { L11 *_Nonnull k; } L10;"
+                , "typedef struct L9 { L10 *_Nonnull j; } L9;"
+                , "typedef struct L8 { L9 *_Nonnull i; } L8;"
+                , "typedef struct L7 { L8 *_Nonnull h; } L7;"
+                , "typedef struct L6 { L7 *_Nonnull g; } L6;"
+                , "typedef struct L5 { L6 *_Nonnull f; } L5;"
+                , "typedef struct L4 { L5 *_Nonnull e; } L4;"
+                , "typedef struct L3 { L4 *_Nonnull d; } L3;"
+                , "typedef struct L2 { L3 *_Nonnull c; } L2;"
+                , "typedef struct L1 { L2 *_Nonnull b; } L1;"
+                , "typedef struct L0 { L1 *_Nonnull a; } L0;"
+                , "static void drop_deep(L0 *_Nonnull r) { free(r->a->b->c->d->e->f->g->h->i->j->k->l->m); r->a->b->c->d->e->f->g->h->i->j->k->l->m = nullptr; }"
+                , "static void drop_wrap(L0 *_Nonnull r) { drop_deep(r); }"
+                , "int bad_deep(L0 *_Nonnull r) {"
+                , "    L13 *alias = r->a->b->c->d->e->f->g->h->i->j->k->l->m;"
+                , "    drop_wrap(r);"
+                , "    return alias != nullptr ? alias->x : 0;"
+                , "}"
+                ]
+            errs `shouldSatisfy` any ("deref alias" `T.isInfixOf`)
+
+        it "treats swap-and-pop of the last counted array element as removed before freeing via callback" $ do
+            let header =
+                    [ "typedef void peer_leave_cb(void *_Nullable obj);"
+                    , "typedef struct Peer { void *_Nullable object; } Peer;"
+                    , "typedef struct Group { Peer *_Nullable peers; uint32_t num_peers; peer_leave_cb *_Nullable peer_on_leave; } Group;"
+                    , "static void free_peer_obj(void *_Nullable obj) { free(obj); }"
+                    , "void reg_leave(Group *_Nonnull g) { g->peer_on_leave = free_peer_obj; }"
+                    , "typedef struct Conn { int id; } Conn;"
+                    , "typedef struct Fr { Conn *_Nullable conns; uint32_t n; } Fr;"
+                    , "static int find_conn(const Fr *_Nonnull f, int x) {"
+                    , "    if (f->conns == nullptr || f->n == 0) { return -1; }"
+                    , "    if (f->conns[0].id == x) { return 0; }"
+                    , "    return -1;"
+                    , "}"
+                    ]
+            okErrs <- freedErrors $ header ++
+                [ "void delpeer(const Fr *_Nonnull fr, Group *_Nonnull g, uint32_t peer_index, int x) {"
+                , "    if (peer_index >= g->num_peers || g->peers == nullptr) { return; }"
+                , "    const int friendcon_id = find_conn(fr, x);"
+                , "    if (friendcon_id >= 0) { g->peer_on_leave = free_peer_obj; }"
+                , "    --g->num_peers;"
+                , "    void *peer_object = g->peers[peer_index].object;"
+                , "    if (g->num_peers == 0) {"
+                , "        free(g->peers);"
+                , "        g->peers = nullptr;"
+                , "    } else {"
+                , "        if (g->num_peers != peer_index) {"
+                , "            g->peers[peer_index] = g->peers[g->num_peers];"
+                , "        }"
+                , "        Peer *temp = (Peer *)realloc(g->peers, g->num_peers * sizeof(Peer));"
+                , "        if (temp != nullptr) { g->peers = temp; }"
+                , "    }"
+                , "    if (g->peer_on_leave != nullptr) { g->peer_on_leave(peer_object); }"
+                , "}"
+                ]
+            okErrs `shouldBe` []
+            badErrs <- freedErrors $ header ++
+                [ "void bad_delpeer(Group *_Nonnull g, uint32_t peer_index) {"
+                , "    if (peer_index >= g->num_peers || g->peers == nullptr) { return; }"
+                , "    void *peer_object = g->peers[peer_index].object;"
+                , "    if (g->peer_on_leave != nullptr) { g->peer_on_leave(peer_object); }"
+                , "}"
+                ]
+            badErrs `shouldSatisfy` any ("object" `T.isInfixOf`)
+
+        it "rules out a callee's bounds-check failure path when the caller proved idx < count" $ do
+            let header =
+                    [ "typedef void chat_del_cb(void *_Nullable obj);"
+                    , "typedef struct Peer { void *_Nullable object; } Peer;"
+                    , "typedef struct Chat { int status; Peer *_Nullable peers; uint32_t num_peers; void *_Nullable object; chat_del_cb *_Nullable peer_on_leave; chat_del_cb *_Nullable group_on_delete; } Chat;"
+                    , "typedef struct Chats { Chat *_Nullable chats; uint32_t num_chats; } Chats;"
+                    , "static void drop_obj(void *_Nullable obj) { free(obj); }"
+                    , "void reg_chat(Chat *_Nonnull c) { c->peer_on_leave = drop_obj; c->group_on_delete = drop_obj; }"
+                    , "static bool is_valid(const Chats *_Nonnull cs, uint32_t idx) { return idx < cs->num_chats && cs->chats != nullptr && cs->chats[idx].status != 0; }"
+                    , "static Chat *_Nullable get_c(const Chats *_Nonnull cs, uint32_t idx) { if (!is_valid(cs, idx)) { return nullptr; } return &cs->chats[idx]; }"
+                    , "static void wipe_c(Chat *_Nonnull c) { free(c->peers); memset(c, 0, sizeof(Chat)); }"
+                    , "static bool wipe_chat(Chats *_Nonnull cs, uint32_t idx) {"
+                    , "    if (idx >= cs->num_chats || cs->chats == nullptr) { return false; }"
+                    , "    wipe_c(&cs->chats[idx]);"
+                    , "    return true;"
+                    , "}"
+                    ]
+            okErrs <- freedErrors $ header ++
+                [ "bool del_chat(Chats *_Nonnull cs, uint32_t idx) {"
+                , "    Chat *g = get_c(cs, idx);"
+                , "    if (g == nullptr) { return false; }"
+                , "    for (uint32_t i = 0; i < g->num_peers; ++i) {"
+                , "        if (g->peer_on_leave != nullptr) { g->peer_on_leave(g->peers[i].object); }"
+                , "    }"
+                , "    if (g->group_on_delete != nullptr) { g->group_on_delete(g->object); }"
+                , "    return wipe_chat(cs, idx);"
+                , "}"
+                ]
+            okErrs `shouldBe` []
+            badErrs <- freedErrors $ header ++
+                [ "bool bad_del_chat(Chats *_Nonnull cs, uint32_t idx, uint32_t other) {"
+                , "    if (idx >= cs->num_chats || cs->chats == nullptr) { return false; }"
+                , "    Chat *g = &cs->chats[idx];"
+                , "    if (g->group_on_delete != nullptr) { g->group_on_delete(g->object); }"
+                , "    return wipe_chat(cs, other);"
+                , "}"
+                ]
+            badErrs `shouldSatisfy` any ("object" `T.isInfixOf`)
+
+        it "specializes a callback-taking loop on a concrete function argument to avoid spurious recursion" $ do
+            let header =
+                    [ "typedef int load_cb(void *_Nonnull outer, int kind);"
+                    , "typedef struct Node { int x; } Node;"
+                    , "typedef struct Dht { Node *_Nullable nodes; } Dht;"
+                    , "typedef struct App { Dht *_Nonnull dht; } App;"
+                    , "typedef struct Top { App *_Nonnull m; } Top;"
+                    , "int load_loop(load_cb *_Nullable cb, void *_Nonnull outer, int n) {"
+                    , "    if (cb == nullptr) { return -1; }"
+                    , "    for (int i = 0; i < n; ++i) {"
+                    , "        if (cb(outer, i) != 0) { return -1; }"
+                    , "    }"
+                    , "    return 0;"
+                    , "}"
+                    , "static int dht_handler(void *_Nonnull outer, int kind) {"
+                    , "    Dht *d = (Dht *)outer;"
+                    , "    if (kind == 1) {"
+                    , "        Node *fresh = (Node *)malloc(sizeof(Node));"
+                    , "        if (fresh != nullptr) { free(d->nodes); d->nodes = fresh; }"
+                    , "    }"
+                    , "    return 0;"
+                    , "}"
+                    , "int dht_load(Dht *_Nonnull d, int n) { return load_loop(dht_handler, d, n); }"
+                    , "static int m_dht_load(App *_Nonnull m, int n) { dht_load(m->dht, n); return 0; }"
+                    , "static int app_section(App *_Nonnull m, int kind) { if (kind == 2) { return m_dht_load(m, 1); } return 0; }"
+                    , "static int app_handler(void *_Nonnull outer, int kind) {"
+                    , "    Top *t = (Top *)outer;"
+                    , "    return app_section(t->m, kind);"
+                    , "}"
+                    , "int app_load(Top *_Nonnull t, int n) { return load_loop(app_handler, t, n); }"
+                    , "void kill_dht(Dht *_Nonnull d) { free(d->nodes); free(d); }"
+                    , "static int noop_handler(void *_Nonnull outer, int kind) { return outer != nullptr && kind == 0 ? 0 : 0; }"
+                    ]
+            okErrs <- freedErrors $ header ++
+                [ "int run_ok(Top *_Nonnull t, int n) {"
+                , "    Dht *d = (Dht *)calloc(1, sizeof(Dht));"
+                , "    if (d == nullptr) { return -1; }"
+                , "    Node *init = (Node *)malloc(sizeof(Node));"
+                , "    d->nodes = init;"
+                , "    t->m->dht = d;"
+                , "    if (app_load(t, n) == -1) { kill_dht(t->m->dht); t->m->dht = nullptr; return -1; }"
+                , "    kill_dht(t->m->dht); t->m->dht = nullptr;"
+                , "    return 0;"
+                , "}"
+                , "int run_only_noop(Dht *_Nonnull d, int n) {"
+                , "    Node *p = (Node *)malloc(sizeof(Node));"
+                , "    if (p == nullptr) { return 0; }"
+                , "    d->nodes = p;"
+                , "    load_loop(noop_handler, d, n);"
+                , "    int v = p->x;"
+                , "    free(p); d->nodes = nullptr;"
+                , "    return v;"
+                , "}"
+                ]
+            okErrs `shouldBe` []
+            badErrs <- freedErrors $ header ++
+                [ "static int bad_handler(void *_Nonnull outer, int kind) { Dht *d = (Dht *)outer; if (kind == 1) { free(d->nodes); d->nodes = nullptr; } return 0; }"
+                , "int run_bad(Dht *_Nonnull d, int n) {"
+                , "    Node *p = (Node *)malloc(sizeof(Node));"
+                , "    if (p == nullptr) { return 0; }"
+                , "    d->nodes = p;"
+                , "    load_loop(bad_handler, d, n);"
+                , "    int v = p->x;"
+                , "    d->nodes = nullptr;"
+                , "    return v;"
+                , "}"
+                ]
+            badErrs `shouldSatisfy` any ("deref p" `T.isInfixOf`)

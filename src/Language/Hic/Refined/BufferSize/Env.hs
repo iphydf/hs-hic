@@ -619,7 +619,7 @@ collectEnvOf nodes =
         protos = Map.fromListWith (\_ old -> old) (concatMap (signaturesOf env1 False) nodes)
         defns = Map.fromListWith (\_ old -> old) (concatMap (signaturesOf env1 True) nodes)
         globals = Map.fromList (concatMap (globalsOf env1) nodes)
-        reallocs = reallocsOf env1 { envStructs = structs, envGlobals = globals } allocSizes nodes
+        reallocs = reallocsOf env1 { envStructs = structs, envGlobals = globals } nodes
         freshAllocs = Map.withoutKeys allocSizes (Map.keysSet reallocs)
         zeroConsts = Set.fromList (concatMap zeroConstsOf nodes)
         env2 = env1 { envStructs = structs, envGlobals = globals, envAllocSizes = allocSizes, envFreshAllocs = freshAllocs, envReallocs = reallocs }
@@ -889,60 +889,15 @@ allocSizesOf (Fix node) = case node of
         _                               -> Nothing
 
 -- | Functions and callback typedefs that reallocate an existing pointer,
--- mapped to the 0-based parameter index of that pointer argument. Includes
--- builtins, @GNU_ALLOC_SIZE@ declarations with @realloc@ in the name,
--- body-less @GNU_ALLOC_SIZE@ function declarations taking a mutable @void *@
--- parameter, and transitive wrappers passing a parameter to a known
--- reallocator (directly or via a function-pointer callback type).
-reallocsOf :: Env -> Map Text [Int] -> [C.Node (Lexeme Text)] -> Map Text Int
-reallocsOf env allocSizes nodes = grow seed
+-- mapped to the 0-based parameter index of that pointer argument. Starts from
+-- 'builtinReallocs' (standard reallocators plus @memory_realloc_cb@, which has
+-- no body) and grows transitively over wrappers whose body forwards a parameter
+-- directly to a known reallocator (or a function-pointer of a known reallocator
+-- typedef).
+reallocsOf :: Env -> [C.Node (Lexeme Text)] -> Map Text Int
+reallocsOf env nodes = grow builtinReallocs
   where
     allNodes = concatMap subnodes nodes
-    defined = Set.fromList [ name | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) _) <- allNodes ]
-    seed = Map.unions [builtinReallocs, Map.fromList (concatMap fromAttr allNodes)]
-    fromAttr (Fix (AttrAllocSize _ decl)) = case unFix decl of
-        FunctionDecl _ (Fix (FunctionPrototype _ (L _ _ name) params)) -> classify False name params
-        TypedefFunction (Fix (FunctionPrototype _ (L _ _ name) params)) -> classify True name params
-        _ -> []
-    fromAttr _ = []
-    classify isTypedef name params
-        | Map.member name builtinFreshAllocs = []
-        | Just sizePos <- Map.lookup name allocSizes =
-            let indexed = [ (i, ty) | (i, pr) <- zip [0 ..] params, Fix (VarDecl ty _ _) <- [unwrapParam pr], (i + 1) `notElem` sizePos ]
-                lastOf p = listToMaybe (reverse [ i | (i, ty) <- indexed, p ty ])
-                chosen
-                    | "realloc" `T.isInfixOf` T.toLower name = lastOf isMutablePtr <|> lastOf isAnyPtr
-                    | not isTypedef, Set.notMember name defined = lastOf isMutableVoidPtr
-                    | otherwise = Nothing
-            in [ (name, k) | Just k <- [chosen] ]
-        | otherwise = []
-    isAnyPtr (Fix t) = case t of
-        TyConst x    -> isAnyPtr x
-        TyNonnull x  -> isAnyPtr x
-        TyNullable x -> isAnyPtr x
-        TyOwner x    -> isAnyPtr x
-        TyPointer{}  -> True
-        _            -> False
-    isMutablePtr (Fix t) = case t of
-        TyConst x    -> isMutablePtr x
-        TyNonnull x  -> isMutablePtr x
-        TyNullable x -> isMutablePtr x
-        TyOwner x    -> isMutablePtr x
-        TyPointer x  -> case unFix x of
-            TyConst{} -> False
-            _         -> True
-        _ -> False
-    isMutableVoidPtr (Fix t) = case t of
-        TyConst x    -> isMutableVoidPtr x
-        TyNonnull x  -> isMutableVoidPtr x
-        TyNullable x -> isMutableVoidPtr x
-        TyOwner x    -> isMutableVoidPtr x
-        TyPointer x  -> case unFix x of
-            TyStd (L _ _ "void") -> True
-            TyNonnull y          -> isMutableVoidPtr (Fix (TyPointer y))
-            TyNullable y         -> isMutableVoidPtr (Fix (TyPointer y))
-            _                    -> False
-        _ -> False
     fnList =
         [ (name, pNames, typesIn env params body, subnodes body)
         | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- allNodes
@@ -1138,7 +1093,11 @@ typeBytes env t =
     in foldl' (rangeArith C.BopMul) element (ctDims t')
 
 envNamedSize :: Env -> Text -> Range
-envNamedSize env n = fromMaybe (Map.findWithDefault unknownRange n (envTypeSizes env)) (builtinSize n)
+envNamedSize env n =
+    let base = fromMaybe (Map.findWithDefault unknownRange n (envTypeSizes env)) (builtinSize n)
+    in case Map.lookup n Libraries.typeSizeAtMost of
+        Just hi -> Range (Just (maybe 1 (max 1) (rLow base))) (Just (maybe hi (min hi) (rHigh base)))
+        Nothing -> base
 
 typedefsOf :: Env -> C.Node (Lexeme Text) -> [(Text, CType)]
 typedefsOf env (Fix node) = case node of

@@ -423,23 +423,24 @@ functionTargets env nodes = Map.fromList
 -- ('Just'), or 'Nothing' when the destination is untyped, cast, or an
 -- argument to an unknown callee.
 slotFlows :: Env -> [C.Node (Lexeme Text)] -> [(Either Text Text, Maybe Text)]
-slotFlows env nodes = concatMap top nodes
+slotFlows env nodes = concatMap (walk globals Nothing) nodes
   where
     known = knownFunctions nodes
     typedefs = Set.fromList [ t | Fix (TypedefFunction (Fix (FunctionPrototype _ (L _ _ t) _))) <- concatMap subnodes nodes ]
     globals = envGlobals env
-    top n@(Fix node) = case node of
-        FunctionDefn _ (Fix (FunctionPrototype ret _ params)) body ->
-            walk (typesIn env params body) (Just (typeOfDecl ret)) body
-        ConstDefn _ ty _ e -> initialised globals (typeOfDecl ty) e
-        VarDeclStmt d (Just e) | Just (_, ty) <- declType env d -> initialised globals ty e
-        _ -> walk globals Nothing n
     slotOf ty = let u = resolveType env ty in
         if ctPointers u == 1 && null (ctDims u) && Set.member (ctName u) typedefs then Just (ctName u) else Nothing
     function types v = Set.member v known && Map.notMember v types
+    protoOf (Fix n) = case n of
+        FunctionPrototype ret _ params -> Just (ret, params)
+        Commented _ p                  -> protoOf p
+        _                              -> Nothing
     walk types ret = go
       where
         go (Fix node) = case node of
+            FunctionDefn _ proto body | Just (r, params) <- protoOf proto ->
+                walk (typesIn env params body) (Just (typeOfDecl r)) body
+            ConstDefn _ ty _ e -> initialised types (typeOfDecl ty) e
             FunctionCall f args -> callee f ++ concat (zipWith (value types) (paramSlots f) args)
             AssignExpr lhs C.AopEq rhs -> go lhs ++ value types (typeOfExpr env types lhs >>= slotOf) rhs
             VarDeclStmt d (Just e) | Just (_, ty) <- declType env d -> initialised types ty e

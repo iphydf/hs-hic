@@ -217,12 +217,24 @@ without separating layer 4.
     //hs-hic:testsuite` passes (`2435 examples, 0 failures, 15 pending` in
     `30.5s`, 0 new warnings); `-c opt` `c-toxcore` (`83.35s` CPU / `83.30s`
     elapsed, `111.88 GB` heap, `619.8 MB` max residency, 17 pre-existing
-    warnings) adds 17 findings vs Fix #15 (10 real LLP64 32-bit
+    warnings) adds 17 reports vs Fix #15 (10 real LLP64 32-bit
     `long signed int` truncation/overflow reports in `net_crypto.c:2606-2652`,
     4 Win32 `QueryPerformanceFrequency` `freq.QuadPart` div-by-zero checks in
     `mono_time.c:71-75`, 2 Win32 `sizeof(sockaddr_in/6)` -> `INT` in
     `os_network.c:288,303`, and 1 Win32 `net_socket_to_native` -> `uintptr_t`
     in `os_event.c:298`).
+  - *Follow-up* (`Inference/Libraries.hs`, `BufferSize.hs`,
+    `BufferSize/Env.hs`, `BufferSize/Integers.hs`, `doc/model/trust.md`,
+    `BufferSizeSpec.hs`): renamed `Win_Large_Integer` to `LARGE_INTEGER`, added
+    `typeSizeAtMost` (`sockaddr_in` and `sockaddr_in6` `<= 128`, applied in
+    `envNamedSize`), added `outFieldAtLeast` (`QueryPerformanceFrequency`
+    `QuadPart >= 1`, appended in `leftBy`), allowed terminal direct `Field`
+    access on undeclared non-pointer structs in `inOwnMemory`, and generalised
+    `rangeArith C.BopMod` to C99/C11 signed remainder by a positive divisor.
+    Documented `typeSizeAtMost` and `QueryPerformanceFrequency` in
+    `doc/model/trust.md` and added `ok_qpf` and `ok_sockaddr` regression specs.
+    All 6 false Windows/socket reports are gone; 11 verified Win64 LLP64/HANDLE
+    findings remain (`10` `net_crypto.c:2606-2652`, `1` `os_event.c:298`).
 
 - [x] **Aliasing and pair-member invalidation gaps
   (`BufferSize.hs:1678-1679, 2298-2321, 3012-3031`) [HIGH]**
@@ -474,7 +486,7 @@ without separating layer 4.
     test //hs-hic:testsuite` passes (`2429 examples, 0 failures, 15 pending` in
     `30.5s`, 0 new warnings); `-c opt` `c-toxcore` (`83.52s` CPU / `83.50s`
     elapsed, `111.33 GB` heap, `611.1 MB` max residency, 17 pre-existing
-    warnings) reports 154 new findings (148 BufferSize, 6 Nullability: 81 in
+    warnings) adds 154 new reports (148 BufferSize, 6 Nullability: 81 in
     `group_chats.c`, 40 `Messenger.c`, 23 `group_connection.c`, 5
     `group_moderation.c`, 3 `friend_connection.c`, 2 `tox.c`; `222` unchanged
     in `third_party/cmp`). All 154 come from the single transitive include
@@ -482,9 +494,15 @@ without separating layer 4.
     group_common.h, friend_connection.h` because `--called-outside` includes
     `toxav/groupav.h`'s 7 functions called from unanalysed `toxav/toxav_old.c`
     (which genuinely includes `Messenger.h` and dereferences `tox->m`); the
-    other 35 headers matching `--called-outside` add 0 findings. (Note:
+    other 35 headers matching `--called-outside` add 0 reports. (Note:
     `os_realloc`/`os_secure_realloc` remain untouched because `hs-cimple`
     `Parser.y:752-756` rejects `GNU_ALLOC_SIZE` on `static` functions.)
+  - *Follow-up* (`/src/workspace/tmp/tools/hs-hic/check-tree.sh`): added
+    `toxav/toxav.h` and `toxav/toxav_old.c` to the exported/copied sources,
+    excluded both from the `--called-outside` directory scan (while keeping
+    `toxav/toxav.h` in the public-header list), and passed both to `hic-check`.
+    Confirmed on `c-toxcore` (`a0bcd34e0`) that all 154 `groupav.h`
+    public-struct reports are gone (`0` remaining).
 
 ## 1.2 Lifetimes, Effects, Handlers, Owners, Linked, Counted, SameObjects, Desugar
 
@@ -531,6 +549,14 @@ without separating layer 4.
     elapsed, `130.67 GB` heap, `576.1 MB` max residency) has 0 errors in
     `toxcore` + `toxav` and 0 non-timing diff vs Fix #11 (`222` in
     `third_party/cmp`).
+  - *Follow-up* (`BufferSize/Env.hs`, `SameObjectsSpec.hs`): dropped both
+    heuristics from `reallocsOf` (removed the `allocSizes` parameter, `"realloc"`
+    name matching, and body-less `GNU_ALLOC_SIZE` mutable `void *` matching).
+    Kept `memory_realloc_cb` alongside `realloc` and `reallocarray` in
+    `builtinReallocs` as library knowledge; `mem_brealloc` and `mem_vrealloc`
+    are now inferred solely via `grow` from their bodies. Rewrote the two
+    body-less specs in `SameObjectsSpec.hs` to use wrapper functions with bodies
+    calling `memory_realloc_cb` and `realloc`.
 
 - [x] **Indirect / function-pointer calls ignored in `Lifetimes`
   (`Lifetimes.hs:1864-1868, 1998-2004, 2896-2897, 3138, 3462, 3667-3669, 4040`)
@@ -617,12 +643,101 @@ without separating layer 4.
     //hs-hic:testsuite` passes (`2444 examples, 0 failures, 15 pending` in
     `29.5s`, 17 test / 16 opt warnings -- 1 fewer pre-existing warning);
     `-c opt` `c-toxcore` (`82.99s` CPU / `82.97s` elapsed, `109.92 GB` heap,
-    `455.5 MB` max residency) adds 34 `Lifetimes` findings vs Fix #17 across all
+    `455.5 MB` max residency) adds 34 `Lifetimes` reports vs Fix #17 across all
     212 `->field()` indirect calls (22 from `group.c` indirect delete callbacks
     `peer_on_leave`/`group_on_delete` in `group.c`/`groupav.c`/`tox.c:2363,2379`,
     9 `tox.c:1274` `tox_iterate_internal` indirect callback paths, 2
     `TCP_connection.c:1254,1668` `tcp_onion_callback` recursive callback paths,
     and 1 `tox.c:882` `dht->loaded_nodes` across `state_load` plugin dispatch).
+  - *Follow-up* (`Effects.hs`, `Counted.hs`, `BufferSize.hs`, `Lifetimes.hs`,
+    `EffectsSpec.hs`, `LifetimesSpec.hs`):
+    - **Indirect callback wrapping (`Effects.hs`)**: updated `slotFlows` to
+      handle `FunctionDefn` (peeling `Commented` via `protoOf`) and `ConstDefn`
+      inside `walk`, removing both `TCP_connection.c:1254, 1668`
+      `tcp_onion_callback_object` recursion reports (regression spec in
+      `EffectsSpec.hs`).
+    - **Widening summary depth cap (`Lifetimes.hs`)**: replaced dropping deep
+      paths for frees, uses, leaves, and moves with `fromRootAlongWith`,
+      `placeFromRootAlongWith`, and `freedFromRoot` (`fsAlong` + `collapseFrees`,
+      `lvAlong` + `collapseLeaves` + `leftPlaces`, `suMoves` truncation flag +
+      `movedAlong`, `dgAlong` for transitive `Within _ Nothing` propagation,
+      `fromRootRaw` for `heldObjects`, `mergeFreed` preserving `dgAlong`,
+      strict-below `o /= x` check in `freeing` for `dgAlong` on
+      `Within _ Nothing x`, hoisted `alongByBase` in `callWith.answeredAlong`,
+      and `relocating.mayHoldAlong` skipping unmodified slots below a truncated
+      prefix while keeping separate aliases and `isForeignTarget` writes
+      dangling). Stripped trailing `Deref` on truncation in `collapseUses` and
+      raised `maxUseFields` from `4` to `6`. Added `bad_deep` (13-field
+      transitive free) in `LifetimesSpec.hs`. Note: `fsAlong`, `suUses`, and
+      `suMoves` widen transitively, whereas `lvAlong` currently marks all
+      `recorded ++ named` pointer places reachable below the prefix in the
+      direct caller and does not yet carry a separate `Facts` field across
+      wrappers that neither touch nor name a place below the prefix (which is
+      why `TCP_client.c:927` and some `tox.c:1274` return-leftover reports
+      disappear at lower caps instead of staying as widened prefixes).
+    - **Three `Lifetimes` false-report causes** (each added with a
+      failing-first spec in `LifetimesSpec.hs`):
+      1. Swap-and-pop counted arrays (`Counted.hs`, `Lifetimes.hs`): exported
+         `safePopPairs` (using `Env.unaryFields env [C.UopAddress]` instead of
+         `stAddressed`, excluding `sizeExternal` and whole-copied structs,
+         allowing zero-assignment only after `h->arr = nullptr` in the same
+         block, allowing `guardedShrink` and `UopDecr`, and checking every
+         `UopIncr` via `growsWhole`); wired `cxPopPairs`/`cxPopCounts`,
+         `keepsApart` with `gatherWays` `popOnly` fallback when
+         `length byKey > maxWays`, `pastCount` in `leftoversAt`,
+         `distinctAt`/`distinctIndex` in `freeing` and `valueBeside`, and
+         `retireIndices` in `staleBy` (gated on `cxPlaces` containing an
+         `IndexAt`).
+      2. Relational guards and paired-buffer null checks (`BufferSize.hs`,
+         `Lifetimes.hs`): added `Known.knownAtMost`, `GuardRhs` (`Const`/`At`),
+         relational `Taken` (`takenConst`, `takenRel`, `flipped`),
+         `possible`/`possibleWith`, `cxCompared` (including `envPairs`
+         buffers), `ruledOut` (using `knownBelow`, `knownAtMost`, ranges, and
+         `pairedNonNull`), and pure boolean return splitting in `endsOf` (gated
+         on pure lookups in `cxAsks` so `is_groupnumber_valid` exports its
+         guards).
+      3. Call-site callback specialization (`Lifetimes.hs`): added `cxBound`,
+         `cxSpecs`, `cxCbParams`, `cxKnownFns`, `specKey`, non-null assumption
+         for `cxBound` parameters, and a bounded worklist
+         (`maxSpecs = 2 * Map.size baseByName`, `<= 4` parameters) over
+         unassigned invoked/forwarded function-pointer parameters, emitting
+         diagnostics only when `Map.null (cxBound ctx)` (`18` specialized copies
+         on `c-toxcore`, including `state_load`, with `0` SCCs hitting
+         `widenSummary`).
+    - **Measured `maxSummaryFields`** on `-c opt` `c-toxcore` (`a0bcd34e0`, with
+      `toxav/toxav_old.c` and `maxUseFields = 6`; `222` unchanged in
+      `third_party/cmp`; `0` GHC warnings after fixing the 14 pre-existing
+      warnings in `BufferSize.hs` and `Lifetimes.hs` listed below):
+      - `cap = 6`: `56` reports (`89.74s` CPU / `89.70s` elapsed, `117.93 GB`
+        heap, `663.5 MB` max residency) -- adds `15` truncation-widening reports
+        (`Messenger.c:3177` x8, `Messenger.c:3190` x5, `state.c:47` x1,
+        `tox.c:882` x1) on `group_handler->chats[*].tcp_conn->...` while
+        shedding `15` `tox.c:1274` and `3` `net_crypto.c:1618` reports vs
+        `cap = 8`.
+      - `cap = 8` (selected): `59` reports (`96.45s` CPU / `96.38s` elapsed,
+        `126.51 GB` heap, `640.3 MB` max residency) -- `38.06s` faster and
+        `33.55 GB` less heap than `cap = 12` (vs Fix #14 `86.92s` / `116.64 GB`
+        and Fix #19 `83.60s` / `110.06 GB`), avoids the `15` `Messenger.c` /
+        `state.c` / `tox.c:882` widening reports, and differs from `cap = 12` by
+        `+2` `net_crypto.c:1517`, `+2` `net_crypto.c:1618`, `-1`
+        `TCP_client.c:927`, `-5` `tox.c:1274`.
+      - `cap = 12`: `61` reports (`134.51s` CPU / `134.44s` elapsed, `160.05 GB`
+        heap, `641.8 MB` max residency).
+    - **Remaining `59` reports at `maxSummaryFields = 8`** (down from `205` at
+      Fix #19): `11` verified Win64 findings (`10` `net_crypto.c:2606-2652`, `1`
+      `os_event.c:298`) and `48` `Lifetimes` reports (`30` at `tox.c:1274`
+      `tox_iterate_internal`; `11` `frozen[*].object` at `groupav.c:427`,
+      `toxav_old.c:15`, `group.c:2118, 2505, 3020` x2, `3712`,
+      `net_crypto.c:1517`, `1618` x2, `tox.c:2363`, where `Group_c.frozen` is
+      excluded from `safePopPairs` because `load_group` at `group.c:3645-3697`
+      writes `g->frozen[j]` with loop index `j` before `++g->num_frozen`; `5`
+      `peers[*].object` at `group.c:2843, 3020` x2, `net_crypto.c:1517, 1618`;
+      and `2` `chats[*].{frozen,peers}` at `net_crypto.c:1618`).
+    - **Testsuite**: `bazel test //hs-hic:testsuite` passes (`2453 examples, 0
+      failures, 15 pending` in `31.3s`; `0` GHC warnings in `hic-refined`,
+      `hs-hic`, `testsuite`, and `-c opt` `hic-check` after fixing the 14
+      shadowing warnings and removing unused `settleMoves` across
+      `BufferSize.hs`, `Lifetimes.hs`, and `BufferSizeSpec.hs`).
 
 - [x] **Other `Lifetimes.hs` soundness gaps [HIGH]**
   - `leftoversAt.inside` (`3839`) omits `fMoved` (unlike `heldObjects` at

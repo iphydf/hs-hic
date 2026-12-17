@@ -689,7 +689,7 @@ inOwnMemory ctx (Path root steps) = maybe False (go steps . resolveType env) (Ma
     go [] _ = True
     go (step : rest) t = case step of
         Field f | ctPointers t == 0, null (ctDims t) ->
-            maybe False (go rest . resolveType env) (Map.lookup (ctName t) (envStructs env) >>= Map.lookup f)
+            null rest || maybe False (go rest . resolveType env) (Map.lookup (ctName t) (envStructs env) >>= Map.lookup f)
         Index{} | _ : dims <- ctDims t -> go rest t { ctDims = dims }
         _ -> False
 
@@ -2202,7 +2202,12 @@ transferOne ctx spared facts stmt@(Fix node) = case node of
     -- Apply postcondition 'envLeaves' ranges and 'envLeavesSums' bounds.
     leftBy fs = case statementCall of
         Just (fe, f, args) ->
-            let ranged = foldl' (leaveAt args) fs (Map.toList (Map.findWithDefault Map.empty f (envLeaves (fcEnv ctx))))
+            let libLeaves =
+                    [ (ParamPlace k [Deref, Field fld], Range (Just lo) Nothing)
+                    | Map.notMember f (envFunctions (fcEnv ctx))
+                    , (k, fld, lo) <- Map.findWithDefault [] f Libraries.outFieldAtLeast
+                    ]
+                ranged = foldl' (leaveAt args) fs (Map.toList (Map.findWithDefault Map.empty f (envLeaves (fcEnv ctx))) ++ libLeaves)
             in foldl' (leftSum fe f args) ranged (Map.findWithDefault [] f (envLeavesSums (fcEnv ctx)))
         Nothing -> fs
     statementCall = case unFix stmt of
@@ -2359,7 +2364,7 @@ addressTaken ctx spared calls exprs facts = foldl' forget facts
     [ p | Fix (UnaryExpr C.UopAddress x) <- exprs, Just p <- [canonical ctx <$> pathOf x], maybe True (`notElem` spared) (placeName ctx p) ]
   where
     forget fs p = case placeName ctx p of
-        _ | Just effects <- givenTo p ->
+        _ | Just effects <- passedEffects p ->
             forgetPaths ctx [ n | (n, q) <- Map.findWithDefault [] (pathRoot p) (ixByRoot (fcIndex ctx)), q `isPartOf` p
                                 , any (\e -> mayChange (fcSummaries ctx) e (through p q)) effects ] fs
         Just v | null (pathSteps p) -> forgetPaths ctx (pathsWith ctx v) (forgetTyped ctx [v] fs)
@@ -2369,14 +2374,14 @@ addressTaken ctx spared calls exprs facts = foldl' forget facts
     -- Return call effects when a struct address only passes to calls with
     -- precise ('Only') summaries. We then invalidate only fields those calls
     -- may write.
-    givenTo p = do
+    passedEffects p = do
         guard (null (pathSteps p))
         t <- resolveType (fcEnv ctx) <$> Map.lookup (pathRoot p) (fcTypes ctx)
         guard (ctPointers t == 0 && null (ctDims t) && Map.member (ctName t) (envStructs (fcEnv ctx)))
-        let given = [ e | ((_, args), e) <- calls, Fix (UnaryExpr C.UopAddress x) <- args, (canonical ctx <$> pathOf x) == Just p ]
+        let effects = [ e | ((_, args), e) <- calls, Fix (UnaryExpr C.UopAddress x) <- args, (canonical ctx <$> pathOf x) == Just p ]
             every = [ () | Fix (UnaryExpr C.UopAddress x) <- exprs, (canonical ctx <$> pathOf x) == Just p ]
-        guard (length given == length every && all (\case Only _ -> True; _ -> False) given)
-        return given
+        guard (length effects == length every && all (\case Only _ -> True; _ -> False) effects)
+        return effects
     -- Footprint of a sub-path as seen through a pointer parameter to @p@.
     through p q = footprint (fcEnv ctx) (Map.insert given (pointerTo p) (fcTypes ctx)) (reachedVar ctx) (Path given (Deref : pathSteps q))
     pointerTo p = maybe (CType "void" 1 []) (\t -> t { ctPointers = ctPointers t + 1 }) (Map.lookup (pathRoot p) (fcTypes ctx))
@@ -4779,7 +4784,7 @@ functionsIn env summaries world asValues called through build file n@(Fix node) 
                         , Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) <- [inner]
                         , length [ () | Fix (VarDecl _ (L _ _ v') _) <- subnodes body, v' == v ] == 1
                         , v `notElem` given
-                        , null [ () | Fix n <- subnodes body, changesVar v n ]
+                        , null [ () | Fix nd <- subnodes body, changesVar v nd ]
                         ]
                     , fcCallTests = Map.fromList
                         [ (pos, (v, f, args, casts))
@@ -5472,7 +5477,7 @@ returnValues fn stmts = do
     return (t, [ (facts', convertValue ctx facts' (Just t) v, v)
                | (facts, Fix (Return (Just e))) <- stmts
                , facts /= Unreached
-               , let (facts', v) = returned t facts (uncast t e) ])
+               , let (facts', v) = returned t facts (stripCast t e) ])
   where
     ctx = fnCtx fn
     env = fcEnv ctx
@@ -5488,7 +5493,7 @@ returnValues fn stmts = do
             let after = returnedCall ctx v facts
             in (after, intValue ctx after e)
         _ -> (facts, intValue ctx facts e)
-    uncast t e = case unParen e of
+    stripCast t e = case unParen e of
         Fix (CastExpr ty x) | integerType env (typeOfDecl ty) == Just t -> x
         _                                                               -> e
 
@@ -5637,10 +5642,10 @@ fieldRanges fn stmts =
        , Just to <- [heldKey ctx (field lhs)]
        , let from = heldKey ctx (field rhs)
        , from /= Just to
-       , let given = from >>= (`Map.lookup` envFieldRanges env)
-             known = zeros rhs || isJust given
+       , let srcRange = from >>= (`Map.lookup` envFieldRanges env)
+             known = zeros rhs || isJust srcRange
              r | zeros rhs = exactly 0
-               | otherwise = fromMaybe (itCanHold it) given
+               | otherwise = fromMaybe (itCanHold it) srcRange
        ]
   where
     env = fcEnv ctx
@@ -5999,16 +6004,16 @@ pointerArray env ty = let t = resolveType env ty in ctPointers t >= 1 && ctPoint
 
 -- | Whether variable @a@ is only read via indexing @a[i]@ (no writes,
 -- address-of, or ++/--) or passed whole to a call position approved by
--- @givenTo@.
+-- @allows@.
 onlyIndexed :: ((Text, Int) -> Bool) -> Text -> C.Node (Lexeme Text) -> Bool
-onlyIndexed givenTo a = go
+onlyIndexed allows a = go
   where
     go (Fix node) = case node of
         AssignExpr lhs _ rhs -> not (mentions lhs) && go rhs
         UnaryExpr o x | o `elem` [C.UopAddress, C.UopIncr, C.UopDecr] -> not (mentions x)
         ArrayAccess (Fix (VarExpr (L _ _ v))) i | v == a -> go i
         FunctionCall (Fix (VarExpr (L _ _ g))) args ->
-            and [ (isArray arg && givenTo (g, k)) || go arg | (k, arg) <- zip [0 ..] args ]
+            and [ (isArray arg && allows (g, k)) || go arg | (k, arg) <- zip [0 ..] args ]
         VarExpr (L _ _ v) -> v /= a
         _ -> all go (toList node)
     mentions x = or [ v == a | Fix (VarExpr (L _ _ v)) <- subnodes x ]
@@ -7454,6 +7459,9 @@ data Known = Known
     , knownBelow          :: Maybe C.AlexPosn -> Text -> Text -> Bool
       -- ^ Whether the first integer place is provably strictly less than the
       -- second at the given position.
+    , knownAtMost         :: Maybe C.AlexPosn -> Text -> Text -> Bool
+      -- ^ Whether the first integer place is provably less than or equal to the
+      -- second at the given position.
     , knownMayNeedNonNull :: C.Node (Lexeme Text) -> [(Bool, C.Node (Lexeme Text))] -> Maybe IntType -> C.Node (Lexeme Text) -> [Text] -> Bool
       -- ^ Return True if a length argument may be >= 1 while all buffer
       -- argument lengths are <= 0 under the given branch conditions.
@@ -7479,6 +7487,7 @@ leastBefore Sizes{szAnalysed = analysed} = Map.fromListWith (Map.unionWith eithe
         , knownMost = \pos v -> max <$> knownMost a pos v <*> knownMost b pos v
         , knownElements = \e -> min <$> knownElements a e <*> knownElements b e
         , knownBelow = \pos v w -> knownBelow a pos v w && knownBelow b pos v w
+        , knownAtMost = \pos v w -> knownAtMost a pos v w && knownAtMost b pos v w
         , knownMayNeedNonNull = \call conds lenInt lenArg argLens ->
             knownMayNeedNonNull a call conds lenInt lenArg argLens
             || knownMayNeedNonNull b call conds lenInt lenArg argLens
@@ -7492,11 +7501,14 @@ leastBefore Sizes{szAnalysed = analysed} = Map.fromListWith (Map.unionWith eithe
             factsAt e = fromMaybe facts (listToMaybe [ fs | (fs, _, e') <- evaluated, e' == e ])
             belowAt = Map.fromListWith (\f g v w -> f v w && g v w)
                 [ (p, below ctx fs) | (fs, _, e) <- evaluated, Just (L p _ _) <- [getLexeme e] ]
+            atMostRelAt = Map.fromListWith (\f g v w -> f v w && g v w)
+                [ (p, atMostRel ctx fs) | (fs, _, e) <- evaluated, Just (L p _ _) <- [getLexeme e] ]
         in Known
             { knownLeast = \pos -> fromMaybe (least ctx facts) (pos >>= (`Map.lookup` at))
             , knownMost = \pos -> fromMaybe (most ctx facts) (pos >>= (`Map.lookup` atMost))
             , knownElements = \e -> let fs = factsAt e in sizeOf ctx fs e >>= lowerBound fs
             , knownBelow = \pos -> fromMaybe (below ctx facts) (pos >>= (`Map.lookup` belowAt))
+            , knownAtMost = \pos -> fromMaybe (atMostRel ctx facts) (pos >>= (`Map.lookup` atMostRelAt))
             , knownMayNeedNonNull = \call conds lenInt lenArg argLens ->
                 mayNeedNonNull ctx (factsAt call) conds lenInt lenArg argLens
             }
@@ -7531,6 +7543,8 @@ leastBefore Sizes{szAnalysed = analysed} = Map.fromListWith (Map.unionWith eithe
             ks -> Just (maximum ks)
     below _ Unreached _ _ = False
     below ctx facts v w = maybe False (>= 1) (lowerLin facts (linVar (placeNamed ctx w) `linMinus` linVar (placeNamed ctx v)))
+    atMostRel _ Unreached _ _ = False
+    atMostRel ctx facts v w = maybe False (>= 0) (lowerLin facts (linVar (placeNamed ctx w) `linMinus` linVar (placeNamed ctx v)))
     most _ Unreached _ = Nothing
     most ctx facts v0 =
         let v = placeNamed ctx v0
