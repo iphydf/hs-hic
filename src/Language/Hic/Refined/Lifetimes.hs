@@ -271,11 +271,11 @@ storedAtWith seen ctx t s k = case t of
         Older u            -> along u
         _                  -> []
 
--- | Canonicalize an entry-time pointer target using an aliasing pair
--- ('Same') whose short side comes before its long side ('smallerPath'),
--- rewriting the long path to the short one. Only entry-time ('Stored' with position @0@) chains apply; for objects
--- created within the function, aliasing pairs do not hold until initialization
--- is complete.
+-- | Canonicalise an entry-time pointer target using an aliasing pair ('Same')
+-- with the short side ordered before the long side ('smallerPath'), rewriting
+-- the long path to the short path. Only entry-time ('Stored' with position @0@)
+-- chains apply; for objects created within the function, aliasing pairs do not
+-- hold until initialisation is complete.
 sameAtWith :: Set (Target, [Step]) -> Ctx Text -> Target -> [Step] -> Maybe Target
 sameAtWith seen ctx t0 s0 = case reverse s0 of
     end : _ | sames@(_ : _) <- Map.findWithDefault [] end (cxSameEnds ctx) -> listToMaybe
@@ -1087,7 +1087,7 @@ data Ctx l = Ctx
     , cxExternal  :: Set Text
       -- ^ Structs and unions exposed to external code ('sizeExternal').
     , cxConstPs   :: Map Text (Set Int)
-      -- ^ 0-based parameter indices whose pointee type is @const@-qualified,
+      -- ^ 0-based parameter indices with @const@-qualified pointee types,
       -- keyed by function or callback-typedef name.
       -- ^ Locals only ever assigned freshly allocated (or null) nodes of a
       -- flagged list in a function that cannot set its flag, proving the
@@ -3037,7 +3037,7 @@ indirectCallees ctx f = case indirectTargets (cxEffects ctx) (cxName ctx) (cxTyp
     KnownTargets gs -> gs
     _               -> []
 
--- | True when @f@ is an indirect call whose function-pointer typedef is in
+-- | True when @f@ is an indirect call with a function-pointer typedef in
 -- 'builtinFrees' (such as @memory_dealloc_cb@ or @memory_realloc_cb@).
 isBuiltinIndirect :: Ctx Text -> C.Node (Lexeme Text) -> Bool
 isBuiltinIndirect ctx f = isNothing (calleeName ctx f)
@@ -3051,7 +3051,7 @@ calleeUses ctx f = Set.toList . Set.fromList $
         Just name -> maybe [] suUses (Map.lookup name (cxDone ctx))
         Nothing   -> concatMap (\g -> maybe [] suUses (Map.lookup g (cxDone ctx))) (indirectCallees ctx f)
 
--- | True when @o@ is not the original entry-time target @Stored t s _@ of @pl@.
+-- | True when @o@ differs from the entry-time 'Stored' target for @pl@.
 isForeignTarget :: Place -> Target -> Bool
 isForeignTarget (Place t s) = \case
     Stored h sh _ -> h /= t || sh /= s
@@ -3449,7 +3449,7 @@ callWith ctx e f args pos made su = relocating ctx args before (map fst gives >>
     frees = maybe (calleeFrees ctx f ++ clientFrees) suFrees su
     -- For client callbacks with no internal targets (and not in
     -- 'callsNothingBack'), conservatively mark non-const pointer arguments
-    -- whose pointee is a public/external struct (not in 'callbackSpares') as
+    -- pointing to a public/external struct (not in 'callbackSpares') as
     -- possibly freed, sparing opaque structs and address-of sub-objects.
     clientFrees = case calleeName ctx f of
         Just _ -> []
@@ -3960,9 +3960,9 @@ calleeWays ctx e f args = case calleeName ctx f of
         | [g] <- indirectCallees ctx f -> forSummary (Map.lookup g (cxDone ctx))
         | gs@(_ : _) <- indirectCallees ctx f
         , Just sus <- traverse (`Map.lookup` cxDone ctx) gs ->
-            -- Keep each indirect target's summary separate so 'suFrees' stays
-            -- paired with its matching 'suGives'/'suUnlinks' before joining
-            -- post-call facts.
+            -- Keep indirect target summaries separate so 'suFrees' stays paired
+            -- with the matching 'suGives'/'suUnlinks' before joining post-call
+            -- facts.
             [ (Nothing, i, Just su, [[]]) | (i, su) <- zip [0 ..] sus ]
         | otherwise -> [(Nothing, 0, Nothing, [[]])]
   where
@@ -4217,7 +4217,7 @@ collapseUses = prune . nubOrd . map cap
             covered u = any (\(r, ps) -> r == usRoot u && ps `isPrefixOf` usSteps u && (ps /= usSteps u || not (usAlong u))) broad
         in filter (not . covered) us
 
--- | Collect 0-based parameter indices whose pointee type is @const@-qualified
+-- | Collect 0-based parameter indices with @const@-qualified pointee types
 -- for every function prototype (including callback typedefs).
 constParamsOf :: [C.Node (Lexeme Text)] -> Map Text (Set Int)
 constParamsOf nodes = Map.fromListWith Set.intersection

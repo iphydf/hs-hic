@@ -306,8 +306,8 @@ declsOf nodes = Decls
     isParam (Fix p) = case p of
         TyStd{} -> False
         _       -> True
-    -- True if the parameter is a pointer-to-pointer or array-of-pointers whose
-    -- element pointer slot is not @const@-qualified.
+    -- True if the parameter is a pointer-to-pointer or array-of-pointers with
+    -- a non-@const@ element pointer slot.
     paramWritableElem (Fix p) = case p of
         VarDecl ty _ (_ : _) -> not (isConstPtr ty)
         VarDecl ty _ []      -> case peelToPtr ty of

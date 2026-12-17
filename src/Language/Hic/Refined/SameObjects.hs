@@ -756,11 +756,11 @@ dominates cfg x y =
     ys = stmtLocs False cfg y
 
 -- | Return 'True' if @lhs@ writes a field of a fresh local @v@ and strictly
--- dominates every CFG statement where @v@ (or an address inside it) may
+-- dominates every CFG statement where @v@ (or an address inside @v@) may
 -- escape @fn@. Any use of @v@ counts as an escape except reading or writing
 -- a non-array place reached through @v->@, comparing @v@ with @==@ or @!=@,
--- testing it alone, measuring it with @sizeof@, assigning to @v@ itself, and
--- passing it where the callee only releases it.
+-- testing @v@ alone, measuring @v@ with @sizeof@, assigning to @v@ itself, and
+-- passing @v@ to a callee that only releases that argument.
 writtenBeforeEscape :: Env -> CFG Text -> Stores -> Fn -> Node -> Bool
 writtenBeforeEscape env cfg stores fn lhs = case stripped lhs of
     Fix (PointerAccess (Fix (VarExpr (L _ _ v))) _)

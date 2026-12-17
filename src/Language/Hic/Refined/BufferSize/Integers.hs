@@ -277,7 +277,7 @@ intConstMacro = fmap promote . (`Map.lookup` intTypes) <=< \case
 arithmeticHolds :: Range
 arithmeticHolds = Range (Just 0) (Just (2 ^ (31 :: Integer) - 1))
 
--- | C integer promotion: types whose values all fit in @int@ promote to @int@.
+-- | C integer promotion: types that fit entirely in @int@ promote to @int@.
 -- Platform-width types with rank below @int@ that can exceed @int@ (such as
 -- @uint_fast16_t@) stay non-negative when unsigned and promote to at least
 -- 32 bits with platform-dependent signedness.

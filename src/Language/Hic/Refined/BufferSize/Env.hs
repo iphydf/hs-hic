@@ -890,9 +890,9 @@ allocSizesOf (Fix node) = case node of
 
 -- | Functions and callback typedefs that reallocate an existing pointer,
 -- mapped to the 0-based parameter index of that pointer argument. Includes
--- builtins, @GNU_ALLOC_SIZE@ declarations whose name mentions @realloc@,
+-- builtins, @GNU_ALLOC_SIZE@ declarations with @realloc@ in the name,
 -- body-less @GNU_ALLOC_SIZE@ function declarations taking a mutable @void *@
--- parameter, and transitive wrappers whose body passes a parameter to a known
+-- parameter, and transitive wrappers passing a parameter to a known
 -- reallocator (directly or via a function-pointer callback type).
 reallocsOf :: Env -> Map Text [Int] -> [C.Node (Lexeme Text)] -> Map Text Int
 reallocsOf env allocSizes nodes = grow seed
@@ -979,8 +979,8 @@ isFreshAlloc env e = case unFix (stripped e) of
         , Just arg <- lookup j (zip [0 ..] args) -> isNullptr (stripped arg)
     _ -> False
 
--- | Return 'True' if @e@ calls a reallocator ('envReallocs') whose pointer
--- argument reads the exact path @p@.
+-- | Return 'True' if @e@ calls a reallocator ('envReallocs') with a pointer
+-- argument reading the exact path @p@.
 isReallocOf :: Env -> Path -> C.Node (Lexeme Text) -> Bool
 isReallocOf env p e = case unFix (stripped e) of
     FunctionCall (Fix (VarExpr (L _ _ f))) args
@@ -989,8 +989,8 @@ isReallocOf env p e = case unFix (stripped e) of
     _ -> False
 
 -- | Extract struct and union definitions as
--- @(name, (isUnion, fieldTypesAndDims))@, omitting definitions containing
--- bitfields or preprocessor branches whose layout cannot be fixed statically.
+-- @(name, (isUnion, fieldTypesAndDims))@, omitting definitions with bitfields
+-- or preprocessor branches that prevent a static layout.
 aggregatesOf :: C.Node (Lexeme Text) -> [(Text, (Bool, [(C.Node (Lexeme Text), [C.Node (Lexeme Text)])]))]
 aggregatesOf (Fix node) = case node of
     Struct (L _ _ name) members -> [ (name, (False, concat ms)) | Just ms <- [traverse member members] ]
@@ -1969,10 +1969,10 @@ stripped e@(Fix node) = case node of
     CastExpr _ x -> stripped x
     _            -> e
 
--- | Root variable whose own storage is referenced by the operand of @&@
--- (unwrapping parentheses, direct member accesses, and indexing into non-pointer
--- arrays). Returns 'Nothing' when traversing a pointer dereference (@->@ or
--- @*@) or indexing through a pointer variable.
+-- | Root variable with storage referenced by the operand of @&@ (unwrapping
+-- parentheses, direct member accesses, and indexing into non-pointer arrays).
+-- Returns 'Nothing' when traversing a pointer dereference (@->@ or @*@) or
+-- indexing through a pointer variable.
 addressedRoot :: (Text -> Bool) -> C.Node (Lexeme Text) -> Maybe Text
 addressedRoot isPtr (Fix node) = case node of
     VarExpr (L _ _ v) -> Just v
@@ -1981,7 +1981,7 @@ addressedRoot isPtr (Fix node) = case node of
     ArrayAccess x _   -> addressedRoot isPtr x >>= \v -> if isPtr v then Nothing else Just v
     _                 -> Nothing
 
--- | Collect variables whose address escapes inside @body@ via @&v@, @&(v)@,
+-- | Collect variables with escaping addresses inside @body@ via @&v@, @&(v)@,
 -- @&s.f@, @&arr[i]@ (for non-pointer @arr@), or array-to-pointer decay
 -- (excluding direct array indexing and @sizeof@).
 escapedVars :: Env -> Map Text CType -> C.Node (Lexeme Text) -> Set.Set Text

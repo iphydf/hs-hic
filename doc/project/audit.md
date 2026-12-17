@@ -201,7 +201,7 @@ without separating layer 4.
     `LONG`/`ULONG`/`SHORT`/`USHORT`/`CHAR`/`UCHAR`/`LONGLONG`/`u_long`/
     `u_int`/`u_short`/`u_char`, and C99 `(u)int_{fast,least}{8,16,32,64}_t`)
     plus `intConstMacro` for `(U)INT{8,16,32,64,MAX}_C`; updated `promote` per
-    C11 6.3.1.1p2 so sub-`int`-rank types whose `itCanHold` exceeds `int` (such
+    C11 6.3.1.1p2 so sub-`int`-rank types with `itCanHold` exceeding `int` (such
     as `uint_fast16_t`) do not collapse to signed `int`; added conversion
     checks on compound assignments (via shared `assignToBinOp`, also preserving
     compound-assignment ranges in `assignments`), non-expanded array/struct
@@ -511,8 +511,8 @@ without separating layer 4.
     and `envReallocs` (0-based pointer parameter index) plus `isFreshAlloc`
     (also accepting `realloc(nullptr, ...)`) and `isReallocOf` in `Env.hs`.
     `reallocsOf` seeds builtins (`realloc`, `reallocarray`,
-    `memory_realloc_cb`), `GNU_ALLOC_SIZE` declarations whose name contains
-    `realloc`, body-less `GNU_ALLOC_SIZE` function declarations taking a
+    `memory_realloc_cb`), `GNU_ALLOC_SIZE` declarations containing `realloc` in
+    the name, body-less `GNU_ALLOC_SIZE` function declarations taking a
     mutable `void *` parameter, and propagates transitively through function
     bodies (direct and callback-typed calls). Switched `SameObjects.stFresh`
     (covering `Handlers`, `Linked`, `keptParam`, `madeFields`,

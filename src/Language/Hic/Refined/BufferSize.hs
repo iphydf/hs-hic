@@ -3057,8 +3057,8 @@ assignments ctx = go
                 from q = [ n | (n, i) <- Map.toList (fcPaths ctx), piPath i `isPartOf` piPath q, n /= pathName (piPath q) ]
             in forgetPaths ctx (nubOrd (concatMap from (info : aliases) ++ [ pathName (piPath i) | i <- aliases ])) fs
     -- Indirect store to an untracked lvalue: forget paths (including pair
-    -- members) whose footprint 'Effects.mayChange' flags as potentially
-    -- affected, keeping distinct own-memory roots separate.
+    -- members) with footprints flagged as potentially affected by
+    -- 'Effects.mayChange', keeping distinct own-memory roots separate.
     unknownStore lhs fs =
         let sm = fcSummaries ctx
             eff = storeAt sm (fcTypes ctx) (reachedVar ctx) lhs

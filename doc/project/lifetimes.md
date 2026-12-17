@@ -1069,8 +1069,7 @@ A full proof would follow each handle from `ev_add` through every copy of
 the object holding it. toxcore keeps to a simpler shape, which hic checks
 instead:
 
--   The constructor sets the owner field (`tcp_server->ev`), and no other
-    function writes to it.
+-   Only the constructor writes to the owner field (`tcp_server->ev`).
 -   Every handle stored in a place under that object comes from the owner
     of the same object: `ev_add(tcp_server->ev, ...)` for a connection in
     `tcp_server`.
