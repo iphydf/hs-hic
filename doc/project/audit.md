@@ -224,7 +224,7 @@ without separating layer 4.
     `os_network.c:288,303`, and 1 Win32 `net_socket_to_native` -> `uintptr_t`
     in `os_event.c:298`).
 
-- [ ] **Aliasing and pair-member invalidation gaps
+- [x] **Aliasing and pair-member invalidation gaps
   (`BufferSize.hs:1678-1679, 2298-2321, 3012-3031`) [HIGH]**
   - `beforeStore` (`3023`) and `unknownStore` (`3031`) skip invalidating pair
     members (`not (isPairMember ctx n)`), so aliased `b->data = malloc(1);
@@ -243,6 +243,22 @@ without separating layer 4.
     handles byte/void aliasing via `smRaw` and `smAddressable`; reuse them
     intraprocedurally too. `c-toxcore` has 0 direct `(char *)&var` casts in
     `toxcore`/`toxav`, and 5 in `third_party/cmp/cmp.c`.)
+  - *Fixed* (Fix #17, `Effects.hs`, `BufferSize.hs`): extended `Effects.storeAt`
+    to emit `LOwn v` for stores into non-escaping local arrays; replaced
+    syntactic `lastStep`/exact-`CType` checks in `BufferSize.beforeStore` and
+    `unknownStore` with `Effects.storeAt` + `Effects.mayChange` (preserving
+    distinct `inOwnMemory` roots and distinct constant indices on the same
+    root), switched both from `forgetPlaces` (skipping `isPairMember`) to
+    `forgetPaths` so aliased pair members are invalidated and restored cleanly;
+    switched `storedTo.mayAlias` to `Effects.storeAt` + `Effects.mayChange`
+    (retaining signed/unsigned matching-rank/family dereference aliasing for
+    C11 6.5p7 while skipping array-base invalidation on element stores), and
+    applied `storedTo` alongside call effects in `step` when a statement both
+    calls and stores. Added 4 regression specs in `BufferSizeSpec.hs`. `bazel
+    test //hs-hic:testsuite` passes (`2439 examples, 0 failures, 15 pending` in
+    `28.1s`, 0 new warnings); `-c opt` `c-toxcore` (`83.89s` CPU / `83.86s`
+    elapsed, `112.11 GB` heap, `611.8 MB` max residency, 17 pre-existing
+    warnings) produces an empty non-timing diff vs Fix #16.
 
 - [ ] **Flat `static` function namespaces across files (15 modules) [HIGH;
   LOW on `c-toxcore`]**
@@ -1265,10 +1281,7 @@ false-positive risk, and reachability (Fixes #1-#9 are already ticked above):
    `BufferSize`, and `Env`:** *(done)*
 6. **Public-struct gating:** *(done)*
 7. **`Integers.hs` + `BufferSize.hs` conversions and UB:** *(done)*
-8. **`BufferSize.hs` aliasing and pair-member invalidation:** `beforeStore`/
-   `unknownStore` pair members, `lastStep` (`*p = 0`, `arr[i] = 0`), and
-   intraprocedural `char *`/`uint8_t *` aliasing, reusing
-   `Effects.smAddressable` and `Effects.smRaw`.
+8. **`BufferSize.hs` aliasing and pair-member invalidation:** *(done)*
 9. **High-blast-radius `Lifetimes.hs` fixes:** `callWith.answered` (and
    `relocating.mayHold`), variable-index aliasing (`stored` + `valueBeside`),
    and indirect calls (export `handlersAt`/`smClient`/helpers from `Effects.hs`,

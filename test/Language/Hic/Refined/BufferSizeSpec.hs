@@ -7163,3 +7163,46 @@ spec = describe "Buffer sizes" $ do
                     , "uint_fast16_t ok_fast(const uint8_t a[24], const uint8_t b[24]) { uint_fast16_t c = 0; for (uint32_t i = 24; i != 0; --i) { c += (uint_fast16_t)a[i - 1] + (uint_fast16_t)b[i - 1]; c >>= 8; } return c; }"
                     , "double ok_fdiv(double a, double b) { return a / 1000.0 + a / b; }"
                     ] >>= (`shouldBe` [])
+
+        describe "aliasing and pair-member invalidation" $ do
+            it "invalidates aliased pair members on store to another pointer of the same struct" $
+                [ "typedef struct Buf { uint8_t *_Nullable data; uint32_t length; } Buf;"
+                , "uint8_t bad(Buf *_Nonnull a, Buf *_Nonnull b) {"
+                , "    if (a->length < 10) { return 0; }"
+                , "    uint8_t *p = (uint8_t *)malloc(1);"
+                , "    if (p == nullptr) { return 0; }"
+                , "    b->data = p;"
+                , "    b->length = 1;"
+                , "    return a->data[9];"
+                , "}"
+                ] `shouldBeShort` ["index a->data[9]: has 0, 9..9"]
+
+            it "invalidates addressable struct fields and array elements on *p = 0, preserving unaddressed fields" $ do
+                errs <- sizeErrors
+                    [ "typedef struct St { uint32_t x; uint32_t y; } St;"
+                    , "uint32_t *take_x(St *_Nonnull s) { return &s->x; }"
+                    , "void bad_field(St *_Nonnull s, uint32_t *_Nonnull p) { if (s->x < 4 && s->y < 4) { *p = 100; assert(s->x < 4); assert(s->y < 4); } }"
+                    , "void bad_arr(uint32_t *_Nonnull arr, uint32_t *_Nonnull p) { if (arr[0] < 4) { *p = 100; assert(arr[0] < 4); } }"
+                    ]
+                errs `shouldMatchList` ["assert s->x < 4", "assert arr[0] < 4"]
+
+            it "invalidates array elements on variable-index writes while keeping distinct constant indices" $ do
+                errs <- sizeErrors
+                    [ "void bad_var(uint32_t a[4], uint32_t i, uint32_t j) {"
+                    , "    if (i >= 4 || j >= 4) { return; }"
+                    , "    a[0] = 1; a[j] = 1; a[1] = 2;"
+                    , "    a[i] = 9;"
+                    , "    assert(a[0] < 4); assert(a[j] < 4);"
+                    , "}"
+                    , "void bad_local(uint32_t i) { if (i >= 4) { return; } uint32_t b[4] = {0}; b[0] = 1; b[i] = 9; assert(b[0] < 4); }"
+                    , "void ok_const(uint32_t a[4]) { a[0] = 1; a[1] = 9; assert(a[0] == 1); }"
+                    ]
+                errs `shouldMatchList` ["assert a[0] < 4", "assert a[j] < 4", "assert b[0] < 4"]
+
+            it "invalidates typed variables written through a byte pointer alias" $ do
+                errs <- sizeErrors
+                    [ "void bad_byte(void) { uint32_t x = 0; uint8_t *p = (uint8_t *)&x; x = 1; *p = 2; assert(x == 1); }"
+                    , "typedef struct St { uint32_t x; } St;"
+                    , "void bad_struct_byte(St *_Nonnull s) { if (s->x < 4) { uint8_t *p = (uint8_t *)s; *p = 2; assert(s->x < 4); } }"
+                    ]
+                errs `shouldMatchList` ["assert x == 1", "assert s->x < 4"]

@@ -86,8 +86,8 @@ import           Language.Hic.Refined.BufferSize.Held      (withHeld)
 import           Language.Hic.Refined.BufferSize.Integers
 import           Language.Hic.Refined.BufferSize.Paths
 import           Language.Hic.Refined.Desugar              (desugar)
-import           Language.Hic.Refined.Effects              (Effects (..), Loc,
-                                                            Summaries,
+import           Language.Hic.Refined.Effects              (Effects (..),
+                                                            Loc (..), Summaries,
                                                             callEffects,
                                                             footprint,
                                                             functionTargets,
@@ -96,9 +96,9 @@ import           Language.Hic.Refined.Effects              (Effects (..), Loc,
                                                             rawStructs,
                                                             releasedAt,
                                                             scopeMacros,
-                                                            slotFlows,
+                                                            slotFlows, storeAt,
                                                             summarise,
-                                                            targetsOf)
+                                                            targetsOf, typeKey)
 import qualified Language.Hic.Refined.Inference.Libraries  as Libraries
 import qualified Language.Hic.Refined.Inference.Platform   as Platform
 import           Text.Read                                 (readMaybe)
@@ -2241,10 +2241,10 @@ transferOne ctx spared facts stmt@(Fix node) = case node of
     taken = case unFix stmt of
         VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) _ | Map.member v (fcAliases ctx) -> []
         _ -> exprs
-    stored
-        | not (null calls) = forgetTyped ctx
-            [ v | v <- Set.toList (fcEscaped ctx), mayChange (fcSummaries ctx) effects (footprint (fcEnv ctx) (fcTypes ctx) (reachedVar ctx) (Path v [])) ] assigned
-        | otherwise = forgetTyped ctx (filter (storedTo ctx exprs) (Set.toList (fcEscaped ctx))) assigned
+    stored = forgetTyped ctx
+        (nubOrd ([ v | not (null calls), v <- Set.toList (fcEscaped ctx), mayChange (fcSummaries ctx) effects (footprint (fcEnv ctx) (fcTypes ctx) (reachedVar ctx) (Path v [])) ]
+                 ++ filter (storedTo ctx exprs) (Set.toList (fcEscaped ctx))))
+        assigned
     changed = assignedZeros (givenOut ctx spared calls stored)
     -- Initialize tracked integer fields to 0 for freshly zeroed allocations
     -- ('envZeroed').
@@ -2326,14 +2326,23 @@ storedTo ctx exprs v = any writes exprs
         ParenExpr x       -> isItself x
         VarExpr (L _ _ w) -> w == v
         _                 -> False
-    mayAlias lhs = case (resolveType env <$> exprType ctx lhs, varType) of
-        (Just t, Just u)
-            | t == u -> True
-            | Just a <- integerType env t, Just b <- integerType env u -> itBytes a == itBytes b
-            | isPointerType t /= isPointerType u -> False
-            | isStruct t || isStruct u -> False
-        _ -> True
-    isStruct t = ctPointers t == 0 && null (ctDims t) && Map.member (ctName t) (envStructs env)
+    mayAlias lhs
+        | maybe False (not . null . ctDims) varType = False
+        | otherwise = case storeAt (fcSummaries ctx) (fcTypes ctx) (reachedVar ctx) lhs of
+            Just eff | mayChange (fcSummaries ctx) eff foot -> True
+            Nothing  -> True
+            _ -> case (resolveType env <$> exprType ctx lhs, varType) of
+                (Just t, Just u)
+                    | isDeref lhs, Just a <- integerType env t, Just b <- integerType env u
+                    , itRank a == itRank b && itFamily a == itFamily b -> True
+                _ -> False
+      where
+        foot = maybe [LSomewhere] (\u -> [LVar v (typeKey env u)]) varType
+        isDeref (Fix n) = case n of
+            UnaryExpr C.UopDeref _ -> True
+            ArrayAccess b _        -> maybe True (null . ctDims . resolveType env) (exprType ctx b)
+            ParenExpr x            -> isDeref x
+            _                      -> False
 
 -- | Convert an integer length expression to a buffer 'Size' (symbolic form if
 -- known, otherwise its numeric lower bound).
@@ -2973,7 +2982,7 @@ assignments ctx = go
     apply before = \case
         Left (lhs, op, rhs) -> case placeOf ctx lhs of
             Nothing -> unknownStore lhs before
-            Just v -> let facts = beforeStore v before in case (typeOfVar v, op) of
+            Just v -> let facts = beforeStore lhs v before in case (typeOfVar v, op) of
                 (Just ty, C.AopEq)
                     | isPointerType ty -> assignPointer ctx v rhs facts
                     | Just (op', e) <- selfMove facts v rhs -> apply before (Left (lhs, op', e))
@@ -2995,7 +3004,7 @@ assignments ctx = go
                 _ -> forgetVar v facts
         Right (x, k) -> case placeOf ctx x of
             Nothing -> unknownStore x before
-            Just v -> let facts = beforeStore v before in case typeOfVar v of
+            Just v -> let facts = beforeStore x v before in case typeOfVar v of
                 Just ty
                     | isPointerType ty -> movePointer v (Just (linConstant k)) (exactly k) facts
                     | otherwise        -> moveIntFitting v ty (Just intType) (linConstant k) facts
@@ -3020,31 +3029,42 @@ assignments ctx = go
         | placeOf ctx b == Just v, op == C.BopPlus, keeps a  = Just (C.AopPlus, a)
       where keeps e = maybe False (not . linMentions v) (formOf ctx fs e)
     selfMove _ _ _ = Nothing
-    -- Invalidate dependent paths before storing to @v@. Storing to a variable
-    -- invalidates paths depending on it; storing to a tracked path also
-    -- invalidates potentially aliasing paths with the same final step and type
-    -- (unless both reside in distinct variables' own memory), except pair
-    -- members (which are checked at write sites).
-    beforeStore v fs = case Map.lookup v (fcPaths ctx) of
+    -- Invalidate dependent and potentially aliasing paths before storing to
+    -- @lhs@ (tracked at @v@), reusing 'Effects.storeAt' and 'Effects.mayChange'
+    -- (so addressable fields, array elements, pair members, and raw byte
+    -- aliases are invalidated, while distinct own-memory roots and distinct
+    -- constant indices on the same root are preserved).
+    beforeStore lhs v fs = case Map.lookup v (fcPaths ctx) of
         Nothing -> forgetPaths ctx (pathsWith ctx v) fs
         Just info ->
             let p = piPath info
-                lastStep = take 1 (reverse (pathSteps p))
+                sm = fcSummaries ctx
+                eff = storeAt sm (fcTypes ctx) (reachedVar ctx) lhs
                 apart q = pathRoot q /= pathRoot p && inOwnMemory ctx p && inOwnMemory ctx q
-                aliases = [ i | (n, i) <- Map.toList (fcPaths ctx), n /= v
-                              , take 1 (reverse (pathSteps (piPath i))) == lastStep, piType i == piType info
-                              , not (apart (piPath i)) ]
+                distinctIndex q =
+                    pathRoot p == pathRoot q
+                    && length (pathSteps p) == length (pathSteps q)
+                    && and (zipWith sameOrConst (pathSteps p) (pathSteps q))
+                    && any (uncurry diffConst) (zip (pathSteps p) (pathSteps q))
+                  where
+                    sameOrConst a b = a == b || diffConst a b
+                    diffConst (Index a False) (Index b False) = a /= "*" && b /= "*" && a /= b
+                    diffConst _ _                             = False
+                mayHit i = not (apart (piPath i)) && not (distinctIndex (piPath i))
+                    && maybe True (\e -> mayChange sm e (piFoot i)) eff
+                aliases = [ i | (n, i) <- Map.toList (fcPaths ctx), n /= v, mayHit i ]
                 from q = [ n | (n, i) <- Map.toList (fcPaths ctx), piPath i `isPartOf` piPath q, n /= pathName (piPath q) ]
-            in forgetPaths ctx (concatMap from (info : aliases))
-                (forgetPlaces [ n | i <- aliases, let n = pathName (piPath i), not (isPairMember ctx n) ] fs)
-    -- Indirect store to an untracked lvalue: forget non-pair paths of matching
-    -- type, restricted to the same root variable when the store stays within
-    -- that variable's own memory.
+            in forgetPaths ctx (nubOrd (concatMap from (info : aliases) ++ [ pathName (piPath i) | i <- aliases ])) fs
+    -- Indirect store to an untracked lvalue: forget paths (including pair
+    -- members) whose footprint 'Effects.mayChange' flags as potentially
+    -- affected, keeping distinct own-memory roots separate.
     unknownStore lhs fs =
-        let t = resolveType (fcEnv ctx) <$> exprType ctx lhs
-            inside = [ pathRoot q | Just q <- [pathOf lhs], inOwnMemory ctx q ]
-            mayBe i = fromMaybe True ((==) <$> t <*> piType i) && all (== pathRoot (piPath i)) inside
-        in forgetPlaces [ n | (n, i) <- Map.toList (fcPaths ctx), mayBe i, not (isPairMember ctx n) ] fs
+        let sm = fcSummaries ctx
+            eff = storeAt sm (fcTypes ctx) (reachedVar ctx) lhs
+            inside = [ q | Just q <- [pathOf lhs], inOwnMemory ctx q ]
+            mayBe i = all (\q -> pathRoot (piPath i) == pathRoot q || not (inOwnMemory ctx (piPath i))) inside
+                && maybe True (\e -> mayChange sm e (piFoot i)) eff
+        in forgetPaths ctx [ n | (n, i) <- Map.toList (fcPaths ctx), mayBe i ] fs
     -- Move pointer @p@ by delta @(mForm, r)@: shift its tracked offset when
     -- the resulting offset stays non-negative, or reset to a new origin with
     -- the remaining size when moving forward with only a range known.

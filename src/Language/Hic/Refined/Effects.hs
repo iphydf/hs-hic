@@ -1109,8 +1109,16 @@ storeLocs env types reached param e@(Fix node) = case node of
 -- 'Nothing' for a non-escaping local variable or an unrecognised lvalue.
 storeAt :: Summaries -> Map Text CType -> (Text -> Bool) -> C.Node (Lexeme Text) -> Maybe Effects
 storeAt sm types reached e = case storeLocs (smEnv sm) types reached (const Nothing) e of
-    [] -> Nothing
+    [] -> single sm . LOwn <$> ownArrayRoot e
     ls -> Just (foldMap (single sm) ls)
+  where
+    env = smEnv sm
+    ownArrayRoot (Fix n) = case n of
+        ParenExpr x     -> ownArrayRoot x
+        ArrayAccess b _ -> ownArrayRoot b
+        VarExpr (L _ _ v)
+            | not (reached v), maybe False (not . null . ctDims . resolveType env) (Map.lookup v types) -> Just v
+        _ -> Nothing
 
 -- | Compute the memory footprint for a 'Path'. A store to any returned location
 -- may change the path value. Include the root variable (if escaped or 'LOwn'
