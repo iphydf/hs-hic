@@ -232,6 +232,14 @@ ppTypeError = \case
         "signed arithmetic may overflow: it can be from" <+> maybe "any number" (literalStyle . pretty) lo
             <+> "to" <+> maybe "any number" (literalStyle . pretty) hi
             <> ", but its type only holds" <+> literalStyle (pretty least) <+> "to" <+> literalStyle (pretty most)
+    DivisionByZero what ->
+        "divisor" <+> varStyle (pretty what) <+> "may be zero"
+    DivisionOverflow what ->
+        "signed division" <+> varStyle (pretty what) <+> "may overflow (minimum value divided by -1)"
+    InvalidShift what lo hi bits ->
+        "shift" <+> varStyle (pretty what) <+> "may be invalid for width" <+> literalStyle (pretty bits)
+            <> ": count can be from" <+> maybe "any number" (literalStyle . pretty) lo
+            <+> "to" <+> maybe "any number" (literalStyle . pretty) hi
     AssertMayFail cond ->
         "assert may fail:" <+> literalStyle (pretty cond) <+> "isn't known to hold here"
     PreconditionMayFail f cond ->

@@ -30,7 +30,9 @@ import           Language.Hic.Refined.BufferSize.Facts     (Lin (..), addIneq,
                                                             setIntLin,
                                                             setLinear, setRange)
 import           Language.Hic.Refined.BufferSize.Held      (withHeld)
-import           Language.Hic.Refined.BufferSize.Integers  (Range (..),
+import           Language.Hic.Refined.BufferSize.Integers  (Range (..), arith,
+                                                            intTypes,
+                                                            keepsValue,
                                                             rangeArith,
                                                             unknownRange)
 import           Language.Hic.TestUtils                    (mustParse,
@@ -140,6 +142,9 @@ describe' (PointeeTooBig f i needed known) =
     f <> "#" <> T.pack (show i) <> " points to at most " <> T.pack (show needed) <> ", " <> maybe "unknown" (("is " <>) . T.pack . show) known
 describe' (SignedOverflow lo hi _ _) =
     "overflow " <> maybe "any" (T.pack . show) lo <> ".." <> maybe "any" (T.pack . show) hi
+describe' (DivisionByZero what) = "div0 " <> what
+describe' (DivisionOverflow what) = "divovf " <> what
+describe' (InvalidShift what _ _ width) = "shift " <> what <> " w=" <> T.pack (show width)
 describe' (AssertMayFail cond) = "assert " <> cond
 describe' (PreconditionMayFail f cond) = f <> " asserts " <> cond
 describe' (ArgumentsUnbalanced f terms c known) =
@@ -1263,12 +1268,12 @@ spec = describe "Buffer sizes" $ do
             , "    a->last = 0;"
             ] `shouldBeShort`
             [ "a->entries vs a->entries_count: has 1, up to 4294967295", "a->entries vs a->entries_count: has 0, up to 4294967295"
-            , "index a->entries[a->last % a->entries_count]: has 0, 0..4294967295" ]
+            , "index a->entries[a->last % a->entries_count]: has 0, 0..4294967295", "div0 a->entries_count" ]
 
         it "doesn't take a count to be set where what it's in is let go without it" $
             arr
             [ "    a->last = 0;"
-            ] `shouldBeShort` ["a->entries vs a->entries_count: has 1, up to 4294967295", "index a->entries[a->last % a->entries_count]: has 0, 0..4294967295"]
+            ] `shouldBeShort` ["a->entries vs a->entries_count: has 1, up to 4294967295", "index a->entries[a->last % a->entries_count]: has 0, 0..4294967295", "div0 a->entries_count"]
 
         it "doesn't take a count to be set where one is made some other way" $
             (arr
@@ -1276,7 +1281,7 @@ spec = describe "Buffer sizes" $ do
             , "    a->last = 0;"
             ] ++
             [ "int other(void) { Arr b = {nullptr, 0, 0}; use(&b); return 0; }"
-            ]) `shouldBeShort` ["index a->entries[a->last % a->entries_count]: has 0, 0..4294967295"]
+            ]) `shouldBeShort` ["index a->entries[a->last % a->entries_count]: has 0, 0..4294967295", "div0 a->entries_count"]
 
         it "doesn't take a count to be set where one is set to zeros" $
             (arr
@@ -1284,7 +1289,7 @@ spec = describe "Buffer sizes" $ do
             , "    a->last = 0;"
             ] ++
             [ "void clear(Arr *a) { memset(a, 0, sizeof(Arr)); }"
-            ]) `shouldBeShort` ["index a->entries[a->last % a->entries_count]: has 0, 0..4294967295"]
+            ]) `shouldBeShort` ["index a->entries[a->last % a->entries_count]: has 0, 0..4294967295", "div0 a->entries_count"]
 
         it "knows freeing what's half made through a function that only frees lets nothing see it" $
             [ "typedef void dealloc_cb(void *self, void *ptr);"
@@ -7084,3 +7089,77 @@ spec = describe "Buffer sizes" $ do
                     out = ClosedExcept (Set.fromList ["watch_run", "server_listen"])
                 filesSizeErrorsIn out [("pub.h", pubHdr), ("impl.c", impl)] >>= (`shouldSatisfy` any ("s->socks" `T.isInfixOf`))
                 filesSizeErrorsIn out [("pub.h", fwdHdr), ("priv.h", [srvDef]), ("impl.c", impl)] >>= (`shouldMatchList` [])
+
+        describe "integer types, conversions, and UB" $ do
+            it "distinguishes size_t/unsigned long and ptrdiff_t/long in keepsValue" $ do
+                keepsValue (Map.lookup "size_t" intTypes) (Map.lookup "unsigned long" intTypes) (Range (Just 0) (Just 5000000000)) `shouldBe` False
+                keepsValue (Map.lookup "ptrdiff_t" intTypes) (Map.lookup "long" intTypes) (Range (Just 0) (Just 5000000000)) `shouldBe` False
+                errs <- sizeErrors
+                    [ "void bad(size_t n) { if (n > 100 && n < 5000000000ULL) { unsigned long u = (unsigned long)n; assert(u > 100); } }"
+                    ]
+                errs `shouldSatisfy` any ("assert u > 100" `T.isInfixOf`)
+
+            it "uses itHolds instead of itCanHold for unsigned-to-signed conversions" $
+                [ "long bad_l(uint32_t x) { return (long)x; }"
+                , "char bad_c(uint8_t x) { return (char)x; }"
+                , "long ok_l(uint32_t x) { return x <= 100 ? (long)x : 0; }"
+                , "char ok_c(uint8_t x) { return x <= 127 ? (char)x : 0; }"
+                ] `shouldBeShort` ["signed x to long, most 4294967295", "signed x to char, most 255"]
+
+            it "recognises missing Cimple-valid integer types" $ do
+                let expected =
+                        [ "intptr_t", "uintptr_t", "intmax_t", "uintmax_t"
+                        , "long int", "long signed int", "u_long", "u_int", "u_short", "u_char"
+                        , "DWORD", "WORD", "BYTE", "BOOL", "INT", "UINT", "LONG", "ULONG"
+                        , "SHORT", "USHORT", "CHAR", "UCHAR", "LONGLONG"
+                        ]
+                filter (`Map.notMember` intTypes) expected `shouldBe` []
+                errs <- sizeErrors
+                    [ "uint32_t bad_li(long int x) { return (uint32_t)x; }"
+                    , "uint32_t bad_lsi(long signed int x) { return (uint32_t)x; }"
+                    , "uintptr_t bad_uptr(int x) { return (uintptr_t)x; }"
+                    , "int bad_dword(DWORD x) { return (int)x; }"
+                    ]
+                length errs `shouldBe` 4
+
+            it "tracks itMayBeSigned for long + uint32_t" $ do
+                errsNeg <- sizeErrors ["uint64_t bad_neg(long a, uint32_t b) { return (uint64_t)(a + b); }"]
+                errsNeg `shouldSatisfy` any ("uint64_t" `T.isInfixOf`)
+                errsOvf <- sizeErrors ["long bad_ovf(long a, uint32_t b) { if (a > 0) { return a + b; } return 0; }"]
+                errsOvf `shouldSatisfy` any ("overflow" `T.isInfixOf`)
+
+            it "checks conversions in compound assignments and non-expanded initialisers" $ do
+                sizeErrors ["void bad_sub(void) { uint8_t x = 1; x -= 2; }"] >>= (`shouldSatisfy` (not . null))
+                sizeErrors ["void bad_add(uint32_t u) { int32_t x = 1; x += u; }"] >>= (`shouldSatisfy` (not . null))
+                sizeErrors ["uint32_t bad_arr(int x) { uint32_t a[1] = { x }; return a[0]; }"] >>= (`shouldSatisfy` any ("uint32_t" `T.isInfixOf`))
+                sizeErrors
+                    [ "typedef struct In { uint32_t v; } In;"
+                    , "typedef struct Out { In inner; } Out;"
+                    , "uint32_t bad_nested(int x) { Out o = { { x } }; return o.inner.v; }"
+                    ] >>= (`shouldSatisfy` any ("uint32_t" `T.isInfixOf`))
+
+            it "checks division/modulo UB and shift bounds without widening shift count" $ do
+                arith C.BopLsh 1 64 `shouldBe` Nothing
+                arith C.BopRsh 1 64 `shouldBe` Nothing
+                arith C.BopLsh (-1) 1 `shouldBe` Nothing
+                arith C.BopRsh (-1) 1 `shouldBe` Nothing
+                rangeArith C.BopRsh (Range (Just 0) (Just 100)) (Range (Just 64) (Just 64)) `shouldBe` unknownRange
+                rsh32 <- sizeErrors ["uint32_t bad_rsh32(uint32_t x) { uint32_t r = x >> 32; assert(r == 0); return r; }"]
+                rsh32 `shouldSatisfy` any ("assert r == 0" `T.isInfixOf`)
+                rsh32 `shouldSatisfy` any ("shift " `T.isPrefixOf`)
+                sizeErrors ["int bad_div0(int a, int b) { return a / b; }"] >>= (`shouldSatisfy` any ("div0 b" `T.isPrefixOf`))
+                sizeErrors ["int ok_div(int a, int b) { if (b <= 0) { return 0; } return a / b; }"] >>= (`shouldBe` [])
+                sizeErrors ["int bad_div_min(int a, int b) { if (b == 0) { return 0; } return a / b; }"] >>= (`shouldSatisfy` any ("divovf " `T.isPrefixOf`))
+                sizeErrors ["int bad_mod0(int a, int b) { return a % b; }"] >>= (`shouldSatisfy` any ("div0 b" `T.isPrefixOf`))
+                sizeErrors ["int bad_mod_min(int a, int b) { if (b == 0) { return 0; } return a % b; }"] >>= (`shouldSatisfy` any ("divovf " `T.isPrefixOf`))
+                sizeErrors ["uint32_t bad_lsh_neg(uint32_t a, int s) { return a << s; }"] >>= (`shouldSatisfy` any ("shift " `T.isPrefixOf`))
+                sizeErrors ["int bad_lsh_ovf(void) { int a = 1; return a << 31; }"] >>= (`shouldSatisfy` any ("shift " `T.isPrefixOf`))
+                sizeErrors ["uint32_t ok_lsh_u(uint32_t a, uint32_t s) { return s < 32 ? a << s : 0; }"] >>= (`shouldBe` [])
+                sizeErrors ["void bad_div_assign(int a, int b) { a /= b; }"] >>= (`shouldSatisfy` any ("div0 b" `T.isPrefixOf`))
+                sizeErrors ["void bad_lsh_assign(uint32_t a, int s) { a <<= s; }"] >>= (`shouldSatisfy` any ("shift " `T.isPrefixOf`))
+                sizeErrors
+                    [ "uint32_t ok_u32c(uint32_t i) { return i < 32 ? (UINT32_C(1) << i) : 0; }"
+                    , "uint64_t ok_u64c(uint64_t x) { return x / UINT64_C(1000); }"
+                    , "uint_fast16_t ok_fast(const uint8_t a[24], const uint8_t b[24]) { uint_fast16_t c = 0; for (uint32_t i = 24; i != 0; --i) { c += (uint_fast16_t)a[i - 1] + (uint_fast16_t)b[i - 1]; c >>= 8; } return c; }"
+                    , "double ok_fdiv(double a, double b) { return a / 1000.0 + a / b; }"
+                    ] >>= (`shouldBe` [])

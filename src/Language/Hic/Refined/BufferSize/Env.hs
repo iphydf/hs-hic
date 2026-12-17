@@ -1085,7 +1085,7 @@ integerType env ct =
 -- on MSVC (guaranteed @[0, INT_MAX]@, possibly @[INT_MIN, UINT_MAX]@).
 enumType :: [Integer] -> IntType
 enumType values
-    | all (>= 0) values = intType { itSigned = False, itHolds = Range (Just 0) (rHigh (itHolds intType)), itCanHold = eitherHolds }
+    | all (>= 0) values = intType { itSigned = False, itMayBeSigned = False, itHolds = Range (Just 0) (rHigh (itHolds intType)), itCanHold = eitherHolds }
     | otherwise = intType { itCanHold = eitherHolds }
   where
     eitherHolds = Range (rLow (itHolds intType)) (rHigh (itHolds (intTypes Map.! "unsigned int")))

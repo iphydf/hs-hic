@@ -1181,9 +1181,13 @@ intValueOf ctx facts e@(Fix node) = case node of
             let ia = value a
                 ib = value b
                 t = binaryType op (ivType ia) (ivType ib)
+                tb = if op `elem` [C.BopLsh, C.BopRsh] then promote <$> ivType ib else t
             in if isJust (comparison op) || op `elem` [C.BopAnd, C.BopOr]
                then bounded t (Range (Just 0) (Just 1))
-               else arithmetic t op (convertValue ctx facts t ia) (convertValue ctx facts t ib)
+               else arithmetic t op (convertValue ctx facts t ia) (convertValue ctx facts tb ib)
+    -- C99 @<stdint.h>@ integer-constant macros (@UINT32_C@, @UINT64_C@, etc.).
+    FunctionCall (Fix (LiteralExpr C.ConstId (L _ _ m))) [x]
+        | Just t <- intConstMacro m -> convertValue ctx facts (Just t) (value x)
     -- @strlen@ of a fixed-size array is at most @size - 1@ (excluding NUL).
     FunctionCall (Fix (VarExpr (L _ _ "strlen"))) [s]
         | Just n <- stringArray s ->
@@ -1254,7 +1258,7 @@ intValueOf ctx facts e@(Fix node) = case node of
                            else if unParen x == unParen q then against p (flipCmp cmp')
                            else iv
                 _ -> iv
-            sameType (Just i) (Just j) = itRank i == itRank j && itSigned i == itSigned j
+            sameType (Just i) (Just j) = i == j
             sameType _ _               = False
             -- Range implied for @x@ given @x <op> y@ where @y@ lies in the
             -- given range.
@@ -1408,10 +1412,17 @@ intValueOf ctx facts e@(Fix node) = case node of
             -- When operand ranges alone might overflow, tighten them using
             -- relational inequalities before rechecking wrap.
             related iv r' = maybe r' (\x -> intersectRange r' (rangeOfLin (typedFacts ctx facts x) x)) (exactForm iv)
+            evalArith r1 r2
+                | op `elem` [C.BopLsh, C.BopRsh] =
+                    let w = fewestBits t
+                    in if w == 0 || maybe True (< 0) (rLow r1) || maybe True (< 0) (rLow r2) || maybe True (>= w) (rHigh r2)
+                       then unknownRange
+                       else rangeArith op r1 r2
+                | otherwise = rangeArith op r1 r2
             (ra', rb')
-                | undefinedOverflow || noWrap t op ra rb (inType (rangeArith op ra rb)) = (ra, rb)
+                | undefinedOverflow || noWrap t op ra rb (inType (evalArith ra rb)) = (ra, rb)
                 | otherwise = (related ia ra, related ib rb)
-            numbers = inType (rangeArith op ra' rb')
+            numbers = inType (evalArith ra' rb')
             fits r = undefinedOverflow || noWrap t op ra' rb' r
             anything = maybe unknownRange itCanHold t
             sumForm = do
@@ -2722,7 +2733,7 @@ inlinedCall ctx (Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args)) = do
     -- integer rank/signedness, or constant literal fitting in @t@).
     fits t a = case (integerType env t, argInt a) of
         (Just i, _) | Just r <- number a -> r `within` itHolds i
-        (Just i, Just j) -> itRank i == itRank j && itSigned i == itSigned j
+        (Just i, Just j) -> i == j
         _                -> (resolveType env <$> exprType ctx a) == Just t
     -- Exact numeric value of an integer literal or named constant.
     number a = case unParen a of
@@ -2978,6 +2989,9 @@ assignments ctx = go
                     | Just l <- formOf ctx facts rhs, not (linMentions v l) ->
                         moveIntFitting v ty (ivType (intValue ctx facts rhs)) (linScale (-1) l) facts
                     | otherwise -> fromItself v ty (Fix (BinaryExpr (var v) C.BopMinus rhs)) facts (forgetVar v facts)
+                (Just ty, _)
+                    | not (isPointerType ty), Just bop <- assignToBinOp op ->
+                        fromItself v ty (Fix (BinaryExpr (var v) bop rhs)) facts (forgetVar v facts)
                 _ -> forgetVar v facts
         Right (x, k) -> case placeOf ctx x of
             Nothing -> unknownStore x before
@@ -3565,6 +3579,12 @@ data FailureKind
     | Overflows (Maybe Integer) (Maybe Integer) Integer Integer
       -- ^ Signed arithmetic result @[lo, hi]@ may overflow type bounds
       -- @[least, most]@ ('SignedOverflow').
+    | DivByZero Text
+      -- ^ Divisor may be zero ('DivisionByZero').
+    | DivOverflow Text
+      -- ^ Signed division or remainder may overflow ('DivisionOverflow').
+    | BadShift Text Range Integer
+      -- ^ Shift operand or count is out of range ('InvalidShift').
     | HeldOutOfBounds Text Text Text Range
       -- ^ Value @v@ (range @r@) inserted into lookup table @t@ may be out of
       -- bounds for buffer @b@ ('HeldIndexOutOfBounds').
@@ -3594,12 +3614,30 @@ failureError file fl =
         HeldUnfollowed f t b           -> HeldNotFollowed f t b
         HeldShrinks l t b              -> HeldBufferShrinks l t b
         Overflows lo hi least most     -> SignedOverflow lo hi least most
+        DivByZero what                 -> DivisionByZero what
+        DivOverflow what               -> DivisionOverflow what
+        BadShift what r width          -> InvalidShift what (rLow r) (rHigh r) width
         AssertFails cond               -> AssertMayFail cond
         PreconditionFails f cond       -> PreconditionMayFail f cond
         OutOfBounds arr ix r           -> IndexOutOfBounds arr ix (flKnown fl) (rLow r) (rHigh r)
         MovedPast ptr by r             -> PointerPastEnd ptr by (flKnown fl) (rLow r) (rHigh r)
         ToUnsigned what ty r           -> NegativeToUnsigned what ty (rLow r)
         ToSigned what ty r             -> TooBigForSigned what ty (rHigh r)
+
+-- | Map a compound assignment operator to its underlying binary operator.
+assignToBinOp :: C.AssignOp -> Maybe C.BinaryOp
+assignToBinOp = \case
+    C.AopEq     -> Nothing
+    C.AopMul    -> Just C.BopMul
+    C.AopDiv    -> Just C.BopDiv
+    C.AopMod    -> Just C.BopMod
+    C.AopPlus   -> Just C.BopPlus
+    C.AopMinus  -> Just C.BopMinus
+    C.AopBitAnd -> Just C.BopBitAnd
+    C.AopBitOr  -> Just C.BopBitOr
+    C.AopBitXor -> Just C.BopBitXor
+    C.AopLsh    -> Just C.BopLsh
+    C.AopRsh    -> Just C.BopRsh
 
 -- | Collect all buffer-size, bounds, conversion, assertion, and pair-invariant
 -- failures in a statement.
@@ -3638,9 +3676,16 @@ checkStmt ctx facts stmt =
               | (fs, _, Fix (UnaryExpr C.UopDecr x)) <- evaluated
               , pointerSide ctx fs x ]
     ++ concat [ conversionFailures ctx fs (typeOfDecl ty) (showNodePlain ty) e | (fs, _, Fix (CastExpr ty e)) <- evaluated, not (modularDifference ctx (typeOfDecl ty) e) ]
-    -- Implicit conversions in assignments, call arguments, returns, and
-    -- variable initializers.
+    -- Implicit conversions in assignments (plain and compound), call arguments,
+    -- returns, variable initializers, and compound literals.
     ++ concat [ conversionFailures ctx fs t (ctName t) rhs | (fs, _, Fix (AssignExpr lhs C.AopEq rhs)) <- evaluated, Just t <- [exprType ctx lhs] ]
+    ++ concat [ conversionFailures ctx fs t (ctName t) (Fix (BinaryExpr lhs bop rhs))
+              | (fs, _, Fix (AssignExpr lhs op rhs)) <- evaluated
+              , Just bop <- [assignToBinOp op]
+              , not (pointerSide ctx fs lhs)
+              , Just t <- [exprType ctx lhs]
+              , isJust (integerType (fcEnv ctx) t) ]
+    ++ concat [ initConversions fs (typeOfDecl ty) [] e | (fs, _, Fix (CompoundLiteral ty e)) <- evaluated ]
     ++ concat [ conversionFailures ctx fs (paramType param) (ctName (paramType param)) arg
               | (fs, _, Fix (FunctionCall f args)) <- evaluated
               , Just (_, sig) <- [signatureOf ctx f]
@@ -3648,7 +3693,7 @@ checkStmt ctx facts stmt =
     ++ case unFix stmt of
         Return (Just e) | Just (L _ _ name) <- fcLoc ctx, Just sig <- Map.lookup name (envFunctions (fcEnv ctx)) ->
             conversionFailures ctx facts (sigReturn sig) (ctName (sigReturn sig)) e
-        VarDeclStmt (Fix (VarDecl ty _ [])) (Just e) -> conversionFailures ctx facts (typeOfDecl ty) (ctName (typeOfDecl ty)) e
+        VarDeclStmt (Fix (VarDecl ty _ ds)) (Just e) -> initConversions facts (typeOfDecl ty) ds e
         _ -> []
     -- Check buffer/length pairs at visibility boundaries: pairs reachable by
     -- calls, outliving pairs rooted at variables about to be overwritten, and
@@ -3664,6 +3709,24 @@ checkStmt ctx facts stmt =
     exprs = statementExprs stmt
     zeroNode = Fix (LiteralExpr C.Int (L (C.AlexPn 0 0 0) C.LitInteger "0"))
     oneNode = Fix (LiteralExpr C.Int (L (C.AlexPn 0 0 0) C.LitInteger "1"))
+    initConversions fs ty ds e = go (length ds) ty e
+      where
+        env = fcEnv ctx
+        go extra ty' x =
+            let t = resolveType env ty'
+                dims = extra + length (ctDims t)
+            in case unFix x of
+                InitialiserList es
+                    | dims > 0 ->
+                        let t' = if extra > 0 then ty' else t { ctDims = drop 1 (ctDims t) }
+                        in concatMap (go (max 0 (extra - 1)) t') es
+                    | ctPointers t == 0
+                    , Just order <- Map.lookup (ctName t) (envFieldOrder env)
+                    , Just fields <- Map.lookup (ctName t) (envStructs env) ->
+                        concat [ go 0 ft e' | (f, e') <- zip order es, Just ft <- [Map.lookup f fields] ]
+                    | otherwise -> []
+                _ | dims == 0 -> conversionFailures ctx fs ty' (ctName ty') x
+                  | otherwise -> []
     derefFailures fs p addr = case sizeOf ctx fs p of
         Just NullPointer -> []
         Just _           -> indexFailures ctx fs p zeroNode addr
@@ -4038,18 +4101,20 @@ conversionFailures ctx facts ty written e =
     | Just to <- [integerType env ty]
     , not (itSigned to)
     , Just from <- [ivType iv]
-    , itSigned from
+    , from /= to
+    , itMayBeSigned from
     , not (maybe False (>= 0) (rLow r))
     ] ++
-    -- Unsigned-to-signed conversion must fit in the signed range, unless
-    -- 'convertValue' recovers an exact form (e.g. round-tripping signed
-    -- arithmetic performed in an unsigned type).
+    -- Unsigned-to-signed conversion must fit in the signed range guaranteed on
+    -- every platform ('itHolds'), unless 'convertValue' recovers an exact form
+    -- (e.g. round-tripping signed arithmetic performed in an unsigned type).
     [ Failure (getLexeme e) (ToSigned (showNodePlain e) written r) Nothing Nothing Nothing
     | Just to <- [integerType env ty]
-    , itSigned to
+    , itMayBeSigned to
     , Just from <- [ivType iv]
+    , from /= to
     , not (itSigned from)
-    , Just most <- [rHigh (itCanHold to)]
+    , Just most <- [rHigh (itHolds to)]
     , not (maybe False (<= most) (rHigh r))
     , isNothing (exactForm (convertValue ctx facts (Just to) iv))
     ]
@@ -4424,17 +4489,33 @@ overflowFailures ctx = walkEvalFacts ctx (\_ facts e rest -> check facts e ++ re
                     ib = intValue ctx facts b
                     t = binaryType op (ivType ia) (ivType ib)
                 in past facts e t (rangeArith op (converted facts t ia) (converted facts t ib)) (exactForm (intValue ctx facts e))
+        BinaryExpr a op b
+            | op `elem` [C.BopDiv, C.BopMod] ->
+                checkDiv facts e a b
+        BinaryExpr a op b
+            | op `elem` [C.BopLsh, C.BopRsh] ->
+                checkShift facts e op a b
         UnaryExpr C.UopMinus x ->
             let ix = intValue ctx facts x
                 t = promote <$> ivType ix
             in past facts e t (rangeArith C.BopMinus (exactly 0) (converted facts t ix)) (exactForm (intValue ctx facts e))
         AssignExpr lhs op rhs
             | Just bop <- lookup op [(C.AopPlus, C.BopPlus), (C.AopMinus, C.BopMinus), (C.AopMul, C.BopMul)]
-            , Just t <- exprType ctx lhs >>= integerType env
+            , not (pointerSide ctx facts lhs)
+            , Just tl <- exprType ctx lhs >>= integerType env
             , let ir = intValue ctx facts rhs
-            , undefinedIn t (ivType ir) ->
-                let sumForm = guard (bop /= C.BopMul) >> (if bop == C.BopPlus then linPlus else linMinus) <$> formOf ctx facts lhs <*> exactForm ir
-                in past facts e (Just t) (rangeArith bop (rangeOf ctx facts lhs) (converted facts (Just t) ir)) sumForm
+            , let tc = commonType (promote tl) . promote <$> ivType ir
+            , maybe False itMayBeSigned tc ->
+                let il = intValue ctx facts lhs
+                    sumForm = guard (bop /= C.BopMul && tc == Just tl && itSigned tl)
+                        >> (if bop == C.BopPlus then linPlus else linMinus) <$> formOf ctx facts lhs <*> exactForm ir
+                in past facts e tc (rangeArith bop (converted facts tc il) (converted facts tc ir)) sumForm
+        AssignExpr lhs op rhs
+            | op `elem` [C.AopDiv, C.AopMod] ->
+                checkDiv facts e lhs rhs
+        AssignExpr lhs op rhs
+            | Just bop <- lookup op [(C.AopLsh, C.BopLsh), (C.AopRsh, C.BopRsh)] ->
+                checkShift facts e bop lhs rhs
         UnaryExpr op x
             | Just k <- lookup op [(C.UopIncr, 1), (C.UopDecr, -1)]
             , Just t <- exprType ctx x >>= integerType env
@@ -4442,14 +4523,68 @@ overflowFailures ctx = walkEvalFacts ctx (\_ facts e rest -> check facts e ++ re
                 past facts e (Just t) (rangeArith C.BopPlus (rangeOf ctx facts x) (exactly k)) ((`linPlus` linConstant k) <$> formOf ctx facts x)
         _ -> []
     converted facts t = ivRange . convertValue ctx facts t
+    tight facts iv = maybe (ivRange iv) (\l -> intersectRange (ivRange iv) (rangeOfLin (typedFacts ctx facts l) l)) (exactForm iv)
+    mayContain k (Range lo hi) = maybe True (<= k) lo && maybe True (>= k) hi
+    -- Representable range on platforms where @it@ is signed. When @itSigned@ is
+    -- false (e.g. @long + uint32_t@), the operation is signed only on the wider
+    -- platform, where @itCanHold@ spans @[min_s, 2 * max_s + 1]@.
+    signedRange it
+        | itSigned it = itHolds it
+        | otherwise   = Range (rLow (itCanHold it)) ((`div` 2) <$> rHigh (itCanHold it))
+    isFloat x = case resolveType env <$> exprType ctx x of
+        Just ct | ctPointers ct == 0, null (ctDims ct)
+                , ctName ct `elem` ["float", "double", "long double"] -> True
+        _ -> case unFix x of
+            LiteralExpr C.Float _ -> True
+            ParenExpr y           -> isFloat y
+            UnaryExpr _ y         -> isFloat y
+            CastExpr ty _ ->
+                let ct = resolveType env (typeOfDecl ty)
+                in ctPointers ct == 0 && null (ctDims ct) && ctName ct `elem` ["float", "double", "long double"]
+            BinaryExpr l _ r      -> isFloat l || isFloat r
+            TernaryExpr _ l r     -> isFloat l || isFloat r
+            _                     -> False
+    checkDiv facts e a b
+        | isFloat a || isFloat b = []
+        | otherwise =
+        let ia = intValue ctx facts a
+            ib = intValue ctx facts b
+            t = commonType <$> ivType ia <*> ivType ib
+            ra = tight facts (convertValue ctx facts t ia)
+            rb = tight facts (convertValue ctx facts t ib)
+        in [ Failure (getLexeme b) (DivByZero (showNodePlain b)) Nothing Nothing Nothing
+           | mayContain 0 rb ]
+        ++ [ Failure (getLexeme e) (DivOverflow (showNodePlain e)) Nothing Nothing Nothing
+           | Just it <- [t]
+           , itMayBeSigned it
+           , Range (Just least) _ <- [signedRange it]
+           , mayContain least ra
+           , mayContain (-1) rb ]
+    checkShift facts e op a b =
+        let ia = intValue ctx facts a
+            ib = intValue ctx facts b
+            ta = promote <$> ivType ia
+            tb = promote <$> ivType ib
+            ra = tight facts (convertValue ctx facts ta ia)
+            rb = tight facts (convertValue ctx facts tb ib)
+            w = fewestBits ta
+            badCount = w == 0 || not (maybe False (>= 0) (rLow rb) && maybe False (< w) (rHigh rb))
+            badNeg = maybe False itMayBeSigned ta && not (maybe False (>= 0) (rLow ra))
+            badOvf = case (op, ta) of
+                (C.BopLsh, Just it) | itMayBeSigned it, not badCount, not badNeg ->
+                    not (rangeArith C.BopLsh ra rb `within` signedRange it)
+                _ -> False
+        in [ Failure (getLexeme e) (BadShift (showNodePlain e) rb w) Nothing Nothing Nothing
+           | badCount || badNeg || badOvf ]
     past facts e t numbers form =
         [ Failure (getLexeme e) (Overflows (rLow r) (rHigh r) least most) Nothing Nothing Nothing
         | Just it <- [t]
-        , itSigned it
-        , Range (Just least) (Just most) <- [itHolds it]
-        , not (numbers `within` itHolds it)
+        , itMayBeSigned it
+        , let sr = signedRange it
+        , Range (Just least) (Just most) <- [sr]
+        , not (numbers `within` sr)
         , let r = maybe numbers (\l -> intersectRange numbers (rangeOfLin (typedFacts ctx facts l) l)) form
-        , not (r `within` itHolds it)
+        , not (r `within` sr)
         ]
 
 -- | Populate C-type range bounds in 'Facts' for all variables appearing in
@@ -6900,8 +7035,14 @@ calledOffGraphThrough Analysed{anFunction = fn, anCfg = cfg} = Set.fromList
 -- | Deduplicate 'Overflows' reports at the same source location using the union
 -- range across CFG statement copies.
 overflowsOnce :: [Failure] -> [Failure]
-overflowsOnce fls = Map.elems (Map.fromListWith widest [ (flLoc fl, fl) | fl <- fls ])
+overflowsOnce fls = Map.elems (Map.fromListWith widest [ ((flLoc fl, tag (flKind fl)), fl) | fl <- fls ])
   where
+    tag = \case
+        Overflows{}   -> 0 :: Int
+        DivByZero{}   -> 1
+        DivOverflow{} -> 2
+        BadShift{}    -> 3
+        _             -> 4
     widest a b = case (flKind a, flKind b) of
         (Overflows alo ahi least most, Overflows blo bhi _ _) ->
             a { flKind = Overflows (min <$> alo <*> blo) (max <$> ahi <*> bhi) least most }

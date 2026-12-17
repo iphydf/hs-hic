@@ -145,7 +145,7 @@ without separating layer 4.
     identical diagnostics across all checkers (0 errors in `toxcore` + `toxav`,
     `222` in `third_party/cmp`).
 
-- [ ] **Integer type, conversion, and UB bugs
+- [x] **Integer type, conversion, and UB bugs
   (`BufferSize/Integers.hs:81-85, 148-151, 184-203, 232-233, 240-252, 308-311`;
   `BufferSize.hs:1186, 1257, 2723, 3641, 3649, 4033-4053, 4413-4446`) [HIGH]**
   - `size_t` / `unsigned long` and `ptrdiff_t` / `ssize_t` / `long` share
@@ -185,6 +185,44 @@ without separating layer 4.
     bitfields, or initialisers with calls; plain scalar local struct
     initialisers are checked via `Desugar.storeInitialisers`). In `c-toxcore`:
     170 div/mod, 80 shifts, 307 compound assignments.
+  - *Fixed* (Fix #16, `Integers.hs`, `Env.hs`, `Core/Errors.hs`,
+    `Core/Pretty.hs`, `BufferSize.hs`): added `itFamily` (separating `"long"`
+    from `"size"` so `size_t`/`unsigned long` and `ptrdiff_t`/`ssize_t`/`long`
+    are no longer equal in `keepsValue`, `sameType`, and `inlinedCall.fits`)
+    and `itMayBeSigned` (set on `commonType` platform-dependent mixes such as
+    `long + uint32_t`, cleared on non-negative enums in `Env.enumType`, and
+    checked in `conversionFailures` and `overflowFailures` using the
+    signed-platform `signedRange` while keeping clamping `undefinedOverflow` on
+    strict `itSigned`); switched `ToSigned` in `conversionFailures` from
+    `itCanHold` to `itHolds`; added missing Cimple-valid integer types
+    (`intptr_t`, `uintptr_t`, `intmax_t`, `uintmax_t`, `long int` /
+    `long signed int` / `signed long` / `unsigned long int` / `long long int`
+    variants, Windows/BSD aliases `DWORD`/`WORD`/`BYTE`/`BOOL`/`INT`/`UINT`/
+    `LONG`/`ULONG`/`SHORT`/`USHORT`/`CHAR`/`UCHAR`/`LONGLONG`/`u_long`/
+    `u_int`/`u_short`/`u_char`, and C99 `(u)int_{fast,least}{8,16,32,64}_t`)
+    plus `intConstMacro` for `(U)INT{8,16,32,64,MAX}_C`; updated `promote` per
+    C11 6.3.1.1p2 so sub-`int`-rank types whose `itCanHold` exceeds `int` (such
+    as `uint_fast16_t`) do not collapse to signed `int`; added conversion
+    checks on compound assignments (via shared `assignToBinOp`, also preserving
+    compound-assignment ranges in `assignments`), non-expanded array/struct
+    initialisers, and `CompoundLiteral`s; fixed shift-count conversion to
+    `promote <$> ivType ib` instead of LHS type, tightened `arith` (`x >= 0`,
+    `0 <= y < 64`) and `rangeArith`/`arithmetic` shift width checks against
+    `fewestBits t`; added `DivisionByZero`, `DivisionOverflow`, and
+    `InvalidShift` variants in `Core/Errors.hs` / `Core/Pretty.hs` and checked
+    div/mod/shift (plus `/=`, `%=`, `<<=`, `>>=`, skipping floating-point
+    division) in `overflowFailures` (keying `overflowsOnce` on `(loc, kind)`).
+    Added 6 regression specs (and updated 4 existing `a->entries_count`
+    `div0` expectations) in `BufferSizeSpec.hs`. `bazel test
+    //hs-hic:testsuite` passes (`2435 examples, 0 failures, 15 pending` in
+    `30.5s`, 0 new warnings); `-c opt` `c-toxcore` (`83.35s` CPU / `83.30s`
+    elapsed, `111.88 GB` heap, `619.8 MB` max residency, 17 pre-existing
+    warnings) adds 17 findings vs Fix #15 (10 real LLP64 32-bit
+    `long signed int` truncation/overflow reports in `net_crypto.c:2606-2652`,
+    4 Win32 `QueryPerformanceFrequency` `freq.QuadPart` div-by-zero checks in
+    `mono_time.c:71-75`, 2 Win32 `sizeof(sockaddr_in/6)` -> `INT` in
+    `os_network.c:288,303`, and 1 Win32 `net_socket_to_native` -> `uintptr_t`
+    in `os_event.c:298`).
 
 - [ ] **Aliasing and pair-member invalidation gaps
   (`BufferSize.hs:1678-1679, 2298-2321, 3012-3031`) [HIGH]**
@@ -1226,11 +1264,7 @@ false-positive risk, and reachability (Fixes #1-#9 are already ticked above):
 5. **Localized fixes in `Callbacks`, `Held`, `Escape`, `Nullability`,
    `BufferSize`, and `Env`:** *(done)*
 6. **Public-struct gating:** *(done)*
-7. **`Integers.hs` + `BufferSize.hs` conversions and UB:** first fix type and
-   conversion rules (`size_t` vs `unsigned long`, `itHolds`, missing
-   Cimple-valid types, `itMayBeSigned`, compound-assign/init conversions), then
-   add div/mod/shift UB checks (new `TypeError` variants; 170 div/mod + 80
-   shifts in `c-toxcore`).
+7. **`Integers.hs` + `BufferSize.hs` conversions and UB:** *(done)*
 8. **`BufferSize.hs` aliasing and pair-member invalidation:** `beforeStore`/
    `unknownStore` pair members, `lastStep` (`*p = 0`, `arr[i] = 0`), and
    intraprocedural `char *`/`uint8_t *` aliasing, reusing

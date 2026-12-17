@@ -16,6 +16,7 @@ module Language.Hic.Refined.BufferSize.Integers
     , charValue
     , IntType (..)
     , intTypes
+    , intConstMacro
     , limits
     , arithmeticHolds
     , promote
@@ -40,6 +41,7 @@ module Language.Hic.Refined.BufferSize.Integers
     ) where
 
 import           Control.Applicative        ((<|>))
+import           Control.Monad              ((<=<))
 import           Data.Bits                  (xor, (.&.), (.|.))
 import           Data.Fix                   (Fix (..))
 import           Data.List                  (find)
@@ -77,11 +79,11 @@ rangeArith op (Range alo ahi) (Range blo bhi) = case op of
     C.BopMul | Just a1 <- alo, Just a2 <- ahi, Just b1 <- blo, Just b2 <- bhi ->
         let corners = [a1 * b1, a1 * b2, a2 * b1, a2 * b2]
         in Range (Just (minimum corners)) (Just (maximum corners))
-    -- Bit shifts of a non-negative value by a non-negative shift count.
+    -- Bit shifts of a non-negative value by a non-negative shift count below 64.
     C.BopLsh | Just x <- alo, x >= 0, Just s1 <- blo, Just s2 <- bhi, s1 >= 0, s2 < 64 ->
         Range (Just (x * 2 ^ s1)) ((* 2 ^ s2) <$> ahi)
-    C.BopRsh | Just x <- alo, x >= 0, Just s1 <- blo, s1 >= 0 ->
-        Range (Just (maybe 0 (\s2 -> if s2 < 64 then x `div` 2 ^ s2 else 0) bhi)) ((`div` 2 ^ min 64 s1) <$> ahi)
+    C.BopRsh | Just x <- alo, x >= 0, Just s1 <- blo, Just s2 <- bhi, s1 >= 0, s2 < 64 ->
+        Range (Just (x `div` 2 ^ s2)) ((`div` 2 ^ s1) <$> ahi)
     _ | Just x <- exact alo ahi, Just y <- exact blo bhi -> maybe unknownRange exactly (arith op x y)
     -- Masking to low bits when all values in the range share their high bits.
     C.BopBitAnd | Just m <- exact blo bhi, Just r <- lowBits m alo ahi -> r
@@ -147,8 +149,8 @@ arith op x y = case op of
     C.BopMul   -> Just (x * y)
     C.BopDiv   -> if y == 0 then Nothing else Just (x `quot` y)
     C.BopMod   -> if y == 0 then Nothing else Just (x `rem` y)
-    C.BopLsh   -> if y < 0 || y > 64 then Nothing else Just (x * 2 ^ y)
-    C.BopRsh   -> if y < 0 || y > 64 then Nothing else Just (x `div` 2 ^ y)
+    C.BopLsh   -> if x < 0 || y < 0 || y >= 64 then Nothing else Just (x * 2 ^ y)
+    C.BopRsh   -> if x < 0 || y < 0 || y >= 64 then Nothing else Just (x `div` 2 ^ y)
     -- Bitwise ops on negative values depend on type width; only evaluate them
     -- when both operands are non-negative.
     C.BopBitAnd | bits -> Just (x .&. y)
@@ -170,39 +172,66 @@ parseIntLiteral :: Text -> Maybe Integer
 parseIntLiteral = parseInteger . T.dropWhileEnd (`elem` ("uUlL" :: String))
 
 -- | Portable model of a C integer type across all target platforms: conversion
--- rank, signedness, values representable on every platform ('itHolds'), values
--- representable on at least one platform ('itCanHold'), and byte size range.
+-- rank, signedness (true when signed on every platform), whether it may be
+-- signed on some platform ('itMayBeSigned'), width-identity family ('itFamily',
+-- separating types that can differ in width on the same platform such as
+-- @long@ and @size_t@ on LLP64), values representable on every platform
+-- ('itHolds'), values representable on at least one platform ('itCanHold'),
+-- and byte size range.
 data IntType = IntType
-    { itRank    :: Int
-    , itSigned  :: Bool
-    , itHolds   :: Range
-    , itCanHold :: Range
-    , itBytes   :: Range
+    { itRank        :: Int
+    , itSigned      :: Bool
+    , itMayBeSigned :: Bool
+    , itFamily      :: Text
+    , itHolds       :: Range
+    , itCanHold     :: Range
+    , itBytes       :: Range
     }
     deriving (Show, Eq)
 
 intTypes :: Map Text IntType
 intTypes = Map.fromList $
-    [ ("bool", IntType 0 False (Range (Just 0) (Just 1)) (Range (Just 0) (Just 1)) (exactly 1))
+    [ ("bool", IntType 0 False False "bool" (Range (Just 0) (Just 1)) (Range (Just 0) (Just 1)) (exactly 1))
     -- Plain @char@ signedness is platform-dependent: guaranteed @[0, 127]@,
     -- possibly @[-128, 255]@.
-    , ("char", IntType 1 True (Range (Just 0) (Just 127)) (Range (Just (-128)) (Just 255)) (exactly 1))
+    , ("char", IntType 1 True True "char" (Range (Just 0) (Just 127)) (Range (Just (-128)) (Just 255)) (exactly 1))
+    , ("CHAR", IntType 1 True True "char" (Range (Just 0) (Just 127)) (Range (Just (-128)) (Just 255)) (exactly 1))
     ]
-    ++ [ (name, sized rank signed bits bits) | (names, rank, signed, bits) <- fixed, name <- names ]
-    ++ [ (name, sized 4 signed 32 64) | (name, signed) <- [("long", True), ("unsigned long", False), ("size_t", False), ("ssize_t", True), ("ptrdiff_t", True)] ]
+    ++ [ (name, sized "fixed" rank signed bits bits) | (names, rank, signed, bits) <- fixed, name <- names ]
+    ++ [ (name, sized "long" 4 signed 32 64)
+       | (names, signed) <-
+           [ (["long", "long int", "signed long", "signed long int", "long signed int"], True)
+           , (["unsigned long", "unsigned long int", "u_long"], False)
+           ]
+       , name <- names
+       ]
+    ++ [ (name, sized "size" 4 signed 32 64)
+       | (name, signed) <- [("size_t", False), ("ssize_t", True), ("ptrdiff_t", True), ("intptr_t", True), ("uintptr_t", False)]
+       ]
+    ++ [ (name, sized "fast" rank signed bits 64)
+       | (names, rank, signed, bits) <-
+           [ (["int_fast8_t"], 1, True, 8)
+           , (["uint_fast8_t"], 1, False, 8)
+           , (["int_fast16_t"], 2, True, 16)
+           , (["uint_fast16_t"], 2, False, 16)
+           , (["int_fast32_t"], 3, True, 32)
+           , (["uint_fast32_t"], 3, False, 32)
+           ]
+       , name <- names
+       ]
   where
     fixed =
-        [ (["int8_t"], 1, True, 8)
-        , (["uint8_t"], 1, False, 8)
-        , (["int16_t"], 2, True, 16)
-        , (["uint16_t"], 2, False, 16)
-        , (["int", "signed int", "int32_t"], 3, True, 32)
-        , (["unsigned", "unsigned int", "uint32_t"], 3, False, 32)
-        , (["long long", "int64_t"], 5, True, 64)
-        , (["unsigned long long", "uint64_t"], 5, False, 64)
+        [ (["int8_t", "int_least8_t"], 1, True, 8)
+        , (["uint8_t", "uint_least8_t", "BYTE", "UCHAR", "u_char"], 1, False, 8)
+        , (["int16_t", "int_least16_t", "SHORT"], 2, True, 16)
+        , (["uint16_t", "uint_least16_t", "WORD", "USHORT", "u_short"], 2, False, 16)
+        , (["int", "signed int", "int32_t", "int_least32_t", "BOOL", "INT", "LONG"], 3, True, 32)
+        , (["unsigned", "unsigned int", "uint32_t", "uint_least32_t", "DWORD", "ULONG", "UINT", "u_int"], 3, False, 32)
+        , (["long long", "long long int", "signed long long", "signed long long int", "int64_t", "int_least64_t", "int_fast64_t", "intmax_t", "LONGLONG"], 5, True, 64)
+        , (["unsigned long long", "unsigned long long int", "uint64_t", "uint_least64_t", "uint_fast64_t", "uintmax_t"], 5, False, 64)
         ]
-    sized rank signed fewest most =
-        IntType rank signed (bitsHold signed fewest) (bitsHold signed most) (Range (Just (fewest `div` 8)) (Just (most `div` 8)))
+    sized fam rank signed fewest most =
+        IntType rank signed signed fam (bitsHold signed fewest) (bitsHold signed most) (Range (Just (fewest `div` 8)) (Just (most `div` 8)))
     bitsHold :: Bool -> Integer -> Range
     bitsHold True bits  = Range (Just (negate (2 ^ (bits - 1)))) (Just (2 ^ (bits - 1) - 1))
     bitsHold False bits = Range (Just 0) (Just (2 ^ bits - 1))
@@ -227,14 +256,42 @@ intType = intTypes Map.! "int"
 sizeType = intTypes Map.! "size_t"
 ptrdiffType = intTypes Map.! "ptrdiff_t"
 
+-- | Promoted 'IntType' for C99 @<stdint.h>@ integer-constant macros
+-- (@INTN_C@, @UINTN_C@, @INTMAX_C@, @UINTMAX_C@).
+intConstMacro :: Text -> Maybe IntType
+intConstMacro = fmap promote . (`Map.lookup` intTypes) <=< \case
+    "INT8_C"    -> Just "int_least8_t"
+    "UINT8_C"   -> Just "uint_least8_t"
+    "INT16_C"   -> Just "int_least16_t"
+    "UINT16_C"  -> Just "uint_least16_t"
+    "INT32_C"   -> Just "int_least32_t"
+    "UINT32_C"  -> Just "uint_least32_t"
+    "INT64_C"   -> Just "int_least64_t"
+    "UINT64_C"  -> Just "uint_least64_t"
+    "INTMAX_C"  -> Just "intmax_t"
+    "UINTMAX_C" -> Just "uintmax_t"
+    _           -> Nothing
+
 -- | Range representable by every promoted arithmetic integer type (@int@ and
 -- wider, signed or unsigned): @[0, 2^31 - 1]@.
 arithmeticHolds :: Range
 arithmeticHolds = Range (Just 0) (Just (2 ^ (31 :: Integer) - 1))
 
--- | C integer promotion: types of lower rank than @int@ promote to @int@.
+-- | C integer promotion: types whose values all fit in @int@ promote to @int@.
+-- Platform-width types with rank below @int@ that can exceed @int@ (such as
+-- @uint_fast16_t@) stay non-negative when unsigned and promote to at least
+-- 32 bits with platform-dependent signedness.
 promote :: IntType -> IntType
-promote t = if itRank t < itRank intType then intType else t
+promote t
+    | itRank t >= itRank intType = t
+    | itCanHold t `within` itHolds intType = intType
+    | otherwise = t
+        { itRank = itRank intType
+        , itMayBeSigned = True
+        , itHolds = Range (if itSigned t then rLow (itHolds intType) else Just 0) (rHigh (itHolds intType))
+        , itCanHold = Range (if itSigned t then min <$> rLow (itHolds intType) <*> rLow (itCanHold t) else Just 0) (max <$> rHigh (itCanHold intType) <*> rHigh (itCanHold t))
+        , itBytes = Range (rLow (itBytes intType)) (max <$> rHigh (itBytes intType) <*> rHigh (itBytes t))
+        }
 
 -- | Usual arithmetic conversion type for two integer operands.
 commonType :: IntType -> IntType -> IntType
@@ -247,6 +304,7 @@ commonType x y
     -- Keep the intersection for 'itHolds' and the union for 'itCanHold'.
     | otherwise = s
         { itSigned = False
+        , itMayBeSigned = True
         , itHolds = Range (Just 0) (max <$> rHigh (itHolds s) <*> rHigh (itHolds u))
         , itCanHold = Range (rLow (itCanHold s)) ((\hi -> 2 * hi + 1) <$> rHigh (itCanHold s))
         }

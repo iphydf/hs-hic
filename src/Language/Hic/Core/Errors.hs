@@ -165,6 +165,15 @@ data TypeError (p :: Phase)
       -- ^ Signed arithmetic result cannot be proved to fit in its type
       -- (undefined behavior): known result bounds (min, max) and type bounds
       -- (min, max).
+    | DivisionByZero Text
+      -- ^ Divisor cannot be proved non-zero: divisor expression as written.
+    | DivisionOverflow Text
+      -- ^ Signed division or remainder may evaluate @INT_MIN / -1@: expression
+      -- as written.
+    | InvalidShift Text (Maybe Integer) (Maybe Integer) Integer
+      -- ^ Shift has a possibly negative operand or a count outside
+      -- @[0, width - 1]@: expression as written, shift-count bounds (min, max),
+      -- and promoted left-operand minimum bit width.
     | AssertMayFail Text
       -- ^ Unproved integer assertion at this point: condition expression as
       -- written.
