@@ -62,18 +62,23 @@ import           Language.Hic.Refined.BufferSize          (Known (..), Sizes,
                                                            leastBefore,
                                                            sizeClosed,
                                                            sizeSummaries,
-                                                           sizeUnreached)
+                                                           sizeUnreached,
+                                                           sizeWithBytes)
 import           Language.Hic.Refined.BufferSize.Env      (CType (..), Env (..),
                                                            FieldPair (..),
                                                            Param (..),
                                                            Signature (..),
+                                                           changesNothing,
                                                            collectEnv, declType,
+                                                           envConstRange,
                                                            integerType,
                                                            isFreshAlloc,
                                                            isNullptr,
                                                            isPointerType,
+                                                           isZeroValue,
                                                            localsOf,
                                                            resolveType,
+                                                           structsWithin,
                                                            subnodes, typeOfExpr)
 import           Language.Hic.Refined.BufferSize.Integers (IntType (..),
                                                            Range (..),
@@ -103,9 +108,12 @@ data Declared = DeclNonnull | DeclNullable | DeclUnspecified
 type Shape = [Declared]
 
 data Contract = Contract
-    { coParams :: [Maybe Shape]
+    { coParams   :: [Maybe Shape]
       -- ^ Parameter shapes in order; 'Nothing' for @...@.
-    , coReturn :: Shape
+    , coReturn   :: Shape
+    , coWritable :: [Bool]
+      -- ^ Whether each parameter allows writing its pointer elements (not
+      -- @T *_Nonnull const arr[]@).
     }
 
 -- | Program-wide pointer nullability declarations and derived summaries.
@@ -277,8 +285,8 @@ declsOf nodes = Decls
     }
   where
     arrays = arrayTypedefs (nodes ++ libraryDecls)
-    merge (Contract p1 r1) (Contract p2 r2) =
-        Contract (zipWith (\a b -> mergeShape <$> a <*> b) p1 p2) (mergeShape r1 r2)
+    merge (Contract p1 r1 w1) (Contract p2 r2 w2) =
+        Contract (zipWith (\a b -> mergeShape <$> a <*> b) p1 p2) (mergeShape r1 r2) (zipWith (&&) w1 w2)
     contracts = Map.fromListWith merge (concatMap prototypes nodes)
     -- A function declared via a callback typedef (static obj_cb handler;)
     -- inherits that typedef's contract.
@@ -289,11 +297,40 @@ declsOf nodes = Decls
         ]
     prototypes (Fix node) = case node of
         FunctionPrototype ret (L _ _ name) params ->
-            [(name, Contract (map paramShape (filter isParam params)) (typeShape ret))]
+            let ps = filter isParam params
+            in [(name, Contract (map paramShape ps) (typeShape ret) (map paramWritableElem ps))]
         _ -> concatMap prototypes (toList node)
     isParam (Fix p) = case p of
         TyStd{} -> False
         _       -> True
+    -- True if the parameter is a pointer-to-pointer or array-of-pointers whose
+    -- element pointer slot is not @const@-qualified.
+    paramWritableElem (Fix p) = case p of
+        VarDecl ty _ (_ : _) -> not (isConstPtr ty)
+        VarDecl ty _ []      -> case peelToPtr ty of
+            Just inner -> not (isConstPtr inner)
+            Nothing    -> False
+        NonNullParam d       -> paramWritableElem d
+        NullableParam d      -> paramWritableElem d
+        Commented _ d        -> paramWritableElem d
+        _                    -> False
+    isConstPtr (Fix t) = case t of
+        TyConst _    -> True
+        TyNonnull x  -> isConstPtr x
+        TyNullable x -> isConstPtr x
+        TyOwner x    -> isConstPtr x
+        TyForce x    -> isConstPtr x
+        TyBitwise x  -> isConstPtr x
+        _            -> False
+    peelToPtr (Fix t) = case t of
+        TyPointer x  -> Just x
+        TyConst x    -> peelToPtr x
+        TyNonnull x  -> peelToPtr x
+        TyNullable x -> peelToPtr x
+        TyOwner x    -> peelToPtr x
+        TyForce x    -> peelToPtr x
+        TyBitwise x  -> peelToPtr x
+        _            -> Nothing
     fields (Fix node) = case node of
         Struct (L _ _ s) members -> [ ((s, f), shape) | (f, shape) <- concatMap member members ] ++ concatMap fields members
         Union (L _ _ s) members  -> [ ((s, f), shape) | (f, shape) <- concatMap member members ] ++ concatMap fields members
@@ -449,6 +486,7 @@ data Ctx l = Ctx
       -- ^ True if the call length argument may be @>= 1@ under the branch
       -- conditions while no paired buffer length or guard is.
     , cxAppended       :: Map Text Text
+    , cxAddressReads   :: Map C.AlexPosn Shape
       -- ^ Map from each append-only local pointer array to its element-count
       -- variable ('appendedLists').
     , cxKnown     :: Int -> C.Node (Lexeme Text) -> Maybe Known
@@ -488,7 +526,7 @@ functionsIn env decls summaries n@(Fix node) = case node of
                   ] `withDeclared` Map.lookup name (dFunctions decls)
             ownTypes = Map.fromList [ (p, ty) | (p, ty, _) <- own ]
             localTypes = Map.fromList (localsOf env (ownTypes <> envGlobals env) body)
-            localShapes = addressArrays body `Map.union` Map.fromList (concat
+            localShapes = Map.fromList (concat
                 [ case local of
                     VarDecl ty (L _ _ v) dims -> [(v, declShapeWith (dArrays decls) False ty dims)]
                     VLA _ (L _ _ v) _         -> [(v, [DeclNonnull])]
@@ -568,6 +606,7 @@ functionsIn env decls summaries n@(Fix node) = case node of
                 , cxBelow = \_ _ _ -> False
                 , cxMayNeedNonNull = defaultMayNeedNonNull
                 , cxAppended = Map.empty
+                , cxAddressReads = addressArrayReads env body
                 , cxKnown = \_ _ -> Nothing
                 , cxSummaries = summaries
                 , cxBound = bound
@@ -580,7 +619,7 @@ functionsIn env decls summaries n@(Fix node) = case node of
             -- Mark elements of append-only pointer arrays as non-null
             -- (enforced at writes and gated by index < count at reads).
             holding = Map.mapWithKey (\v sh -> if Map.member v appended then take 1 sh ++ [DeclNonnull] ++ drop 2 sh else sh)
-        in [(ctx { cxShapes = holding (filledArrays ctx body `Map.union` shapes), cxAppended = appended }, loc, n)]
+        in [(ctx { cxShapes = holding (filledArrays ctx n (Map.keysSet ownTypes) body `Map.union` shapes), cxAppended = appended }, loc, n)]
     FunctionDefn{} -> []
     _ -> concatMap (functionsIn env decls summaries) (toList node)
   where
@@ -599,44 +638,102 @@ functionsIn env decls summaries n@(Fix node) = case node of
         Just c  -> [ (p, ty, maybe s (mergeShape s) d) | ((p, ty, s), d) <- zip ps (coParams c ++ repeat Nothing) ]
         Nothing -> ps
 
--- | Local @const@ pointer arrays initialised exclusively with address-of
--- expressions (@&...@): their elements are guaranteed non-null.
-addressArrays :: C.Node (Lexeme Text) -> Map Text Shape
-addressArrays body = Map.fromList
-    [ (v, map (const DeclNonnull) dims ++ [DeclNonnull] ++ drop 1 (typeShape ty))
-    | Fix (VarDeclStmt (Fix (VarDecl ty@(Fix (TyConst (Fix TyPointer{}))) (L _ _ v) dims@[_])) (Just (Fix (InitialiserList es)))) <- subnodes body
-    , not (null es)
-    , all isAddress es
-    ]
+-- | Lexically scoped @v[i]@ accesses where @v@ is a local @const@ pointer array
+-- initialised exclusively with address-of expressions (@&...@), every slot of
+-- an explicitly sized array is initialised, and @v@ has not been shadowed in an
+-- enclosing or current block.
+addressArrayReads :: Env -> C.Node (Lexeme Text) -> Map C.AlexPosn Shape
+addressArrayReads env = fst . go Map.empty
   where
+    go active (Fix node) = case node of
+        CompoundStmt ss -> (fst (foldl' step (Map.empty, active) ss), active)
+        ForStmt ini cond inc b ->
+            let (m1, a1) = go active ini
+                (m2, _) = go a1 cond
+                (m3, _) = go a1 inc
+                (m4, _) = go a1 b
+            in (Map.unions [m1, m2, m3, m4], active)
+        VarDeclStmt (Fix (VarDecl ty (L _ _ v) dims)) mini ->
+            let m = maybe Map.empty (fst . go active) mini
+                active' = case (ty, dims, mini) of
+                    (Fix (TyConst (Fix TyPointer{})), [dim], Just (Fix (InitialiserList es)))
+                        | not (null es), matchesDim dim (fromIntegral (length es)), all isAddress es ->
+                            Map.insert v (DeclNonnull : drop 1 (typeShape ty)) active
+                    _ -> Map.delete v active
+            in (m, active')
+        VLA _ (L _ _ v) sz -> (fst (go active sz), Map.delete v active)
+        ArrayAccess x i ->
+            let here = case unFix x of
+                    VarExpr (L pos _ v) | Just sh <- Map.lookup v active -> Map.singleton pos sh
+                    _ -> Map.empty
+                (m1, _) = go active x
+                (m2, _) = go active i
+            in (Map.unions [here, m1, m2], active)
+        _ -> (foldMap (fst . go active) node, active)
+    step (acc, active) s = let (m, active') = go active s in (acc <> m, active')
+    matchesDim (Fix (DeclSpecArray _ Nothing)) _ = True
+    matchesDim (Fix (DeclSpecArray _ (Just d))) k =
+        case envConstRange env d of
+            Range (Just lo) (Just hi) -> lo == k && hi == k
+            _                         -> False
+    matchesDim _ _ = False
     isAddress (Fix e) = case e of
         UnaryExpr C.UopAddress _ -> True
         ParenExpr x              -> isAddress x
         _                        -> False
 
 -- | Find uninitialised local pointer arrays only read by indexing or passed to
--- parameters declaring non-null elements, with no element writes or
--- address-taking. We treat elements in these arrays as non-null and assume
--- unfilled slots are never read.
-filledArrays :: Ctx Text -> C.Node (Lexeme Text) -> Map Text Shape
-filledArrays ctx body = Map.fromList
+-- writable parameters declaring non-null elements, with no element writes or
+-- address-taking, and where a fill call dominates every read in the CFG.
+filledArrays :: Ctx Text -> C.Node (Lexeme Text) -> Set.Set Text -> C.Node (Lexeme Text) -> Map Text Shape
+filledArrays ctx defn ownParams body = Map.fromList
     [ (v, [DeclNonnull, DeclNonnull] ++ drop 1 (typeShape ty))
     | Fix (VarDeclStmt (Fix (VarDecl ty (L _ _ v) [_])) Nothing) <- nodes
     , not (null (typeShape ty))
+    , Set.notMember v ownParams
+    , Map.lookup v declCounts == Just 1
     , let uses = length [ () | Fix (VarExpr (L _ _ v')) <- nodes, v' == v ]
           readsOf = length [ () | Fix (ArrayAccess (Fix (VarExpr (L _ _ v'))) _) <- nodes, v' == v ]
-          fills = length
-              [ ()
-              | Fix (FunctionCall f args) <- nodes
-              , (k, Fix (VarExpr (L _ _ v'))) <- zip [0 ..] args, v' == v
-              , Just c <- [contractOf ctx f]
-              , Just (_ : DeclNonnull : _) <- take 1 (drop k (coParams c))
-              ]
+          fills = length [ () | n <- nodes, isFillCall v n ]
     , fills > 0, uses == readsOf + fills
     , null [ () | Just (Fix (ArrayAccess (Fix (VarExpr (L _ _ v'))) _)) <- map changed nodes, v' == v ]
+    , dominated v
     ]
   where
     nodes = subnodes body
+    declCounts = Map.fromListWith (+) $
+        [ (v, 1 :: Int) | Fix (VarDecl _ (L _ _ v) _) <- nodes ]
+        ++ [ (v, 1 :: Int) | Fix (VLA _ (L _ _ v) _) <- nodes ]
+    isFillCall v (Fix (FunctionCall f args)) = or
+        [ True
+        | (k, Fix (VarExpr (L _ _ v'))) <- zip [0 ..] args, v' == v
+        , Just c <- [contractOf ctx f]
+        , Just (_ : DeclNonnull : _) <- take 1 (drop k (coParams c))
+        , True <- take 1 (drop k (coWritable c))
+        ]
+    isFillCall _ _ = False
+    hasRead v stmt = any (\case { Fix (ArrayAccess (Fix (VarExpr (L _ _ v'))) _) -> v' == v; _ -> False }) (subnodes stmt)
+    hasFill v stmt = any (isFillCall v) (subnodes stmt)
+    cfg = runIdentity (buildCFG ctx defn (Facts Map.empty))
+    -- True if no CFG path from entry (node 0) reaches a read of @v@ without
+    -- first passing through a fill call statement (which does not itself read
+    -- @v@).
+    dominated v = Map.member 0 cfg && go Set.empty [0]
+      where
+        go _ [] = True
+        go seen (bid : rest)
+            | Set.member bid seen = go seen rest
+            | otherwise = case Map.lookup bid cfg of
+                Nothing -> go (Set.insert bid seen) rest
+                Just blk -> case checkBlock (cfgStmts blk) of
+                    Left ()     -> False
+                    Right True  -> go (Set.insert bid seen) rest
+                    Right False -> go (Set.insert bid seen) (cfgSuccs blk ++ rest)
+        checkBlock [] = Right False
+        checkBlock (s : ss)
+            | hasRead v s = Left ()
+            | hasFill v s = Right True
+            | otherwise   = checkBlock ss
     changed (Fix e) = case e of
         AssignExpr lhs _ _                                                    -> Just lhs
         UnaryExpr o x | o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] -> Just x
@@ -809,6 +906,8 @@ shapeOf ctx e@(Fix node) = case node of
     ArrayAccess x i
         | Fix (VarExpr (L _ _ a)) <- checkedPlace x, Just n <- Map.lookup a (cxAppended ctx)
         , not (belowCount n (checkedPlace i)) -> DeclUnspecified : drop 2 (shapeOf ctx x)
+    ArrayAccess (Fix (VarExpr (L pos _ _))) _
+        | Just sh <- Map.lookup pos (cxAddressReads ctx) -> sh
     ArrayAccess x _ -> drop 1 (shapeOf ctx x)
     UnaryExpr C.UopAddress x -> DeclNonnull : shapeOf ctx x
     FunctionCall f _ -> maybe [] coReturn (contractOf ctx f)
@@ -1673,18 +1772,35 @@ verifiedSetters closed fns = Set.fromList
 -- where every write to @c@ either sets @c@ to @nullptr@ or sets @o@ to a
 -- non-null value. Since zero-initialised objects start with both null,
 -- proving @c@ non-null implies @o@ is non-null.
-besideIn :: Set.Set (Text, Int, Int) -> [(Ctx Text, C.Node (Lexeme Text))] -> Map (Text, Text) [Text]
-besideIn verified fns = Map.filter (not . null) $ Map.mapWithKey (\k os -> filter (holds k) (Set.toList os)) candidates
+besideIn :: Env -> Set.Set Text -> Set.Set (Text, Int, Int) -> [(Ctx Text, C.Node (Lexeme Text))] -> Map (Text, Text) [Text]
+besideIn env withBytes verified fns = Map.filter (not . null) $ Map.mapWithKey (\k os -> filter (holds k) (Set.toList os)) candidates
   where
+    wholeWritten = Set.fromList
+        [ ctName t'
+        | (ctx, defn) <- fns
+        , let shadowed = Map.keysSet (paramsOf defn) <> Set.fromList [ v | Fix (VarDecl _ (L _ _ v) _) <- subnodes defn ]
+        , Fix (AssignExpr lhs op rhs) <- subnodes defn
+        , not (op == C.AopEq && isZeroValue env shadowed rhs)
+        , Just t <- [typeOfExpr env (cxTypes ctx) lhs]
+        , let t' = resolveType env t
+        , ctPointers t' == 0, Map.member (ctName t') (envStructs env)
+        ]
+    excluded = structsWithin env (withBytes <> wholeWritten)
     stores = concatMap storesIn fns
     candidates = Map.fromListWith (<>)
-        [ ((st, f), Map.keysSet (Map.delete f run)) | (Just st, f, Just run) <- stores ]
+        [ ((st, f), Map.keysSet (Map.delete f run))
+        | (Just st, f, Just run) <- stores
+        , Set.notMember st excluded
+        ]
     -- A write with an unresolved base struct type conservatively matches any
     -- struct containing that field.
     to st f (st', f', _) = f' == f && maybe True (== st) st'
-    holds (st, c) o =
-        and [ maybe False (\run -> Map.member o run && (Map.lookup c run == Just IsNull || Map.lookup o run == Just NotNull)) r | x@(_, _, r) <- stores, to st c x ]
+    holds (st, c) o = Set.notMember st excluded
+        && and [ maybe False (\run -> paired (Map.lookup c run) (Map.lookup o run)) r | x@(_, _, r) <- stores, to st c x ]
         && and [ maybe False (Map.member c) r | x@(_, _, r) <- stores, to st o x ]
+    paired (Just (vc, kc, fn)) (Just (vo, ko, _)) =
+        vc == IsNull || vo == NotNull || fromMaybe False ((\i j -> Set.member (fn, i, j) verified) <$> kc <*> ko)
+    paired _ _ = False
     -- Every field write in a function, paired with its surrounding call-free
     -- same-object store run (if plain).
     storesIn (ctx, defn) =
@@ -1700,36 +1816,43 @@ besideIn verified fns = Map.filter (not . null) $ Map.mapWithKey (\k os -> filte
         MemberAccess b (L p _ f)  -> [(b, f, p)]
         ParenExpr y               -> field y
         _                         -> []
-    -- Map each field write position in a call-free run of plain assignments to
-    -- the values stored to all fields of the same base object in that run. A
-    -- parameter verified non-null whenever a co-stored parameter is non-null
-    -- (via verifiedSetters) is promoted to NotNull.
+    -- Map each field write position in a side-effect-free run of plain
+    -- assignments to the values and parameter indices stored to all fields of
+    -- the same base object in that run. Keep parameter indices per field so
+    -- verifiedSetters only connects the matching (c, o) pair.
     runIn ctx params ss = Map.unions
-        [ Map.fromList [ (p, Map.fromList [ (f, given ctx run b k v) | (b', _, f, v, k) <- run, b' == b ]) | (b, p, _, _, _) <- run ]
-        | run <- runsOf (map (plainStore ctx params) ss) ]
-    given ctx run b k v = case k of
-        Just ko | or [ Set.member (cxName ctx, kc, ko) verified | (b', _, _, _, Just kc) <- run, b' == b ] -> NotNull
-        _ -> v
+        [ Map.fromList
+            [ (p, Map.fromList [ (f, (v, k, cxName ctx)) | (b', _, _, f, v, k) <- run, b' == b ])
+            | (b, bfields, p, _, _, _) <- run
+            , Set.disjoint bfields writtenFields
+            ]
+        | run <- runsOf (map (plainStore ctx params) ss)
+        , let writtenFields = Set.fromList [ f | (_, _, _, f, _, _) <- run ] ]
     paramsOf defn = case defn of
         Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ ps)) _) ->
-            Map.fromList [ (p, k) | (k, param) <- zip [0 ..] ps, Just p <- [getParamName param] ]
+            Map.fromList [ (p, k) | (k, param) <- zip [0 :: Int ..] ps, Just p <- [getParamName param] ]
         _ -> Map.empty
     runsOf xs = case break isJust xs of
         (_, [])  -> []
         (_, ys) -> let (run, rest) = span isJust ys in catMaybes run : runsOf rest
+    baseFields b = Set.fromList
+        [ f
+        | Fix n <- subnodes b
+        , f <- case n of
+            PointerAccess _ (L _ _ fld) -> [fld]
+            MemberAccess _ (L _ _ fld)  -> [fld]
+            _                           -> []
+        ]
     plainStore ctx params (Fix st) = case st of
-        ExprStmt (Fix (AssignExpr (Fix lhs) C.AopEq rhs)) | not (any isCall (subnodes rhs)) ->
+        ExprStmt (Fix (AssignExpr (Fix lhs) C.AopEq rhs)) | changesNothing rhs ->
             let k = case rhs of
                     Fix (VarExpr (L _ _ v)) | Set.member v (cxFixed ctx) -> Map.lookup v params
                     _                                                    -> Nothing
             in case lhs of
-                PointerAccess b (L p _ f) -> Just (showNodePlain b, p, f, valueOf ctx Map.empty rhs, k)
-                MemberAccess b (L p _ f)  -> Just (showNodePlain b, p, f, valueOf ctx Map.empty rhs, k)
-                _                         -> Nothing
+                PointerAccess b (L p _ f) | changesNothing b -> Just (showNodePlain b, baseFields b, p, f, valueOf ctx Map.empty rhs, k)
+                MemberAccess b (L p _ f) | changesNothing b  -> Just (showNodePlain b, baseFields b, p, f, valueOf ctx Map.empty rhs, k)
+                _ -> Nothing
         _ -> Nothing
-    isCall (Fix n) = case n of
-        FunctionCall{} -> True
-        _              -> False
 
 -- | Results of the nullability analysis: nullability violations, non-null
 -- argument indices at each call site, and non-null status of each returned
@@ -1757,7 +1880,7 @@ analyseNullability sizes parsed =
             | n <= 0 = os
             | otherwise = let os' = outSetsIn (fnsWith decls0 { dOutSets = os }) in if os' == os then os else settle (n - 1) os'
         defns0 = [ (ctx, defn) | (ctx, _, defn) <- fns0 ]
-        decls = decls0 { dBeside = besideIn (verifiedSetters (sizeClosed sizes) defns0) defns0, dOutSets = outSets }
+        decls = decls0 { dBeside = besideIn env (sizeWithBytes sizes) (verifiedSetters (sizeClosed sizes) defns0) defns0, dOutSets = outSets }
         least = leastBefore sizes
         summaries = sizeSummaries sizes
         events =

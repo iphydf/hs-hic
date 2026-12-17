@@ -14,18 +14,19 @@ module Language.Hic.Refined.BufferSize.Callbacks
     , fieldAt
     ) where
 
-import           Data.Fix                            (Fix (..))
-import           Data.List                           (nub)
-import           Data.Map.Strict                     (Map)
-import qualified Data.Map.Strict                     as Map
-import           Data.Maybe                          (isJust, mapMaybe)
-import qualified Data.Set                            as Set
-import           Data.Text                           (Text)
-import           Language.Cimple                     (Lexeme (..), NodeF (..))
-import qualified Language.Cimple                     as C
-import           Language.Cimple.Pretty              (showNodePlain)
-import           Language.Hic.Core.AstUtils          (parseInteger)
+import           Data.Fix                                 (Fix (..))
+import           Data.List                                (nub)
+import           Data.Map.Strict                          (Map)
+import qualified Data.Map.Strict                          as Map
+import           Data.Maybe                               (isJust, mapMaybe)
+import qualified Data.Set                                 as Set
+import           Data.Text                                (Text)
+import           Language.Cimple                          (Lexeme (..),
+                                                           NodeF (..))
+import qualified Language.Cimple                          as C
+import           Language.Cimple.Pretty                   (showNodePlain)
 import           Language.Hic.Refined.BufferSize.Env
+import           Language.Hic.Refined.BufferSize.Integers (parseIntLiteral)
 
 -- | Callback fields of each struct: non-array pointers (depth 1) to a function
 -- type.
@@ -58,9 +59,9 @@ fieldAt env types (Fix node) = case node of
 -- otherwise the stored value is unknown.
 registeredIn :: Env -> Set.Set Text -> [C.Node (Lexeme Text)] -> Registered
 registeredIn env withBytes nodes = Registered
-    { rdStructs = Map.withoutKeys structs (Set.fromList unsafe)
-    , rdRegisters = Map.filter (not . null) (Map.fromList [ (name, registers d) | d@(name, _, _, _, _, _) <- defns ])
-    , rdAlone = Map.filter (not . null) (Map.fromList [ (name, alone d) | d@(name, _, _, _, _, _) <- defns, closed name ])
+    { rdStructs = Map.withoutKeys structs unsafe
+    , rdRegisters = Map.filter (not . null) (Map.fromList [ (name, registers d) | d@(name, _, _, _, _, _, _, _) <- defns ])
+    , rdAlone = Map.filter (not . null) (Map.fromList [ (name, alone d) | d@(name, _, _, _, _, _, _, _) <- defns, closed name ])
     , rdNamed = Set.fromList
         [ g
         | d <- defns
@@ -78,7 +79,7 @@ registeredIn env withBytes nodes = Registered
     closed name = Set.member name (envClosed env)
     -- Precompute field stores and modified variables once per function body.
     defns =
-        [ (name, ps, types, body, storesIn types body, assignedIn body)
+        [ (name, ps, types, body, storesIn types body, assignedIn body, touchedIn body, declCountsIn body)
         | node <- nodes
         , Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- subnodes node
         , let ps = map fst (mapMaybe (declType env) params)
@@ -86,54 +87,78 @@ registeredIn env withBytes nodes = Registered
         ]
     isCallbackOf st f = maybe False (Set.member f) (Map.lookup st structs)
     -- Assignments to fields of tracked structs within a function body.
-    stores (_, _, _, _, sts, _) = sts
+    stores (_, _, _, _, sts, _, _, _) = sts
     storesIn types body =
         [ (b, st, f, op, rhs)
         | Fix (AssignExpr l op rhs) <- subnodes body
         , Just (b, st, f) <- [fieldAt env types l]
         , Map.member st structs ]
     -- 0-based index of an unmodified parameter (never assigned, incremented,
-    -- decremented, or address-taken in the body).
-    paramOf (_, ps, _, _, _, assigned) e = case unwrap e of
-        Fix (VarExpr (L _ _ v)) | v `notElem` assigned -> lookup v (zip ps [0 :: Int ..])
+    -- decremented, shadowed, or address-taken in the body).
+    paramOf (_, ps, _, _, _, assigned, touched, decls) e = case unwrap e of
+        Fix (VarExpr (L _ _ v)) | v `notElem` assigned, Set.notMember v touched, Map.notMember v decls ->
+            lookup v (zip ps [0 :: Int ..])
         _ -> Nothing
-    assignedIn body = nub
+    -- Count every assignment and initialisation to each variable (without nub,
+    -- so multiple writes to a local object pointer are preserved).
+    assignedIn body =
         [ v
         | Fix n <- subnodes body
         , v <- case n of
-            AssignExpr (Fix (VarExpr (L _ _ v))) _ _ -> [v]
-            UnaryExpr o (Fix (VarExpr (L _ _ v))) | o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] -> [v]
+            AssignExpr lhs _ _ -> [ v' | Fix (VarExpr (L _ _ v')) <- [stripped lhs] ]
+            VarDeclStmt (Fix (VarDecl _ (L _ _ v') _)) (Just _) -> [v']
+            UnaryExpr o x | o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] -> [ v' | Fix (VarExpr (L _ _ v')) <- [stripped x] ]
             _ -> []
         ]
-    named (_, _, types, _, _, _) e = case unwrap e of
+    touchedIn body = Set.fromList
+        [ v
+        | Fix n <- subnodes body
+        , v <- case n of
+            AssignExpr lhs op _ | op /= C.AopEq -> [ v' | Fix (VarExpr (L _ _ v')) <- [stripped lhs] ]
+            UnaryExpr o x | o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] -> [ v' | Fix (VarExpr (L _ _ v')) <- [stripped x] ]
+            _ -> []
+        ]
+    declCountsIn body = Map.fromListWith (+)
+        [ (v, 1 :: Int)
+        | Fix (VarDecl _ (L _ _ v) _) <- subnodes body ]
+    named (_, _, types, _, _, _, _, _) e = case unwrap e of
         Fix (VarExpr (L _ _ g)) -> Map.notMember g types && Map.member g (envFunctions env)
         _                       -> False
     -- Find structs excluded from tracking: compound or untracked callback
     -- assignments, address-taken fields or value declarations with non-zero
     -- initialisers.
-    unsafe = concat
+    unsafe = structsWithin env $ Set.fromList $ concat
         [ [ st | (_, st, f, op, rhs) <- stores d, isCallbackOf st f
                , op /= C.AopEq || not (isNullptr rhs || named d rhs || isJust (paramOf d rhs)) ]
-          ++ [ st | Fix (UnaryExpr C.UopAddress x) <- subnodes body, Just (_, st, _) <- [fieldAt env types x], Map.member st structs ]
-        | d@(_, _, types, body, _, _) <- defns ]
+          ++ [ st' | Fix (UnaryExpr C.UopAddress x) <- subnodes body, Just (_, st, _) <- [fieldAt env types x]
+                   , st' <- [st | Map.member st (envStructs env)]
+                         ++ [ctName t | Just t <- [typeOfExpr env types x], ctPointers t == 0, Map.member (ctName t) (envStructs env)] ]
+          ++ [ ctName t | Fix (AssignExpr l op rhs) <- subnodes body
+                        , not (op == C.AopEq && isZeroValue env (Set.fromList ps <> Map.keysSet decls) rhs)
+                        , Just t <- [typeOfExpr env types l], ctPointers t == 0, Map.member (ctName t) (envStructs env) ]
+          ++ [ ctName t | Fix (CompoundLiteral ty ini) <- subnodes body, let t = resolveType env (typeOfDecl ty), ctPointers t == 0, Map.member (ctName t) (envStructs env), not (zeroInitialiser ini) ]
+        | d@(_, ps, types, body, _, _, _, decls) <- defns ]
         ++ [ ctName t
            | node <- nodes
            , (ty, ini) <- [ (ty, ini) | Fix (VarDeclStmt (Fix (VarDecl ty _ _)) (Just ini)) <- subnodes node ]
                        ++ [ (ty, ini) | Fix (ConstDefn _ ty _ ini) <- subnodes node ]
            , let t = resolveType env (typeOfDecl ty)
-           , ctPointers t == 0, Map.member (ctName t) structs
+           , ctPointers t == 0, Map.member (ctName t) (envStructs env)
            , not (zeroInitialiser ini) ]
     -- Registrations storing a callback parameter into either an object held in
     -- a variable or a slot @p->table[k]@ (where @p@ and @k@ are unmodified
     -- parameters), paired with companion parameter values stored into the same
     -- object.
-    registers d@(_, _, _, _, _, assigned) =
+    registers d@(_, ps, _, _, _, assigned, touched, decls) =
         [ (st, i, Map.fromList [ (v, j) | (b', st', v, C.AopEq, rhs') <- stores d, st' == st, same b b', not (isCallbackOf st v), Just j <- [paramOf d rhs'] ], slot)
         | (b, st, f, C.AopEq, rhs) <- stores d
         , isCallbackOf st f
         , Just i <- [paramOf d rhs]
         , Just slot <- [case unwrap b of
-            Fix (VarExpr (L _ _ obj)) | length (filter (== obj) assigned) <= 1 -> Just Nothing
+            Fix (VarExpr (L _ _ obj))
+                | (if obj `elem` ps then 1 else 0) + length (filter (== obj) assigned) <= 1
+                , Set.notMember obj touched
+                , Map.findWithDefault 0 obj decls <= 1 -> Just Nothing
             Fix (ArrayAccess t ix) | Just _ <- tableOf d t, Just k <- paramOf d ix -> Just (Just k)
             _ -> Nothing]
         ]
@@ -187,7 +212,8 @@ growingFields env withBytes nodes = Set.fromList
             UnaryExpr C.UopIncr l -> [(l, True)]
             UnaryExpr o l | o `elem` [C.UopDecr, C.UopAddress] -> [(l, False)]
             AssignExpr l C.AopPlus k -> [(l, nonNegative k)]
-            AssignExpr l C.AopEq (Fix (BinaryExpr x C.BopPlus k)) | showNodePlain (unwrap l) == showNodePlain (unwrap x) -> [(l, nonNegative k)]
+            AssignExpr l C.AopEq (Fix (BinaryExpr x C.BopPlus k))
+                | changesNothing l, changesNothing x, showNodePlain (unwrap l) == showNodePlain (unwrap x) -> [(l, nonNegative k)]
             AssignExpr l _ _ -> [(l, False)]
             _ -> []
         , not grows
@@ -195,22 +221,14 @@ growingFields env withBytes nodes = Set.fromList
         ]
     -- Find structs written as raw bytes or whole-assigned, plus any structs
     -- embedded by value inside.
-    replaced = within (withBytes <> Set.fromList
+    replaced = structsWithin env (withBytes <> Set.fromList
         [ ctName t
         | (types, body) <- bodies
         , Fix (AssignExpr l _ _) <- subnodes body
         , Just t <- [typeOfExpr env types l]
         , ctPointers t == 0, Map.member (ctName t) (envStructs env) ])
-    within sts =
-        let sts' = sts <> Set.fromList
-                [ ctName t
-                | st <- Set.toList sts
-                , ft <- maybe [] Map.elems (Map.lookup st (envStructs env))
-                , let t = resolveType env ft
-                , ctPointers t == 0, Map.member (ctName t) (envStructs env) ]
-        in if sts' == sts then sts else within sts'
     nonNegative k = case unwrap k of
-        Fix (LiteralExpr C.Int (L _ _ v)) -> maybe False (>= 0) (parseInteger v)
+        Fix (LiteralExpr C.Int (L _ _ v)) -> maybe False (>= 0) (parseIntLiteral v)
         _                                 -> False
 
 unwrap :: C.Node (Lexeme Text) -> C.Node (Lexeme Text)

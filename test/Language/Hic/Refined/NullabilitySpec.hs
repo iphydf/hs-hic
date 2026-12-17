@@ -1061,3 +1061,49 @@ spec = describe "Nullability" $ do
                 , "    memcpy(dst, ai->ai_addr, ai->ai_addrlen);"
                 , "}"
                 ] `shouldReport` []
+
+        describe "Step 5 soundness regressions" $ do
+            it "checks explicit array dimension and lexical scoping in addressArrays" $
+                [ "int bad_short(void) { int x = 1; int y = 2; int *const a[4] = {&x, &y}; return *a[2]; }"
+                , "int bad_shadow(void) { int x = 1; { int *const a[] = {&x}; if (*a[0] == 0) { return 0; } } { int *a[1] = {nullptr}; return *a[0]; } }"
+                , "int ok_sibling(void) { int x = 1; { int *const a[] = {&x, nullptr}; if (a[0] == nullptr) { return 0; } } { int *const a[] = {&x}; return *a[0]; } }"
+                ] `shouldReport` ["deref a[2]", "deref a[0]"]
+
+            it "requires dominating writable fill calls in filledArrays" $
+                [ "void fill(int *_Nonnull a[_Nonnull]);"
+                , "void fill_c(const int *_Nonnull a[_Nonnull]);"
+                , "void peek_arr(int *_Nonnull const a[_Nonnull]);"
+                , "int bad_before(void) { int *a[2]; int r = *a[0]; fill(a); return r; }"
+                , "int bad_branch(bool c) { int *a[2]; if (c) { fill(a); } return *a[0]; }"
+                , "int bad_ro(void) { int *a[2]; peek_arr(a); return *a[0]; }"
+                , "int ok_fill(void) { int *a[2]; fill(a); return *a[0]; }"
+                , "int ok_fill_c(void) { const int *a[2]; fill_c(a); return *a[0]; }"
+                ] `shouldReport` ["deref a[0]", "deref a[0]", "deref a[0]"]
+
+            it "does not leak verified NotNull across unrelated pairs in besideIn" $ do
+                errs <- nullErrorsIn ["entry"]
+                    [ "typedef struct St { int *_Nullable cb1; int *_Nullable obj1; int *_Nullable cb2; int *_Nullable obj2; } St;"
+                    , "static void set(St *_Nonnull s, int *_Nullable cb1, int *_Nullable obj1, int *_Nullable cb2, int *_Nullable obj2) {"
+                    , "    s->cb1 = cb1; s->obj1 = obj1; s->cb2 = cb2; s->obj2 = obj2;"
+                    , "}"
+                    , "int entry(St *_Nonnull s, int *_Nonnull x) {"
+                    , "    set(s, x, x, nullptr, nullptr);"
+                    , "    set(s, nullptr, nullptr, x, x);"
+                    , "    if (s->cb2 != nullptr) { return *s->obj1; }"
+                    , "    return 0;"
+                    , "}"
+                    ]
+                errs `shouldMatchList` ["deref s->obj1"]
+
+            it "rejects side-effecting bases and raw/whole-struct writes in besideIn" $ do
+                errs <- nullErrors
+                    [ "typedef struct St { int *_Nullable cb; int *_Nullable obj; } St;"
+                    , "typedef struct StT { int *_Nullable cb; int *_Nullable obj; } StT;"
+                    , "St *_Nonnull next_st(void);"
+                    , "void set_s(int *_Nonnull x) { next_st()->cb = x; next_st()->obj = x; }"
+                    , "void set_st_two(StT *_Nonnull t, int *_Nonnull x) { t->cb = x; t->obj = x; }"
+                    , "void clobber_two(StT *_Nonnull t, const void *_Nonnull raw) { memcpy(t, raw, sizeof(StT)); }"
+                    , "int bad_s(const St *_Nonnull s) { return s->cb != nullptr ? *s->obj : 0; }"
+                    , "int bad_two(const StT *_Nonnull t) { return t->cb != nullptr ? *t->obj : 0; }"
+                    ]
+                errs `shouldMatchList` ["deref s->obj", "deref t->obj"]

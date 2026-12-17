@@ -26,7 +26,6 @@ import           Language.Cimple                         (Lexeme (..),
                                                           NodeF (..))
 import qualified Language.Cimple                         as C
 import           Language.Hic.Refined.BufferSize.Env
-import           Language.Hic.Refined.BufferSize.Paths
 import qualified Language.Hic.Refined.Inference.Platform as Platform
 
 -- | Map from defined function name to the 0-based indices of parameters it may
@@ -59,81 +58,94 @@ throughWith env targetsFor types f = maybe [] (targetsFor . ctName) (typeOfExpr 
 -- functions. If a function has multiple definitions, it retains the union of
 -- what any definition retains.
 keptParams :: Env -> Targets -> [C.Node (Lexeme Text)] -> Keeps
-keptParams env targets nodes = go (Map.fromList [ (name, Set.empty) | (name, _, _, _) <- defns ])
+keptParams env targets nodes = go (Map.fromList [ (name, Set.empty) | (name, _, _, _, _) <- defns ])
   where
     defns = concatMap definitions nodes
     definitions (Fix node) = case node of
         FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body ->
             let own = [ d | Just d <- map (declType env) params ]
-            in [(name, map fst own, body, throughWith env (\t -> Map.findWithDefault [] t targets) (typesIn env params body))]
+                types = typesIn env params body
+            in [(name, map fst own, types, body, throughWith env (\t -> Map.findWithDefault [] t targets) types)]
         _ -> concatMap definitions (toList node)
     go keeps =
         let keeps' = Map.fromListWith Set.union
                 [ (name, Set.fromList [ i | (i, p) <- zip [0 ..] params, p `Set.member` kept ])
-                | (name, params, body, through) <- defns
-                , let kept = keptIn keeps through body
+                | (name, params, types, body, through) <- defns
+                , let kept = keptIn env types keeps through body
                 ]
         in if keeps' == keeps then keeps else go keeps'
 
 -- | Collect variables with pointer values that may escape a function body via
 -- assignments, initialisers, returns or retaining calls.
-keptIn :: Keeps -> (C.Node (Lexeme Text) -> [Text]) -> C.Node (Lexeme Text) -> Set Text
-keptIn keeps through = go
+keptIn :: Env -> Map Text CType -> Keeps -> (C.Node (Lexeme Text) -> [Text]) -> C.Node (Lexeme Text) -> Set Text
+keptIn env types keeps through = go
   where
     go (Fix node) = rootsKept node <> foldMap go node
     rootsKept = \case
-        AssignExpr _ _ rhs                -> roots rhs
-        VarDeclStmt _ (Just e)            -> roots e
-        Return (Just e)                   -> roots e
-        InitialiserList es                -> foldMap roots es
-        FunctionCall f args               -> mconcat [ roots a | (i, a) <- zip [0 ..] args, mayKeep keeps through f i ]
+        AssignExpr _ _ rhs                -> roots env types rhs
+        VarDeclStmt _ (Just e)            -> roots env types e
+        Return (Just e)                   -> roots env types e
+        InitialiserList es                -> foldMap (roots env types) es
+        FunctionCall f args               -> mconcat [ roots env types a | (i, a) <- zip [0 ..] args, mayKeep keeps through f i ]
         _                                 -> Set.empty
 
 -- | Base variables contributing to a pointer expression (the variable itself,
--- the root of an address-of path, or operands of casts, ternaries, and pointer
--- arithmetic).
-roots :: C.Node (Lexeme Text) -> Set Text
-roots (Fix node) = case node of
+-- the root of an address-of expression, decaying struct array fields, or
+-- operands of casts, ternaries, and pointer arithmetic).
+roots :: Env -> Map Text CType -> C.Node (Lexeme Text) -> Set Text
+roots env types e@(Fix node) = case node of
     VarExpr (L _ _ v)          -> Set.singleton v
-    ParenExpr e                -> roots e
-    CastExpr _ e               -> roots e
+    ParenExpr x                -> roots env types x
+    CastExpr _ x               -> roots env types x
     BinaryExpr a op b
-        | op `elem` [C.BopPlus, C.BopMinus] -> roots a <> roots b
-    TernaryExpr _ a b          -> roots a <> roots b
-    UnaryExpr C.UopAddress x   -> maybe Set.empty (Set.singleton . pathRoot) (pathOf x)
+        | op `elem` [C.BopPlus, C.BopMinus] -> roots env types a <> roots env types b
+    TernaryExpr _ a b          -> roots env types a <> roots env types b
+    MemberAccess b _  | isArrExpr e -> rootsAddr b
+    PointerAccess b _ | isArrExpr e -> rootsAddr b
+    UnaryExpr C.UopAddress x   -> rootsAddr x
     _                          -> Set.empty
+  where
+    isArrExpr x = maybe False (not . null . ctDims . resolveType env) (typeOfExpr env types x)
+    rootsAddr (Fix x) = case x of
+        VarExpr (L _ _ v)      -> Set.singleton v
+        ParenExpr y            -> rootsAddr y
+        CastExpr _ y           -> rootsAddr y
+        MemberAccess b _       -> rootsAddr b
+        PointerAccess b _      -> roots env types b
+        ArrayAccess b _        -> rootsAddr b
+        UnaryExpr C.UopDeref b -> roots env types b
+        _                      -> Set.empty
 
 -- | Collect variables with escaping storage addresses: passed to a retaining
 -- call or used outside a direct non-retained call argument. Referencing a
 -- pointee address (@&p->f@ or @&p[i]@ for pointer @p@) does not escape @p@. An
--- array decays to a pointer address everywhere except direct indexing or
--- @sizeof@.
-addressesKept :: (Text -> Bool) -> (Text -> Bool) -> Keeps -> (C.Node (Lexeme Text) -> [Text]) -> C.Node (Lexeme Text) -> Set Text
-addressesKept isPointer isArray keeps through = go
+-- array (including an inline array field @s.arr@) decays to a pointer address
+-- everywhere except direct indexing or @sizeof@.
+addressesKept :: Env -> Map Text CType -> (Text -> Bool) -> (Text -> Bool) -> Keeps -> (C.Node (Lexeme Text) -> [Text]) -> C.Node (Lexeme Text) -> Set Text
+addressesKept env types isPointer isArray keeps through = go
   where
-    go (Fix node) = case node of
+    isArrExpr e = maybe False (not . null . ctDims . resolveType env) (typeOfExpr env types e)
+    go e@(Fix node) = case node of
         FunctionCall f args -> go f <> mconcat
             [ if mayKeep keeps through f i then go a else inner a | (i, a) <- zip [0 ..] args ]
         UnaryExpr C.UopAddress x -> own x <> go x
         VarExpr (L _ _ v) | isArray v -> Set.singleton v
         ArrayAccess (Fix (VarExpr (L _ _ v))) i | isArray v -> go i
+        ArrayAccess b i | isArrExpr b -> maybe (go b) (const Set.empty) (addressedRoot isPointer b) <> go i
+        MemberAccess x _
+            | isArrExpr e -> own x <> go x
+            | otherwise   -> foldMap go node
         SizeofExpr{} -> Set.empty
         _ -> foldMap go node
     -- A non-retained call argument: ignore a top-level address-of, array
     -- decay, or pointer arithmetic on one, since the callee won't retain it.
-    inner (Fix node) = case node of
-        ParenExpr e              -> inner e
-        CastExpr _ e             -> inner e
+    inner e@(Fix node) = case node of
+        ParenExpr x              -> inner x
+        CastExpr _ x             -> inner x
         UnaryExpr C.UopAddress x -> go x
         VarExpr (L _ _ v) | isArray v -> Set.empty
+        MemberAccess x _ | isArrExpr e -> go x
         BinaryExpr a op b
             | op `elem` [C.BopPlus, C.BopMinus] -> inner a <> inner b
         _                        -> go (Fix node)
-    own x = case pathOf x of
-        Just (Path root steps)
-            | Deref `notElem` steps
-            , case steps of
-                Index{} : _ -> not (isPointer root)
-                _           -> True
-            -> Set.singleton root
-        _ -> Set.empty
+    own x = maybe Set.empty Set.singleton (addressedRoot isPointer x)

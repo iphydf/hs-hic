@@ -9,18 +9,19 @@ module Language.Hic.Refined.BufferSize.Held
     ( withHeld
     ) where
 
-import           Data.Fix                            (Fix (..))
-import           Data.List                           (nub)
-import           Data.Map.Strict                     (Map)
-import qualified Data.Map.Strict                     as Map
-import           Data.Maybe                          (mapMaybe)
-import qualified Data.Set                            as Set
-import           Data.Text                           (Text)
-import qualified Data.Text                           as T
-import           Language.Cimple                     (Lexeme (..), NodeF (..))
-import qualified Language.Cimple                     as C
+import           Data.Fix                              (Fix (..))
+import           Data.List                             (nub)
+import           Data.Map.Strict                       (Map)
+import qualified Data.Map.Strict                       as Map
+import           Data.Maybe                            (mapMaybe)
+import qualified Data.Set                              as Set
+import           Data.Text                             (Text)
+import qualified Data.Text                             as T
+import           Language.Cimple                       (Lexeme (..), NodeF (..))
+import qualified Language.Cimple                       as C
 import           Language.Hic.Refined.BufferSize.Env
-import           Text.Read                           (readMaybe)
+import           Language.Hic.Refined.BufferSize.Paths (readPathOf)
+import           Text.Read                             (readMaybe)
 
 -- | Parsed function definition: name, typed parameters (in positional order),
 -- raw parameter AST nodes, and body.
@@ -77,12 +78,23 @@ putsOf :: Env -> Set.Set Text -> Map Text (Map (Int, Text) [Int]) -> Defn -> Map
 putsOf env arrays known (Defn _ params _ body) = Map.fromList
     [ ((k, e), ps)
     | (k, (p, t)) <- zip [0 ..] params
+    , Set.notMember p changed
+    , Map.notMember p decls
     , e <- arraysOf env t
     , Set.member e arrays
     , Just ps <- [nub <$> walk p e body]
     ]
   where
-    paramIndex v = lookup v (zip (map fst params) [0 ..])
+    bodyNodes = subnodes body
+    changed = Set.fromList $
+        [ v | Fix (AssignExpr lhs _ _) <- bodyNodes, Fix (VarExpr (L _ _ v)) <- [stripped lhs] ]
+        ++ [ v | Fix (UnaryExpr o x) <- bodyNodes, o `elem` [C.UopIncr, C.UopDecr, C.UopAddress], Fix (VarExpr (L _ _ v)) <- [stripped x] ]
+    decls = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (VarDecl _ (L _ _ v) _) <- bodyNodes ]
+    localNames = Set.fromList [ v | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) _) <- bodyNodes ]
+    initsOf = Map.fromListWith (++) [ (v, [ini]) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just ini)) <- bodyNodes ]
+    paramIndex v
+        | Set.notMember v changed, Map.notMember v decls = lookup v (zip (map fst params) [0 ..])
+        | otherwise = Nothing
     -- Find calls followed immediately in the block by an assignment to @p->e@.
     givenUp p e = Set.fromList
         [ c
@@ -97,7 +109,7 @@ putsOf env arrays known (Defn _ params _ body) = Map.fromList
             ParenExpr y -> go y
             AssignExpr l op r
                 -- Assign a new buffer or @nullptr@ to the array.
-                | isArray p e l, op == C.AopEq, newBuffer r -> go r
+                | isArray p e l, op == C.AopEq, newBuffer l r -> go r
                 | isArray p e l -> Nothing
                 | Just _ <- elementOf p e l -> case (op, unwrap r) of
                     (C.AopEq, Fix (VarExpr (L _ _ v))) | Just j <- paramIndex v -> Just [j]
@@ -118,10 +130,15 @@ putsOf env arrays known (Defn _ params _ body) = Map.fromList
             isParam y = case unwrap y of
                 Fix (VarExpr (L _ _ v)) -> v == p
                 _                       -> False
-            newBuffer y = case unwrap y of
-                Fix (VarExpr (L _ _ v)) -> v /= p && Map.notMember v (Map.fromList params)
-                Fix FunctionCall{}      -> True
-                y'                      -> isNullptr y'
+            newBuffer l y = isNullptr y' || isFreshAlloc env y' || isReallocTo l y' || case y' of
+                Fix (VarExpr (L _ _ v))
+                    | v /= p, Set.member v localNames, Set.notMember v changed
+                    , Map.lookup v decls == Just 1, Just [ini] <- Map.lookup v initsOf ->
+                        isNullptr (stripped ini) || isFreshAlloc env ini || isReallocTo l ini
+                _ -> False
+              where
+                y' = stripped y
+            isReallocTo l e' = maybe False (\ap -> isReallocOf env ap e') (readPathOf (stripped l))
             mentions y = any (isArray p e) (subnodes y)
         arg f call args (i, a)
             -- When passing the struct to a callee with a summary for @(i, e)@,
@@ -137,7 +154,7 @@ putsOf env arrays known (Defn _ params _ body) = Map.fromList
                 Fix (VarExpr (L _ _ g))
                     -- Allow @memcpy@/@memmove@ within @p->e@ or out of it.
                     | g `elem` ["memmove", "memcpy"] -> case args of
-                        [_, src, n] | i == 0 -> if any (isArray p e) (subnodes src) then walk p e n else Nothing
+                        [_, src, n] | i == 0 -> if withinArray src then walk p e n else Nothing
                                       | otherwise -> walk p e n
                         _ -> Nothing
                     | isArray p e a, Map.member g (envAllocSizes env) -> Just []
@@ -147,6 +164,12 @@ putsOf env arrays known (Defn _ params _ body) = Map.fromList
             isParam' y = case unwrap y of
                 Fix (VarExpr (L _ _ v)) -> v == p
                 _                       -> False
+            withinArray x = case stripped x of
+                y | isArray p e y -> True
+                Fix (UnaryExpr C.UopAddress y) | Just _ <- elementOf p e y -> True
+                Fix (BinaryExpr lhs' C.BopPlus _) -> withinArray lhs'
+                Fix (BinaryExpr lhs' C.BopMinus _) -> withinArray lhs'
+                _ -> False
             -- True if @p->e@ appears only in element reads and never in an
             -- address-of expression.
             readsOnly y =
@@ -185,7 +208,14 @@ returnOf env known (Defn _ params _ body) = do
         _   -> Nothing
     return (HeldReturn k fs e (nub (concatMap fst sides)))
   where
-    paramIndex v = lookup v (zip (map fst params) [0 ..])
+    bodyNodes = subnodes body
+    changed = Set.fromList $
+        [ v | Fix (AssignExpr lhs _ _) <- bodyNodes, Fix (VarExpr (L _ _ v)) <- [stripped lhs] ]
+        ++ [ v | Fix (UnaryExpr o x) <- bodyNodes, o `elem` [C.UopIncr, C.UopDecr, C.UopAddress], Fix (VarExpr (L _ _ v)) <- [stripped x] ]
+    decls = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (VarDecl _ (L _ _ v) _) <- bodyNodes ]
+    paramIndex v
+        | Set.notMember v changed, Map.notMember v decls = lookup v (zip (map fst params) [0 ..])
+        | otherwise = Nothing
     -- Classify a return expression into negative sentinels and array sources.
     side r = case unwrap r of
         Fix (UnaryExpr C.UopMinus (Fix (LiteralExpr C.Int (L _ _ n)))) | Just c <- readMaybe (T.unpack n), c > 0 -> Just ([negate c], [])

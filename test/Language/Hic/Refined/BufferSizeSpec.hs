@@ -1,30 +1,41 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.Refined.BufferSizeSpec (spec) where
 
-import qualified Data.Map.Strict                          as Map
-import qualified Data.Set                                 as Set
-import           Data.Text                                (Text)
-import qualified Data.Text                                as T
-import           GHC.Stack                                (HasCallStack)
-import qualified Language.Cimple                          as C
-import           Language.Hic.Core.Errors                 (ErrorInfo (..),
-                                                           TypeError (..))
-import           Language.Hic.Inference                   (lower)
-import           Language.Hic.Inference.Engine            (inferProgram)
-import           Language.Hic.Refined.BufferSize          (World (..),
-                                                           checkBufferSizes,
-                                                           checkBufferSizesWith)
-import           Language.Hic.Refined.BufferSize.Facts    (Lin (..), addIneq,
-                                                           forgetInt, linVar,
-                                                           lowerLin, noFacts,
-                                                           setIntLin, setLinear,
-                                                           setRange)
-import           Language.Hic.Refined.BufferSize.Integers (Range (..),
-                                                           rangeArith,
-                                                           unknownRange)
-import           Language.Hic.TestUtils                   (mustParse,
-                                                           mustParseNodes,
-                                                           wrapParamAt)
+import           Data.Fix                                  (Fix (..))
+import qualified Data.Map.Strict                           as Map
+import qualified Data.Set                                  as Set
+import           Data.Text                                 (Text)
+import qualified Data.Text                                 as T
+import           GHC.Stack                                 (HasCallStack)
+import qualified Language.Cimple                           as C
+import           Language.Hic.Core.Errors                  (ErrorInfo (..),
+                                                            TypeError (..))
+import           Language.Hic.Inference                    (lower)
+import           Language.Hic.Inference.Engine             (inferProgram)
+import           Language.Hic.Refined.BufferSize           (World (..),
+                                                            checkBufferSizes,
+                                                            checkBufferSizesWith)
+import           Language.Hic.Refined.BufferSize.Callbacks (growingFields,
+                                                            registeredIn)
+import           Language.Hic.Refined.BufferSize.Env       (Env (..),
+                                                            Registered (..),
+                                                            collectEnv,
+                                                            stringBytes,
+                                                            subnodes, typesIn)
+import           Language.Hic.Refined.BufferSize.Escape    (addressesKept,
+                                                            keptParams)
+import           Language.Hic.Refined.BufferSize.Facts     (Lin (..), addIneq,
+                                                            forgetInt, linVar,
+                                                            lowerLin, noFacts,
+                                                            setIntLin,
+                                                            setLinear, setRange)
+import           Language.Hic.Refined.BufferSize.Held      (withHeld)
+import           Language.Hic.Refined.BufferSize.Integers  (Range (..),
+                                                            rangeArith,
+                                                            unknownRange)
+import           Language.Hic.TestUtils                    (mustParse,
+                                                            mustParseNodes,
+                                                            wrapParamAt)
 import           Test.Hspec
 
 -- | Runs buffer size checking on a single file and returns the formatted
@@ -6802,3 +6813,178 @@ spec = describe "Buffer sizes" $ do
             , "Good *ok_make(void) { Good *g = (Good *)calloc(1, sizeof(Good)); if (g == nullptr) { return nullptr; } g->n = 1; return g; }"
             , "void use(const Box *b, const Good *g) { need_pos(b->n); need_pos(g->n); }"
             ] `shouldBeShort` ["need_pos asserts b->n >= 1"]
+
+    describe "Step 5 soundness regressions" $ do
+        it "does not pair callback and value across a reassigned local object variable" $ do
+            errs <- filesSizeErrorsIn (ClosedExcept (Set.fromList ["entry"]))
+                [ ("test.c",
+                    [ "typedef struct Box { int arr[4]; } Box;"
+                    , "typedef void handler_cb(Box *b, uint32_t k);"
+                    , "typedef struct Watch { handler_cb *cb; uint32_t key; } Watch;"
+                    , "static void on_run(Box *b, uint32_t k) { b->arr[k] = 1; }"
+                    , "static void noop(Box *b, uint32_t k) { return; }"
+                    , "static void reg(Watch *w1, Watch *w2, handler_cb *h, uint32_t k) {"
+                    , "    Watch *w = w1;"
+                    , "    w->cb = h;"
+                    , "    w = w2;"
+                    , "    w->key = k;"
+                    , "}"
+                    , "void entry(Box *b, Watch *w1, Watch *w2) {"
+                    , "    reg(w1, w2, on_run, 1);"
+                    , "    reg(w2, w1, noop, 10);"
+                    , "    if (w1->cb != nullptr) { w1->cb(b, w1->key); }"
+                    , "}"
+                    ])
+                ]
+            errs `shouldSatisfy` any ("index b->arr[k]" `T.isPrefixOf`)
+
+        it "excludes callback structs written by whole-struct assignment or addressed via enclosing struct" $ do
+            nodes <- mustParseNodes
+                [ "typedef void handler_cb(void);"
+                , "typedef struct Watch { handler_cb *cb; } Watch;"
+                , "typedef struct Outer { Watch inner; } Outer;"
+                , "typedef struct Good { handler_cb *cb; } Good;"
+                , "void copy_outer(Outer *a, const Outer *b) { *a = *b; }"
+                , "void set_good(Good *g, handler_cb *h) { g->cb = h; }"
+                ]
+            let env = collectEnv nodes
+                reg = registeredIn env Set.empty nodes
+            Map.member "Watch" (rdStructs reg) `shouldBe` False
+            Map.member "Good" (rdStructs reg) `shouldBe` True
+
+        it "handles hex literals with U suffix and side-effecting bases in growingFields" $ do
+            nodes <- mustParseNodes
+                [ "typedef struct St { uint32_t ok; uint32_t bad; } St;"
+                , "St *next_st(void);"
+                , "void bump(St *s) { s->ok += 0x10U; next_st()->bad = next_st()->bad + 1; }"
+                ]
+            let env = collectEnv nodes
+                gf = growingFields env Set.empty nodes
+            Set.member ("St", "ok") gf `shouldBe` True
+            Set.member ("St", "bad") gf `shouldBe` False
+
+        it "rejects unsafe Held buffer stores, param reassignments, and memcpy index tricks" $ do
+            nodes <- mustParseNodes
+                [ "typedef struct Table { int *ids; } Table;"
+                , "static int *g_ids = nullptr;"
+                , "int *ext_buf(void);"
+                , "int get_ok(Table *t) { return t->ids[0]; }"
+                , "int get_bad(Table *t, Table *other) { t = other; return t->ids[0]; }"
+                , "void put_val(Table *t, int v) { v = 99; t->ids[0] = v; }"
+                , "void put_glob(Table *t) { t->ids = g_ids; }"
+                , "void put_ext(Table *t) { t->ids = ext_buf(); }"
+                , "void put_cpy(Table *t, const int *other) { memcpy(t->ids, other + t->ids[0], sizeof(int)); }"
+                , "void put_ok(Table *t, int v, size_t n) { int *tmp = (int *)realloc(t->ids, n); if (tmp != nullptr) { t->ids = tmp; } t->ids[0] = v; }"
+                ]
+            let env = withHeld nodes (collectEnv nodes)
+            Map.member "get_ok" (envHeldReturns env) `shouldBe` True
+            Map.member "get_bad" (envHeldReturns env) `shouldBe` False
+            Map.member "put_val" (envHeldPuts env) `shouldBe` False
+            Map.member "put_glob" (envHeldPuts env) `shouldBe` False
+            Map.member "put_ext" (envHeldPuts env) `shouldBe` False
+            Map.member "put_cpy" (envHeldPuts env) `shouldBe` False
+            Map.member "put_ok" (envHeldPuts env) `shouldBe` True
+
+        it "tracks Escape for struct array decay and complex array element addresses" $ do
+            nodes <- mustParseNodes
+                [ "typedef struct St { uint32_t arr[4]; uint32_t val; } St;"
+                , "static uint32_t *g_p = nullptr;"
+                , "static void keep(St *p) { g_p = p->arr; }"
+                , "void leak(uint32_t *p);"
+                , "void bad_idx(size_t i) { uint32_t a[4] = {0}; uint32_t *p = &a[i + 1]; if (p != nullptr) { leak(p); } }"
+                , "void bad_field_decay(void) { St s = {{0, 0, 0, 0}, 0}; leak(s.arr); }"
+                ]
+            let env = collectEnv nodes
+                keeps = keptParams env Map.empty nodes
+            Set.member 0 (Map.findWithDefault Set.empty "keep" keeps) `shouldBe` True
+            let fnOf name = [ (ps, b) | Fix (C.FunctionDefn _ (Fix (C.FunctionPrototype _ (C.L _ _ n) ps)) b) <- concatMap subnodes nodes, n == name ]
+            case fnOf "bad_idx" of
+                [(ps, b)] -> Set.member "a" (addressesKept env (typesIn env ps b) (== "p") (== "a") keeps (const []) b) `shouldBe` True
+                _         -> expectationFailure "expected bad_idx"
+            case fnOf "bad_field_decay" of
+                [(ps, b)] -> Set.member "s" (addressesKept env (typesIn env ps b) (const False) (const False) keeps (const []) b) `shouldBe` True
+                _         -> expectationFailure "expected bad_field_decay"
+
+        it "does not apply resultBounds across narrowing conversions or modified test locals" $ do
+            errs <- sizeErrors
+                [ "static int32_t helper(uint32_t n) { return n <= 10 ? (int32_t)n : -1; }"
+                , "void bad_narrow(uint32_t n) { int8_t v = (int8_t)helper(n); if (v >= 0) { assert(v <= 5); } }"
+                , "void bad_unsigned(uint32_t n) { if (n > 100) { return; } uint8_t v = (uint8_t)helper(n); if (v >= 0) { assert(v <= n); } }"
+                ]
+            errs `shouldSatisfy` any ("assert v <= n" `T.isInfixOf`)
+
+        it "fails closed on pointer-to-array sizeof(&arr) and Arr *p" $
+            [ "typedef uint8_t Arr[16];"
+            , "void bad_addr(void) { uint8_t a[16]; assert(sizeof(&a) >= 64); }"
+            , "void bad_ptr(const Arr *p) { size_t n = sizeof(p); assert(n >= 64); }"
+            ] `shouldBeShort` ["assert sizeof(&a) >= 64", "assert n >= 64"]
+
+        it "fails closed on #ifdef-branched structs and bitfield struct sizes" $
+            [ "typedef struct Cond { uint32_t a;"
+            , "#ifdef FLAG_A"
+            , "    uint32_t b;"
+            , "#else"
+            , "    uint32_t c;"
+            , "#endif /* FLAG_A */"
+            , "} Cond;"
+            , "typedef struct Bits { uint32_t a : 1; uint32_t b : 1; } Bits;"
+            , "void bad(void) { size_t c = sizeof(Cond); size_t b = sizeof(Bits); assert(c >= 12); assert(b >= 8); }"
+            ] `shouldBeShort` ["assert c >= 12", "assert b >= 8"]
+
+        it "hardens zeroedFunctions against aliases, casts, and modified sizes" $ do
+            nodes <- mustParseNodes
+                [ "static uint8_t *bad_alias(size_t n) { uint8_t *p = (uint8_t *)calloc(1, n); if (p == nullptr) { return nullptr; } uint8_t *q = p; q[0] = 1; return p; }"
+                , "static uint8_t *bad_cast(size_t n) { uint8_t *p = (uint8_t *)calloc(1, n); if (p == nullptr) { return nullptr; } ((uint32_t *)p)[0] = 1; return p; }"
+                , "static uint8_t *bad_size(size_t n) { uint8_t *p = (uint8_t *)malloc(n); if (p == nullptr) { return nullptr; } n = 1; memset(p, 0, n); return p; }"
+                , "static uint8_t *ok_alloc(size_t n) { uint8_t *p = (uint8_t *)malloc(n); if (p == nullptr) { return nullptr; } memset(p, 0, n); return p; }"
+                ]
+            let z = envZeroed (collectEnv nodes)
+            Set.member "bad_alias" z `shouldBe` False
+            Set.member "bad_cast" z `shouldBe` False
+            Set.member "bad_size" z `shouldBe` False
+            Set.member "ok_alloc" z `shouldBe` True
+
+        it "hardens ownedFieldsOf against compound literals, uninit locals, copies, and reuse" $ do
+            nodes <- mustParseNodes
+                [ "typedef struct StA { int *p; } StA;"
+                , "typedef struct StB { int *p; } StB;"
+                , "typedef struct StC { int *p; int *q; } StC;"
+                , "typedef struct StD { int *p; } StD;"
+                , "typedef struct StE { int *p; } StE;"
+                , "typedef struct StF { int *p;"
+                , "#ifdef FLAG_F"
+                , "    int x;"
+                , "#endif /* FLAG_F */"
+                , "} StF;"
+                , "static int g_x = 0;"
+                , "static const StE g_e = { &g_x };"
+                , "void bad_cl(StA *a, int *x) { *a = (StA){ x }; }"
+                , "void bad_uninit(StB *b) { int *u; b->p = u; }"
+                , "void bad_twice(StC *c) { int *p = (int *)malloc(sizeof(int)); c->p = p; c->q = p; }"
+                , "void bad_copy(StD *d1, const StD *d2) { *d1 = *d2; }"
+                , "typedef struct StG { int *p; } StG;"
+                , "typedef struct StH { int *p; } StH;"
+                , "void ok_move(StG *dst, StG *src) { *dst = *src; memset(src, 0, sizeof(StG)); }"
+                , "void ok_swap_pop(StH *arr, size_t i, size_t n) { if (n != i) { arr[i] = arr[n]; } arr[n] = (StH){0}; }"
+                , "void bad_ifdef(int *x) { StF f = { x }; }"
+                ]
+            let owned = envOwnedFields (collectEnv nodes)
+            Set.member ("StA", "p") owned `shouldBe` False
+            Set.member ("StB", "p") owned `shouldBe` False
+            Set.member ("StC", "p") owned `shouldBe` False
+            Set.member ("StD", "p") owned `shouldBe` False
+            Set.member ("StE", "p") owned `shouldBe` False
+            Set.member ("StF", "p") owned `shouldBe` False
+            Set.member ("StG", "p") owned `shouldBe` True
+            Set.member ("StH", "p") owned `shouldBe` True
+
+        it "does not overcount hex, octal, or unicode escapes in stringBytes" $ do
+            stringBytes "\"\\x41\"" `shouldSatisfy` (<= 2)
+            stringBytes "\"\\101\"" `shouldSatisfy` (<= 2)
+            stringBytes "\"\\u0041\"" `shouldSatisfy` (<= 2)
+            stringBytes "\"abc\"" `shouldBe` 4
+
+        it "wraps returnsExprOf for narrow integer promotion" $
+            [ "static uint16_t add16(uint16_t a, uint16_t b) { return a + b; }"
+            , "void bad(uint16_t a, uint16_t b) { if (a == 40000 && b == 40000) { uint32_t r = add16(a, b); assert(r == 80000); } }"
+            ] `shouldBeShort` ["assert r == 80000"]

@@ -60,6 +60,7 @@ module Language.Hic.Refined.BufferSize.Env
     , structsWithin
     , structsAround
     , zeroInitialiser
+    , isZeroValue
     , isNullptr
     , stripped
     , isFreshAlloc
@@ -69,6 +70,9 @@ module Language.Hic.Refined.BufferSize.Env
     ) where
 
 import           Control.Applicative                      ((<|>))
+import           Control.Monad                            (guard)
+import           Data.Char                                (isHexDigit,
+                                                           isOctDigit)
 import           Data.Fix                                 (Fix (..), unFix)
 import           Data.Foldable                            (toList)
 import           Data.List                                (nub)
@@ -313,6 +317,7 @@ data Env = Env
       -- creation and decremented on release ('countedFields'): guaranteed
       -- @>= 1@ when decremented.
     , envGrowing      :: Set.Set (Text, Text)
+    , envWrittenFields :: Set.Set (Text, Text)
       -- ^ Monotonically non-decreasing integer fields @(struct, field)@
       -- (ignoring wrap-around): every update adds a non-negative constant.
     , envCopies       :: Map Text [(Text, Text)]
@@ -579,6 +584,7 @@ collectEnvOf nodes =
             , envStored = Map.empty
             , envStoredSums = Map.empty
             , envGrowing = Set.empty
+            , envWrittenFields = Set.empty
             , envLive = Set.empty
             , envCopies = Map.empty
             , envSlots = Map.empty
@@ -615,6 +621,7 @@ collectEnvOf nodes =
         globals = Map.fromList (concatMap (globalsOf env1) nodes)
         reallocs = reallocsOf env1 { envStructs = structs, envGlobals = globals } allocSizes nodes
         freshAllocs = Map.withoutKeys allocSizes (Map.keysSet reallocs)
+        zeroConsts = Set.fromList (concatMap zeroConstsOf nodes)
         env2 = env1 { envStructs = structs, envGlobals = globals, envAllocSizes = allocSizes, envFreshAllocs = freshAllocs, envReallocs = reallocs }
         named = Map.fromListWith (\_ old -> old) (concatMap (pairsOf env1) nodes)
         made = Map.fromListWith (++) (concatMap (madePairsOf env2) nodes)
@@ -652,11 +659,11 @@ collectEnvOf nodes =
         , envAllocSizes = allocSizes
         , envFreshAllocs = freshAllocs
         , envReallocs = reallocs
-        , envZeroed = zeroedFunctions allocSizes nodes
-        , envZeroConsts = Set.fromList (concatMap zeroConstsOf nodes)
+        , envZeroed = zeroedFunctions freshAllocs nodes
+        , envZeroConsts = zeroConsts
         , envComparators = comparatorsOf env2 nodes
         , envPreconditions = preconditionsOf nodes
-        , envOwnedFields = ownedFieldsOf env2 { envFieldOrder = Map.fromListWith (\_ old -> old) (concatMap fieldOrderOf nodes) } nodes
+        , envOwnedFields = ownedFieldsOf env2 { envZeroConsts = zeroConsts, envFieldOrder = Map.fromListWith (\_ old -> old) (concatMap fieldOrderOf nodes) } nodes
         , envConstStrings = Map.mapMaybe (\case
             ConstExpr Defined e -> constString env1 e
             _ -> Nothing) defs
@@ -762,9 +769,18 @@ zeroConstsOf (Fix node) = case node of
 zeroInitialiser :: C.Node (Lexeme Text) -> Bool
 zeroInitialiser (Fix n) = case n of
     InitialiserList xs                 -> all zeroInitialiser xs
+    CompoundLiteral _ e                -> zeroInitialiser e
+    ParenExpr e                        -> zeroInitialiser e
     LiteralExpr C.Int (L _ _ t)        -> parseIntLiteral t == Just 0
     LiteralExpr C.Bool (L _ _ "false") -> True
     _                                  -> isNullptr (Fix n)
+
+-- | Return 'True' if @e@ is an all-zero initialiser, compound literal, or an
+-- unshadowed reference to a global all-zero constant ('envZeroConsts').
+isZeroValue :: Env -> Set.Set Text -> C.Node (Lexeme Text) -> Bool
+isZeroValue env shadowed e = zeroInitialiser e || case unFix (stripped e) of
+    VarExpr (L _ _ v) -> Set.member v (envZeroConsts env) && Set.notMember v shadowed
+    _                 -> False
 
 -- | Functions returning zero-initialised memory or @nullptr@: zeroing
 -- allocators ('Platform.returnsZeros'), forwarding wrappers and functions that
@@ -779,19 +795,25 @@ zeroedFunctions allocSizes nodes = grow (Set.filter Platform.returnsZeros (Map.k
         in if known' == known then known else grow known'
     zeroes known stmts =
         let indexed = zip [0 :: Int ..] stmts
+            allNodes = concatMap subnodes stmts
             returns = [ (i, e) | (i, s) <- indexed, Fix (Return (Just e)) <- subnodes s ]
             -- Locals initialised directly from a function call.
             given = Map.fromList [ (v, call) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just rhs)) <- stmts, Just call <- [callOf rhs] ]
-            assigned = [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- concatMap subnodes stmts ]
-            -- Return 'True' if @v@ may be written or passed to any call besides
-            -- a full @memset@.
+            declCounts = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (VarDecl _ (L _ _ v) _) <- allNodes ]
+            changed = Set.fromList $
+                [ v | Fix (AssignExpr lhs _ _) <- allNodes, Fix (VarExpr (L _ _ v)) <- [strip lhs] ]
+                ++ [ v | Fix (UnaryExpr o x) <- allNodes, o `elem` [C.UopIncr, C.UopDecr, C.UopAddress], Just v <- [addressedRoot (const False) (strip x)] ]
+            mentionsVar v e = any (\case { Fix (VarExpr (L _ _ w)) -> w == v; _ -> False }) (subnodes e)
+            -- Return 'True' if @v@ may be written, aliased into another
+            -- variable, or passed to any call besides a full @memset@.
             filledIn v = or
                 [ case e of
-                    AssignExpr lhs _ _ -> rootedAt v lhs
-                    UnaryExpr o x | o `elem` [C.UopIncr, C.UopDecr] -> rootedAt v x
+                    AssignExpr lhs _ rhs -> rootedAt v lhs || mentionsVar v rhs
+                    VarDeclStmt (Fix (VarDecl _ (L _ _ _w) _)) (Just rhs) -> mentionsVar v rhs
+                    UnaryExpr o x | o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] -> isVar v x || rootedAt v (strip x)
                     FunctionCall _ args -> not (isWipe v n) && any (\a -> isVar v a || rootedAt v (strip a)) args
                     _ -> False
-                | n@(Fix e) <- concatMap subnodes stmts ]
+                | n@(Fix e) <- allNodes ]
             -- Statement indices where @v@ is zeroed via @memset@ (directly or
             -- inside @if (v != nullptr)@).
             zeroedAt v = [ i | (i, s) <- indexed, wipes v s ]
@@ -801,16 +823,21 @@ zeroedFunctions allocSizes nodes = grow (Set.filter Platform.returnsZeros (Map.k
                 _ -> False
             isWipe v (Fix e) = case e of
                 FunctionCall (Fix (VarExpr (L _ _ "memset"))) [p, z, size] ->
-                    isVar v p && isZero z && Just (C.removeSloc size) == (C.removeSloc <$> allocSize v)
+                    isVar v p && isZero z
+                    && changesNothing size
+                    && all (`Set.notMember` changed) [ w | Fix (VarExpr (L _ _ w)) <- subnodes size ]
+                    && Just (C.removeSloc size) == (C.removeSloc <$> allocSize v)
                 _ -> False
             allocSize v = do
                 (f, args) <- Map.lookup v given
                 [k] <- Map.lookup f allocSizes
-                listToMaybe (drop (k - 1) args)
+                sz <- listToMaybe (drop (k - 1) args)
+                guard (changesNothing sz)
+                return sz
             ok (i, e) = case unFix (strip e) of
                 LiteralExpr C.ConstId (L _ _ "nullptr") -> True
                 FunctionCall (Fix (VarExpr (L _ _ f))) _ -> Set.member f known
-                VarExpr (L _ _ v) | v `notElem` assigned, not (filledIn v) ->
+                VarExpr (L _ _ v) | Map.lookup v declCounts == Just 1, Set.notMember v changed, not (filledIn v) ->
                     maybe False ((`Set.member` known) . fst) (Map.lookup v given) || any (< i) (zeroedAt v)
                 _ -> False
         in not (null returns) && all ok returns
@@ -831,7 +858,11 @@ zeroedFunctions allocSizes nodes = grow (Set.filter Platform.returnsZeros (Map.k
         ArrayAccess b _          -> isVar v b || rootedAt v b
         UnaryExpr C.UopDeref b   -> isVar v b || rootedAt v b
         UnaryExpr C.UopAddress b -> rootedAt v b
-        ParenExpr b              -> rootedAt v b
+        ParenExpr b              -> isVar v b || rootedAt v b
+        CastExpr _ b             -> isVar v b || rootedAt v b
+        BinaryExpr a op b | op `elem` [C.BopPlus, C.BopMinus] ->
+            isVar v a || rootedAt v a || isVar v b || rootedAt v b
+        TernaryExpr _ a b        -> isVar v a || rootedAt v a || isVar v b || rootedAt v b
         _                        -> False
     isZero (Fix z) = case z of
         LiteralExpr C.Int (L _ _ "0") -> True
@@ -852,6 +883,7 @@ allocSizesOf (Fix node) = case node of
     position (L _ _ t) = fromInteger <$> parseIntLiteral t
     declName (Fix n) = case n of
         FunctionDecl _ proto            -> declName proto
+        FunctionDefn _ proto _          -> declName proto
         TypedefFunction proto           -> declName proto
         FunctionPrototype _ (L _ _ f) _ -> Just f
         _                               -> Nothing
@@ -957,18 +989,28 @@ isReallocOf env p e = case unFix (stripped e) of
     _ -> False
 
 -- | Extract struct and union definitions as
--- @(name, (isUnion, fieldTypesAndDims))@.
+-- @(name, (isUnion, fieldTypesAndDims))@, omitting definitions containing
+-- bitfields or preprocessor branches whose layout cannot be fixed statically.
 aggregatesOf :: C.Node (Lexeme Text) -> [(Text, (Bool, [(C.Node (Lexeme Text), [C.Node (Lexeme Text)])]))]
 aggregatesOf (Fix node) = case node of
-    Struct (L _ _ name) members -> [(name, (False, concatMap member members))]
-    Union (L _ _ name) members  -> [(name, (True, concatMap member members))]
+    Struct (L _ _ name) members -> [ (name, (False, concat ms)) | Just ms <- [traverse member members] ]
+    Union (L _ _ name) members  -> [ (name, (True, concat ms)) | Just ms <- [traverse member members] ]
     FunctionDefn{}              -> []
     _                           -> concatMap aggregatesOf (toList node)
   where
     member (Fix m) = case m of
-        MemberDecl (Fix (VarDecl ty _ dims)) _ -> [(ty, dims)]
-        Commented _ d                          -> member d
-        _                                      -> concatMap member (toList m)
+        MemberDecl (Fix (VarDecl ty _ dims)) Nothing -> Just [(ty, dims)]
+        MemberDecl _ (Just _)                        -> Nothing
+        Commented _ d                                -> member d
+        Comment{}                                    -> Just []
+        CommentSection _ ds _                        -> concat <$> traverse member ds
+        Group ds                                     -> concat <$> traverse member ds
+        PreprocIfdef{}                               -> Nothing
+        PreprocIfndef{}                              -> Nothing
+        PreprocIf{}                                  -> Nothing
+        PreprocElif{}                                -> Nothing
+        PreprocElse{}                                -> Nothing
+        _                                            -> concat <$> traverse member (toList m)
 
 -- | Extract typedefs other than same-named struct/union typedefs
 -- (e.g. @typedef struct Foo Foo@).
@@ -1258,13 +1300,22 @@ ownedFieldsOf env nodes =
         FunctionDefn _ (Fix (FunctionPrototype _ _ params)) body ->
             let types = typesIn env params body
                 stmts = subnodes body
-                -- Find locals initialised or assigned only with fresh
-                -- allocations, @nullptr@ or @0@.
-                locals = Set.fromList [ v | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) _) <- stmts ]
+                -- Find single-declaration locals initialised or assigned only
+                -- with fresh allocations, @nullptr@ or @0@, and stored into at
+                -- most one place (never reused across fields or uninitialised).
+                locals = Set.fromList [ v | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just _)) <- stmts ]
+                rhsCounts = Map.fromListWith (+)
+                    [ (v, 1 :: Int)
+                    | Fix (AssignExpr lhs _ rhs) <- stmts
+                    , isJust (place lhs)
+                    , Fix (VarExpr (L _ _ v)) <- [stripped rhs]
+                    ]
                 givenOnlyFresh = locals `Set.difference` Set.fromList (
-                    [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) op rhs) <- stmts, op /= C.AopEq || not (fresh Set.empty rhs) ]
+                    [ v | Fix (AssignExpr lhs op rhs) <- stmts, Fix (VarExpr (L _ _ v)) <- [stripped lhs], op /= C.AopEq || not (fresh Set.empty rhs) ]
                     ++ [ v | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just rhs)) <- stmts, not (fresh Set.empty rhs) ]
-                    ++ [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- stmts, o `elem` [C.UopAddress, C.UopIncr, C.UopDecr] ])
+                    ++ [ v | Fix (UnaryExpr o x) <- stmts, o `elem` [C.UopAddress, C.UopIncr, C.UopDecr], Fix (VarExpr (L _ _ v)) <- [stripped x] ]
+                    ++ [ v | (v, c) <- Map.toList declCounts, c > 1 ]
+                    ++ [ v | (v, c) <- Map.toList rhsCounts, c > 1 ])
                 fieldOf b f arrow = do
                     t <- typeOfExpr env types b
                     let t' = resolveType env t
@@ -1293,8 +1344,56 @@ ownedFieldsOf env nodes =
                 isVarNode v e = case unFix (stripped e) of
                     VarExpr (L _ _ w) -> w == v
                     _                 -> False
+                shadowed = Map.keysSet declCounts <> Set.fromList (mapMaybe getParamName params)
+                -- Destructive whole-struct moves: @lhs = rhs;@ (directly or as
+                -- the sole body of a branchless @if@) immediately followed in
+                -- the same block by zeroing @rhs@ (via zero assignment,
+                -- @memset(..., 0, sizeof(T))@, @crypto_memzero@, or
+                -- @sodium_memzero@).
+                sameNode a b = C.removeSloc (stripped a) == C.removeSloc (stripped b)
+                isAddrOf rhs arg = case unFix (stripped arg) of
+                    UnaryExpr C.UopAddress x -> sameNode x rhs
+                    _ -> case unFix (stripped rhs) of
+                        UnaryExpr C.UopDeref p -> sameNode p arg
+                        _                      -> False
+                isSizeOf t' sz = case unFix (stripped sz) of
+                    SizeofType ty -> resolveType env (typeOfDecl ty) == t'
+                    SizeofExpr x  -> (resolveType env <$> typeOfExpr env types x) == Just t'
+                    _             -> False
+                zeroesStruct rhs t' (Fix (ExprStmt (Fix s))) = case s of
+                    AssignExpr l C.AopEq r -> sameNode l rhs && isZeroValue env shadowed r
+                    FunctionCall (Fix (VarExpr (L _ _ f))) [d, z, sz]
+                        | Platform.writesOnlyZeros f [d, z, sz] -> isAddrOf rhs d && isSizeOf t' sz
+                    FunctionCall (Fix (VarExpr (L _ _ f))) [d, sz]
+                        | f == "crypto_memzero" || Platform.writesOnlyZeros f [d, sz] -> isAddrOf rhs d && isSizeOf t' sz
+                    _ -> False
+                zeroesStruct _ _ _ = False
+                movedAssigns = Set.fromList
+                    [ assign
+                    | Fix (CompoundStmt ss) <- stmts
+                    , (s1, s2) <- zip ss (drop 1 ss)
+                    , assign@(Fix (AssignExpr lhs C.AopEq rhs)) <- case unFix s1 of
+                        ExprStmt e@Fix{} -> [e]
+                        IfStmt _ (Fix (CompoundStmt [Fix (ExprStmt e@Fix{})])) Nothing -> [e]
+                        _ -> []
+                    , changesNothing rhs
+                    , Just lt <- [resolveType env <$> typeOfExpr env types lhs]
+                    , Just rt <- [resolveType env <$> typeOfExpr env types rhs]
+                    , lt == rt, ctPointers lt == 0, Map.member (ctName lt) (envStructs env)
+                    , zeroesStruct rhs lt s2
+                    ]
             in [ k | Fix (AssignExpr lhs op rhs) <- stmts, Just k <- [place lhs], op /= C.AopEq || (not (fresh givenOnlyFresh rhs) && not (inPlaceRealloc lhs rhs)) ]
                ++ [ k | Fix (UnaryExpr o x) <- stmts, o `elem` [C.UopAddress, C.UopIncr, C.UopDecr], Just k <- [place x] ]
+               ++ [ (st, f)
+                  | assign@(Fix (AssignExpr lhs op rhs)) <- stmts
+                  , not (op == C.AopEq && isZeroValue env shadowed rhs)
+                  , Set.notMember assign movedAssigns
+                  , Just t <- [typeOfExpr env types lhs]
+                  , let t' = resolveType env t
+                  , ctPointers t' == 0, Map.member (ctName t') (envStructs env)
+                  , st <- Set.toList (structsWithin env (Set.singleton (ctName t')))
+                  , f <- maybe [] Map.keys (Map.lookup st (envStructs env))
+                  ]
         FunctionDefn{} -> []
         _ -> concatMap spoilt (toList node)
     -- Return 'True' if @e@ is a fresh allocation, @nullptr@, @0@, or a
@@ -1309,23 +1408,56 @@ ownedFieldsOf env nodes =
             LiteralExpr C.Int (L _ _ "0") -> True
             _                             -> False
     -- Find pointer fields initialised positionally with anything besides a new
-    -- allocation, @nullptr@ or @0@.
+    -- allocation, @nullptr@ or @0@ (including @const@ globals, struct arrays,
+    -- compound literals, and structs with preprocessor-guarded layouts).
     initialised (Fix node) = case node of
-        VarDeclStmt (Fix (VarDecl ty _ [])) (Just (Fix (InitialiserList es))) -> listed (ctName (resolveType env (typeOfDecl ty))) es
+        VarDeclStmt (Fix (VarDecl ty _ dims)) (Just ini) ->
+            initOf (resolveType env (typeOfDecl ty)) (not (null dims)) ini
+        ConstDefn _ ty _ ini ->
+            initOf (resolveType env (typeOfDecl ty)) False ini
+        CompoundLiteral ty ini ->
+            let t = resolveType env (typeOfDecl ty)
+            in case unFix ini of
+                InitialiserList{} -> initOf t False ini
+                _                 -> initOf t False (Fix (InitialiserList [ini]))
         _ -> []
-    listed st es = concat
-        [ case unFix e of
-            InitialiserList inner -> maybe [] (\t -> listed (ctName (resolveType env t)) inner) (Map.lookup st (envStructs env) >>= Map.lookup f)
-            _ | fresh Set.empty e -> []
-              | otherwise -> [(st, f)]
-        | (f, e) <- zip (Map.findWithDefault [] st (envFieldOrder env)) es ]
+    initOf t isArr ini
+        | zeroInitialiser ini = []
+        | isArr || not (null (ctDims t)) = case unFix ini of
+            InitialiserList es -> concatMap (initOf t { ctDims = drop 1 (ctDims t) } False) es
+            _                  -> allFields (ctName t)
+        | ctPointers t == 0, Map.member (ctName t) (envStructs env) = case unFix ini of
+            InitialiserList es -> listed (ctName t) es
+            _                  -> allFields (ctName t)
+        | otherwise = []
+    allFields root =
+        [ (st, f)
+        | st <- Set.toList (structsWithin env (Set.singleton root))
+        , f <- maybe [] Map.keys (Map.lookup st (envStructs env))
+        ]
+    listed st es = case Map.lookup st (envFieldOrder env) of
+        Nothing -> allFields st
+        Just order -> concat
+            [ case Map.lookup st (envStructs env) >>= Map.lookup f of
+                Just ft -> let ft' = resolveType env ft in
+                    if not (null (ctDims ft')) || (ctPointers ft' == 0 && Map.member (ctName ft') (envStructs env))
+                    then initOf ft' False e
+                    else if fresh Set.empty e then [] else [(st, f)]
+                Nothing -> [(st, f)]
+            | (f, e) <- zip order es ]
 
 -- | Conservative lower bound on a string literal's byte length (including the
--- NUL terminator): counts unescaped characters and treats escape sequences as
--- 0 bytes.
+-- NUL terminator): counts unescaped characters and treats escape sequences
+-- (including hex, octal, and unicode escapes) as 0 bytes.
 stringBytes :: Text -> Integer
 stringBytes t = 1 + go (T.unpack (T.dropEnd 1 (T.drop 1 t)))
   where
+    go ('\\' : 'x' : rest) = go (dropWhile isHexDigit rest)
+    go ('\\' : 'u' : rest) = go (drop 4 rest)
+    go ('\\' : 'U' : rest) = go (drop 8 rest)
+    go ('\\' : c : rest) | isOctDigit c =
+        let (ds, after) = span isOctDigit rest
+        in go (drop 2 ds ++ after)
     go ('\\' : _ : rest) = go rest
     go (_ : rest)        = 1 + go rest
     go []                = 0
@@ -1445,10 +1577,12 @@ returnsExprOf env (Fix node) = case node of
         , all isAssert asserts
         , Just ps <- traverse param params
         , not (null ps)
-        , isJust (integerType env (typeOfDecl ret))
+        , Just retIt <- integerType env (typeOfDecl ret)
         , changesNothing e
         , and [ v `elem` map fst ps | Fix (VarExpr (L _ _ v)) <- subnodes e ] ->
-            if all ((== resolveType env (typeOfDecl ret)) . resolveType env . typeOfDecl . snd) ps
+            if itRank retIt >= itRank intType
+               && all ((== resolveType env (typeOfDecl ret)) . resolveType env . typeOfDecl . snd) ps
+               && noWidening retIt e
             then [(name, (ps, e))]
             else [(name, (ps, Fix (CastExpr ret (Fix (ParenExpr e)))))]
     FunctionDefn{} -> []
@@ -1459,6 +1593,13 @@ returnsExprOf env (Fix node) = case node of
         _                          -> Nothing
     isAssert (Fix (ExprStmt (Fix (FunctionCall (Fix (VarExpr (L _ _ "assert"))) [c])))) = changesNothing c
     isAssert _ = False
+    noWidening retIt expr = all (sameWidth retIt) (subnodes expr)
+    sameWidth retIt (Fix x) = case x of
+        CastExpr{}             -> False
+        SizeofType{}           -> False
+        SizeofExpr{}           -> False
+        LiteralExpr C.Int (L _ _ t) -> maybe False (\lt -> itRank lt <= itRank retIt && itSigned lt == itSigned retIt) (literalType t)
+        _                      -> True
 
 -- | Apply library callback buffer-length annotations
 -- ('Libraries.callbackLengths') to function typedefs and propagate them to any
@@ -1681,7 +1822,10 @@ resolveType env = go (10 :: Int)
     go 0 t = t
     go n t = case Map.lookup (ctName t) (envTypedefs env) of
         Just u | ctName u /= ctName t || not (null (ctDims u)) ->
-            go (n - 1) u { ctPointers = ctPointers u + ctPointers t, ctDims = ctDims t ++ ctDims u }
+            -- Fail closed on pointer-to-array typedefs (@typedef T Arr[N]; Arr *p@).
+            if ctPointers t > 0 && not (null (ctDims u))
+            then unknownType
+            else go (n - 1) u { ctPointers = ctPointers u + ctPointers t, ctDims = ctDims t ++ ctDims u }
         _ -> t
 
 isPointerType :: CType -> Bool
@@ -1699,7 +1843,10 @@ typeOfExpr env types = fmap (resolveType env) . go
         MemberAccess e (L _ _ f) -> go e >>= field f . resolveType env
         ArrayAccess e _ -> index . resolveType env <$> go e
         UnaryExpr C.UopDeref e -> deref . resolveType env <$> go e
-        UnaryExpr C.UopAddress e -> (\t -> t { ctPointers = ctPointers t + 1 }) <$> go e
+        UnaryExpr C.UopAddress e -> do
+            t <- resolveType env <$> go e
+            -- Fail closed on address-of-array (@&arr@ has type @T (*)[N]@).
+            if not (null (ctDims t)) then Nothing else Just t { ctPointers = ctPointers t + 1 }
         FunctionCall (Fix (VarExpr (L _ _ f))) _ -> sigReturn <$> Map.lookup f (envFunctions env)
         -- Pointer subtraction yields @ptrdiff_t@.
         BinaryExpr a C.BopMinus b

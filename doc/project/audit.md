@@ -249,7 +249,7 @@ without separating layer 4.
     `c-toxcore` (`96.73s` CPU, `132.29 GB` heap, `608.9 MB` max residency)
     produces 0 errors in `toxcore` + `toxav` and `222` in `third_party/cmp`.
 
-- [ ] **Type/struct/ownership/zeroed modeling bugs in `Env.hs`
+- [x] **Type/struct/ownership/zeroed modeling bugs in `Env.hs`
   (`BufferSize/Env.hs:99-103, 473-487, 763-831, 851-861, 983-987, 1032-1041,
   1143-1204, 1314-1334, 1371-1410, 1540-1552`) [HIGH]**
   - `CType` (`99-103`) conflates `typedef T Arr[N]; Arr *p;` (and `&arr`) with
@@ -287,6 +287,24 @@ without separating layer 4.
     `forwarding.c:58`, `group_announce.c:105`, `group_moderation.c:276`.) Also
     `inlinedCall.fits` (`BufferSize.hs:2722`) checks `itCanHold` instead of
     `itHolds` for constant arguments.
+  - *Fixed* (Fix #14, `Env.hs`, `BufferSize.hs`): failed closed on `&arr`
+    (`typeOfExpr` returns `Nothing`) and pointer-to-array typedefs `Arr *p`
+    (`resolveType` returns `unknownType`; full `CType` refactor remains
+    deferred to Step 13, and `c-toxcore` confirmed 0 `&arr` / `Arr *p` hits);
+    dropped structs/unions containing bitfields or preprocessor branches in
+    `aggregatesOf` so `layoutR` returns `unknownRange`; hardened
+    `ownedFieldsOf` against uninitialised locals, multi-field reuse of one fresh
+    local, duplicate declarations, non-zero `ConstDefn`/struct arrays/1-element
+    compound literals/`#ifdef`-guarded structs, and whole-struct assignments
+    (while allowing all-zero writes via `isZeroValue` and destructive moves
+    immediately followed by zeroing the source, covering `move_secure_connection`
+    and `group_chats.c` swap-and-pop); hardened `zeroedFunctions` against
+    pointer aliases, casts/`+`/`-`/`?:` in `rootedAt`, modified/side-effecting
+    sizes, and duplicate declarations (seeded from `freshAllocs`); fixed hex,
+    octal, and unicode escape skipping in `stringBytes`; guarded `returnsExprOf`
+    cast omission on `itRank >= int` and `noWidening` (and switched
+    `inlinedCall.fits` to `itHolds`). `preconditionsOf`/`neverReturns`
+    (false-positive-only, 0 hits in `c-toxcore`) is intentionally deferred.
 
 - [ ] **Other localized bugs in `BufferSize`, `Nullability`, `Escape`, `Held`,
   and `Callbacks` [MEDIUM-HIGH]**
@@ -352,6 +370,30 @@ without separating layer 4.
     `GNU_ALLOC_SIZE`, and **17 legitimate mismatched-prefix pairs** such as
     `out_list`/`list_size` and `packet`/`max_packet_length` -- do not enforce
     naive exact-prefix equality.)
+  - *Note (Fix #14)*: all localized sub-items except public-struct gating
+    (Step 6) and `os_realloc`/`os_secure_realloc` (`hs-cimple` `Parser.y:752-756`
+    rejects `GNU_ALLOC_SIZE` on `static` functions; `c-toxcore` left unchanged)
+    are fixed in `Callbacks.hs` (dropped `nub` in `assignedIn`, counted
+    `VarDeclStmt`/`UopAddress`/param entry, added `unsafe` whole-struct/compound-
+    literal/`&outer->inner` checks closed over `structsWithin` excluding
+    `isZeroValue`, guarded `growingFields` with `changesNothing` and switched
+    to `parseIntLiteral`), `Held.hs` (fresh/null/in-place-realloc `newBuffer`,
+    param reassignment checks in `putsOf`/`returnOf`, `withinArray` for
+    `memcpy`/`memmove`), `Escape.hs` (struct array decay in `roots`,
+    `addressedRoot` + `s.arr` decay in `addressesKept`), `Nullability.hs`
+    (lexically scoped `addressArrayReads` with explicit-dim checks, `coWritable`
+    + CFG-dominance + single-decl checks in `filledArrays`, per-pair
+    `verifiedSetters` + `changesNothing` + `withBytes`/whole-struct exclusion +
+    base-field modification checks in `besideIn`), and `BufferSize.hs`
+    (`resultBounds` `keepsValue` across intermediate casts + `fcCallTests`
+    unmodified-cond check, `summaryRounds = 30` conservative fallback,
+    `zeroInitialiser` reuse, `growing` `envWrittenFields` check). Added 16
+    regression specs in `BufferSizeSpec.hs` and `NullabilitySpec.hs`. `bazel
+    test //hs-hic:testsuite` passes (`2424 examples, 0 failures, 15 pending` in
+    `30.0s`, 0 new warnings); `-c opt` `c-toxcore` (`86.92s` CPU / `86.87s`
+    elapsed, `116.64 GB` heap, `598.4 MB` max residency) has 0 errors in
+    `toxcore` + `toxav` and 0 non-timing diff vs Fix #13 (`222` in
+    `third_party/cmp`).
 
 ## 1.2 Lifetimes, Effects, Handlers, Owners, Linked, Counted, SameObjects, Desugar
 
@@ -1160,17 +1202,7 @@ false-positive risk, and reachability (Fixes #1-#9 are already ticked above):
 4. **Low-risk `Lifetimes.hs` fixes + 5 neutered `LifetimesSpec.hs` tests:**
    *(done)*
 5. **Localized fixes in `Callbacks`, `Held`, `Escape`, `Nullability`,
-   `BufferSize`, and `Env`:** `Callbacks.assignedIn` `nub` + `VarDeclStmt`/
-   `UopAddress`, `unsafe` whole-struct `AssignExpr`, `growing` `maybe True` +
-   `parseInteger` crash on `0x10U`; `Held.newBuffer` (keep `list.c:71`
-   `mem_vrealloc`), param reassignment, `memcpy` `src`; `Escape` decay/
-   `&arr[i + 1]`/`s.arr`; `Nullability` `addressArrays`, `filledArrays`,
-   `besideIn`; `BufferSize` `resultBounds` truncation, `summaryRounds = 30`
-   fallback, `isZero` (`C.Bool` / `zeroInitialiser`); `Env` `returnsExprOf`,
-   `zeroedFunctions`, `ownedFieldsOf`, `aggregatesOf`/`layoutR`, `stringBytes`,
-   `preconditionsOf` (`Platform.neverReturns`). Fix `os_realloc`/
-   `os_secure_realloc` for `isLengthName` rather than enforcing exact-prefix
-   equality.
+   `BufferSize`, and `Env`:** *(done)*
 6. **Public-struct gating:** apply `smPublic` to `boundFields`,
    `envFieldRanges`, `envFields`, `besideIn`, and `growingFields`. This has 0
    impact under `ClosedExcept` and affects ~50 structs under `OpenWorld`.
