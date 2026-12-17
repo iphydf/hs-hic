@@ -2,12 +2,15 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.Refined.LifetimesSpec (spec) where
 
+import qualified Data.Set                         as Set
 import           Data.Text                        (Text)
 import qualified Data.Text                        as T
 import           GHC.Stack                        (HasCallStack)
 import           Language.Hic.Core.Errors         (ErrorInfo (..), NullUse (..),
                                                    TypeError (..))
-import           Language.Hic.Refined.BufferSize  (analyseBufferSizes)
+import           Language.Hic.Refined.BufferSize  (World (..),
+                                                   analyseBufferSizes,
+                                                   analyseBufferSizesWith)
 import           Language.Hic.Refined.Lifetimes   (checkLifetimes)
 import           Language.Hic.Refined.Nullability (analyseNullability)
 import           Language.Hic.TestUtils           (mustParseNodes)
@@ -499,7 +502,7 @@ spec = describe "Lifetimes" $ do
             , "typedef struct Keep { Node *_Nullable kept; } Keep;"
             , "void keep(Keep *_Nonnull k, const Conn *_Nonnull c) { k->kept = c->first; }"
             , "void two(Top *_Nonnull t, uint32_t i, uint32_t j) { touch(t); if (t->chats == nullptr || i >= t->n || j >= t->n) { return; } if (t->chats[i].con != nullptr) { write(t->chats[i].con); } if (t->chats[j].con != nullptr) { write(t->chats[j].con); } }"
-            ] `shouldReport` ["left two t->chats[i].con->last->next", "left two (*t->chats)->next", "left two (*t->chats[i].con)->next", "left two t->chats[j].con->last->next", "left two (*t->chats)->first", "left two (*t->chats[j].con)->next"]
+            ] `shouldReport` ["left two t->chats[i].con->last->next", "left two (*t->chats)->next", "left two (*t->chats[i].con)->next", "left two t->chats[i].con->first", "left two t->chats[j].con->last->next", "left two (*t->chats)->first", "left two (*t->chats[j].con)->next"]
 
         it "reports what one element holds, kept in a variable across a call that frees it for every element" $
             [ "typedef struct Con { uint8_t *_Nullable buf; } Con;"
@@ -580,7 +583,7 @@ spec = describe "Lifetimes" $ do
             , "const Ev_Funcs *_Nonnull os_ev_funcs(void) { return &os_funcs; }"
             , "Ev_Watch *_Nullable ev_add(Ev *_Nonnull ev, const Ev_Funcs *_Nonnull funcs, int sock) { Ev_Watch *watch = (Ev_Watch *)calloc(1, sizeof(Ev_Watch)); if (watch == nullptr) { return nullptr; } watch->sock = sock; if (!funcs->add_callback(ev, watch, sock)) { free(watch); return nullptr; } ++ev->watches_count; return watch; }"
             , "void two(Server *_Nonnull sv, uint32_t i, uint32_t j) { grow(sv); if (sv->cons == nullptr || i >= sv->n || j >= sv->n) { return; } kill_con(&sv->cons[i]); kill_con(&sv->cons[j]); }"
-            ] `shouldReport` ["on list watch"]
+            ] `shouldReport` ["free#1 watch", "on list watch"]
 
         it "reports a store that clears the flag of a list with flags" $
             [ "typedef struct Ev_Watch Ev_Watch;"
@@ -2970,3 +2973,122 @@ spec = describe "Lifetimes" $ do
             [ "typedef struct Item { int *_Nullable p; } Item;"
             , "void bad(Item *_Nonnull arr, int *_Nonnull d) { Item src = { d }; *(arr + 1) = src; free(d); }"
             ] `shouldReport` ["left bad arr[1].p"]
+
+    describe "Step 9 soundness regressions" $ do
+        it "does not suppress dangling marks across aliased variable-index slots in answered" $ do
+            errs <- freedErrors
+                [ "typedef struct Item { int *_Nullable data; } Item;"
+                , "typedef struct Box { Item *_Nonnull items; } Box;"
+                , "static void drop_item(Box *_Nonnull b, size_t j) { free(b->items[j].data); b->items[j].data = nullptr; }"
+                , "int bad_copy(Box *_Nonnull b, size_t i, size_t j) {"
+                , "    b->items[i].data = b->items[j].data;"
+                , "    drop_item(b, j);"
+                , "    return b->items[i].data != nullptr ? *b->items[i].data : 0;"
+                , "}"
+                ]
+            errs `shouldSatisfy` any ("b->items[i].data" `T.isInfixOf`)
+
+        it "does not suppress relocation marks across aliased variable-index slots" $ do
+            errs <- freedErrors
+                [ "typedef struct Item { int *_Nullable data; } Item;"
+                , "typedef struct Box { Item *_Nonnull items; } Box;"
+                , "static bool grow_item(Box *_Nonnull b, size_t j) {"
+                , "    int *n = (int *)realloc(b->items[j].data, 16);"
+                , "    if (n == nullptr) { return false; }"
+                , "    b->items[j].data = n;"
+                , "    return true;"
+                , "}"
+                , "int bad_grow(Box *_Nonnull b, size_t i, size_t j) {"
+                , "    b->items[i].data = b->items[j].data;"
+                , "    grow_item(b, j);"
+                , "    return b->items[i].data != nullptr ? *b->items[i].data : 0;"
+                , "}"
+                ]
+            errs `shouldSatisfy` any ("b->items[i].data" `T.isInfixOf`)
+
+        it "tracks variable-index aliasing stores across stored and valueBeside" $ do
+            errs <- freedErrors
+                [ "typedef struct Peer { int x; } Peer;"
+                , "typedef struct Chat { Peer *_Nullable peers; } Chat;"
+                , "typedef struct Table { Chat *_Nonnull chats; } Table;"
+                , "int bad_var(Table *_Nonnull t, Peer *_Nonnull p, uint32_t i, uint32_t j) {"
+                , "    t->chats[j].peers = p;"
+                , "    free(p);"
+                , "    t->chats[j].peers = nullptr;"
+                , "    return 0;"
+                , "}"
+                , "int bad_alias(Table *_Nonnull t, Peer *_Nonnull p, uint32_t i, uint32_t j) {"
+                , "    t->chats[j].peers = p;"
+                , "    free(p);"
+                , "    return t->chats[i].peers != nullptr ? t->chats[i].peers->x : 0;"
+                , "}"
+                ]
+            errs `shouldSatisfy` any ("deref t->chats[i].peers" `T.isInfixOf`)
+            errs `shouldSatisfy` (not . any ("bad_var" `T.isInfixOf`))
+
+        it "tracks frees, uses, leftovers, and returns across indirect calls" $ do
+            errsFree <- freedErrors
+                [ "typedef void drop_cb(int *_Nonnull p);"
+                , "static void do_drop(int *_Nonnull p) { free(p); }"
+                , "void reg_drop(drop_cb *_Nullable *_Nonnull s) { *s = do_drop; }"
+                , "int bad_free(drop_cb *_Nonnull cb, int *_Nonnull p) { cb(p); return *p; }"
+                ]
+            errsFree `shouldSatisfy` any ("deref p" `T.isInfixOf`)
+            errsUse <- freedErrors
+                [ "typedef struct Box { int *_Nullable p; } Box;"
+                , "typedef int read_cb(const Box *_Nonnull b);"
+                , "static int do_read(const Box *_Nonnull b) { return *b->p; }"
+                , "void reg_read(read_cb *_Nullable *_Nonnull s) { *s = do_read; }"
+                , "int bad_use(read_cb *_Nonnull cb, Box *_Nonnull b, int *_Nonnull p) { b->p = p; free(p); int r = cb(b); b->p = nullptr; return r; }"
+                ]
+            errsUse `shouldSatisfy` any ("b->p" `T.isInfixOf`)
+            errsLeave <- freedErrors
+                [ "typedef struct Box { int *_Nullable p; } Box;"
+                , "typedef void leave_cb(Box *_Nonnull b);"
+                , "static void do_leave(Box *_Nonnull b) { free(b->p); }"
+                , "void reg_leave(leave_cb *_Nullable *_Nonnull s) { *s = do_leave; }"
+                , "int bad_leave(leave_cb *_Nonnull cb, Box *_Nonnull b) { cb(b); return b->p != nullptr ? *b->p : 0; }"
+                ]
+            errsLeave `shouldSatisfy` any ("deref b->p" `T.isInfixOf`)
+            errsRet <- freedErrors
+                [ "typedef int *_Nonnull id_cb(int *_Nonnull p);"
+                , "static int *_Nonnull do_id(int *_Nonnull p) { return p; }"
+                , "void reg_id(id_cb *_Nullable *_Nonnull s) { *s = do_id; }"
+                , "int bad_ret(id_cb *_Nonnull cb, int *_Nonnull p) { int *q = cb(p); free(p); return *q; }"
+                ]
+            errsRet `shouldSatisfy` any ("deref q" `T.isInfixOf`)
+
+        it "treats client callbacks conservatively for public structs while sparing opaque structs" $ do
+            let check world files = do
+                    parsed <- traverse (traverse mustParseNodes) files
+                    let sizes = analyseBufferSizesWith world parsed
+                    return [ describe' (errType ei) | ei <- checkLifetimes sizes (analyseNullability sizes parsed) parsed ]
+                pubFiles =
+                    [ ("pub.h",
+                        [ "typedef struct Pub { int x; } Pub;"
+                        , "typedef struct Wrap { Pub inner; } Wrap;"
+                        , "typedef void pub_cb(Pub *_Nonnull p);"
+                        , "typedef void cpub_cb(const Pub *_Nonnull p);"
+                        , "int call_pub(pub_cb *_Nonnull cb, Pub *_Nonnull p);"
+                        , "int call_cpub(cpub_cb *_Nonnull cb, const Pub *_Nonnull p);"
+                        , "int call_sub(pub_cb *_Nonnull cb, Wrap *_Nonnull w);"
+                        ])
+                    , ("impl.c",
+                        [ "int call_pub(pub_cb *_Nonnull cb, Pub *_Nonnull p) { cb(p); return p->x; }"
+                        , "int call_cpub(cpub_cb *_Nonnull cb, const Pub *_Nonnull p) { cb(p); return p->x; }"
+                        , "int call_sub(pub_cb *_Nonnull cb, Wrap *_Nonnull w) { cb(&w->inner); return w->inner.x; }"
+                        ])
+                    ]
+                opqFiles =
+                    [ ("pub.h",
+                        [ "typedef struct Opaque Opaque;"
+                        , "typedef void opq_cb(Opaque *_Nonnull o);"
+                        , "int call_opq(opq_cb *_Nonnull cb, Opaque *_Nonnull o);"
+                        ])
+                    , ("impl.c",
+                        [ "struct Opaque { int x; };"
+                        , "int call_opq(opq_cb *_Nonnull cb, Opaque *_Nonnull o) { cb(o); return o->x; }"
+                        ])
+                    ]
+            check (ClosedExcept (Set.fromList ["call_pub", "call_cpub", "call_sub"])) pubFiles >>= (`shouldMatchList` ["deref p"])
+            check (ClosedExcept (Set.fromList ["call_opq"])) opqFiles >>= (`shouldMatchList` [])

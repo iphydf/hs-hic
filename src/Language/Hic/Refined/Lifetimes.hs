@@ -52,7 +52,8 @@ import           Language.Cimple                          (Lexeme (..),
                                                            NodeF (..))
 import qualified Language.Cimple                          as C
 import           Language.Cimple.Pretty                   (showNodePlain)
-import           Language.Hic.Core.AstUtils               (getLexeme)
+import           Language.Hic.Core.AstUtils               (getLexeme,
+                                                           unwrapParam)
 import           Language.Hic.Core.DataFlow               (CFG, CFGNode (..),
                                                            DataFlow (..),
                                                            buildCFG, fixpoint)
@@ -68,6 +69,7 @@ import           Language.Hic.Refined.BufferSize          (Counted (..),
                                                            returnedPlaces,
                                                            sizeClosed,
                                                            sizeCounted,
+                                                           sizeExternal,
                                                            sizeSummaries,
                                                            sizeUnreached,
                                                            usedAsValues)
@@ -94,9 +96,12 @@ import           Language.Hic.Refined.BufferSize.Paths
 import           Language.Hic.Refined.Counted             (Trim (..), trimCalls,
                                                            trims)
 import           Language.Hic.Refined.Desugar             (desugar)
-import           Language.Hic.Refined.Effects             (Loc (..), Summaries,
+import           Language.Hic.Refined.Effects             (IndirectTargets (..),
+                                                           Loc (..), Summaries,
                                                            callEffects,
-                                                           footprint, mayChange,
+                                                           footprint,
+                                                           indirectTargets,
+                                                           mayChange,
                                                            releasedAt,
                                                            scopeMacros, storeAt,
                                                            typeKey)
@@ -819,10 +824,17 @@ data Frees = Frees
 -- | Merge two 'Frees' lists by @(fsRoot, fsSteps, fsType, fsUnlessNull)@,
 -- combining matching entries with logical AND on 'fsSure' and 'fsLeft'.
 eitherFrees :: [Frees] -> [Frees] -> [Frees]
-eitherFrees as bs = Map.elems (Map.unionWith both (byPlace as) (byPlace bs))
+eitherFrees as bs = Map.elems $ Map.unions
+    [ Map.intersectionWith both ma mb
+    , Map.map onlyOne (ma Map.\\ mb)
+    , Map.map onlyOne (mb Map.\\ ma)
+    ]
   where
+    ma = byPlace as
+    mb = byPlace bs
     byPlace frs = Map.fromListWith both [ ((fsRoot fr, fsSteps fr, fsType fr, fsUnlessNull fr), fr) | fr <- frs ]
     both x y = x { fsSure = fsSure x && fsSure y, fsLeft = fsLeft x && fsLeft y }
+    onlyOne fr = fr { fsSure = False, fsLeft = False }
 
 -- | A caller-visible place that a function leaves pointing into an object it
 -- freed, identified by parameter index and access steps (with wildcard index
@@ -1070,6 +1082,11 @@ data Ctx l = Ctx
     , cxNodes     :: [Flagged]
       -- ^ Flagged lists with a node type referenced here ('namesNode').
     , cxOffList   :: Set Text
+    , cxExternal  :: Set Text
+      -- ^ Structs and unions exposed to external code ('sizeExternal').
+    , cxConstPs   :: Map Text (Set Int)
+      -- ^ 0-based parameter indices whose pointee type is @const@-qualified,
+      -- keyed by function or callback-typedef name.
       -- ^ Locals only ever assigned freshly allocated (or null) nodes of a
       -- flagged list in a function that cannot set its flag, proving the
       -- node is off-list.
@@ -1309,9 +1326,27 @@ lastOf ctx q t = targetType ctx t == Just (quNode q) && case t of
         _              -> False
 
 -- | Current pointer value of a place, combining any explicit entry (or
--- 'defaultAt') with wildcard-index (@*@) targets and dangling marks.
+-- 'defaultAt') with wildcard-index (@*@) targets, dangling marks, and (on
+-- reads of unwritten indexed slots) other explicitly written @maySame@ slots
+-- of the same object that are not proven distinct.
 valueAt :: Ctx Text -> Facts -> Place -> Pointer
 valueAt ctx facts = valueBeside ctx facts Set.empty
+
+-- | Like 'valueAt', excluding cross-slot @maySame@ merging so writes, marks,
+-- and 'freeing' materialisation do not freeze another index slot's value into
+-- @fPoints@.
+ownValueAt :: Ctx Text -> Facts -> Place -> Pointer
+ownValueAt ctx facts pl@(Place t s) = case facts of
+    Facts{} | selfPlace ctx pl -> pointingTo (Set.singleton (Place t []))
+    Facts{} ->
+        let own = Map.lookup pl (fPoints facts)
+            value = fromMaybe (defaultAt ctx facts pl) own
+            wild = Place t (map anyElement s)
+            each = if wild == pl then Nothing else Map.lookup wild (fPoints facts)
+            left = maybe Set.empty ptDangling each
+            others = if isNothing own then maybe Set.empty ptTargets each else Set.empty
+        in value { ptTargets = ptTargets value <> others, ptDangling = ptDangling value <> left }
+    Unreached -> pointingTo Set.empty
 
 -- | Like 'valueAt', excluding dangling marks for objects in @behind@ (freed
 -- behind an advancing cursor).
@@ -1321,18 +1356,33 @@ valueBeside ctx facts behind pl@(Place t s) = case facts of
     Facts{} ->
         let own = Map.lookup pl (fPoints facts)
             value = fromMaybe (defaultAt ctx facts pl) own
-            anyIndex = Place t (map anyElement s)
-            each = if anyIndex == pl then Nothing else Map.lookup anyIndex (fPoints facts)
-            left = maybe Set.empty ptDangling each
+            wild = Place t (map anyElement s)
+            each = if wild == pl then Nothing else Map.lookup wild (fPoints facts)
+            aliased
+                | isNothing own, any isIndexStep s =
+                    let inObj = Map.takeWhileAntitone ((== t) . placeObject)
+                            (Map.dropWhileAntitone ((< t) . placeObject) (fPoints facts))
+                    in [ pt'
+                       | (Place _ s', pt') <- Map.toList inObj
+                       , s' /= s, not (any isAnyIndex s'), maySame s' s
+                       , not (apartSteps s' s)
+                       ]
+                | otherwise = []
+            left = maybe Set.empty ptDangling each <> foldMap ptDangling aliased
             -- An unwritten concrete element inherits targets from the
-            -- wildcard-index entry.
-            others = if isNothing own then maybe Set.empty ptTargets each else Set.empty
+            -- wildcard-index entry and any written @maySame@ sibling slot.
+            others = (if isNothing own then maybe Set.empty ptTargets each else Set.empty) <> foldMap ptTargets aliased
         in value { ptTargets = ptTargets value <> others, ptDangling = Set.filter ahead (ptDangling value <> left) }
     Unreached -> pointingTo Set.empty
   where
     -- A pointer read ahead of a cursor cannot point to objects freed behind
     -- it.
     ahead d = maybe True (`Set.notMember` behind) (dgFreed d)
+    apartSteps xs ys = case cxKnown ctx of
+        Nothing -> False
+        Just k  -> any (uncurry (diff k)) (zip xs ys)
+    diff k (Index a _) (Index b _) = a /= "*" && b /= "*" && (knownBelow k Nothing a b || knownBelow k Nothing b a)
+    diff _ _ _                     = False
 
 -- | Check whether a place is a self-referential field ('cxSelf'), which
 -- points to its own enclosing object and therefore dies with that object
@@ -1679,6 +1729,8 @@ functionsIn env same lists held effects done n@(Fix node) = case node of
                 , cxHolding = Map.empty
                 , cxNodes = []
                 , cxOffList = Set.empty
+                , cxExternal = Set.empty
+                , cxConstPs = Map.empty
                 }
         in [(ctx, n)]
     FunctionDefn{} -> []
@@ -1937,7 +1989,9 @@ returnsOf ctx f
             | Map.member name (envFreshAllocs (cxEnv ctx)) -> Just (Returns True Set.empty Set.empty Set.empty)
             | Just k <- Map.lookup name (envReallocs (cxEnv ctx)) -> Just (Returns True Set.empty (Set.singleton (Param k, [])) Set.empty)
             | otherwise -> Map.lookup name (cxDone ctx) >>= suReturns
-        Nothing -> Nothing
+        Nothing -> case indirectCallees ctx f of
+            gs@(_ : _) -> foldr1 (<>) <$> traverse (\g -> Map.lookup g (cxDone ctx) >>= suReturns) gs
+            []         -> Nothing
   where
     -- Arguments conditionally freed on non-null return are copied into the
     -- new allocation.
@@ -2066,16 +2120,21 @@ markPlace ctx pl d facts
     | goneAt facts (placeObject pl) || selfPlace ctx pl = facts
     | otherwise = facts { fPoints = Map.insert pl value { ptDangling = Set.insert d (ptDangling value) } (fPoints facts) }
   where
-    value = valueAt ctx facts pl
+    value = ownValueAt ctx facts pl
 
--- | Free effects of a call, looked up by callee name or function-pointer
--- type in 'cxDone' with fallback to 'builtinFrees'.
+-- | Free effects of a call, resolving direct names, 'builtinFrees' (including
+-- @memory_dealloc_cb@ / @memory_realloc_cb@), and internal indirect call
+-- targets via 'Effects.indirectTargets'.
 calleeFrees :: Ctx Text -> C.Node (Lexeme Text) -> [Frees]
-calleeFrees ctx f = maybe [] frees key
+calleeFrees ctx f = case calleeName ctx f of
+    Just name -> frees name
+    Nothing -> case typeOfExpr (cxEnv ctx) (cxTypes ctx) f >>= (`Map.lookup` builtinFrees) . ctName . resolveType (cxEnv ctx) of
+        Just frs -> frs
+        Nothing -> case indirectCallees ctx f of
+            [g]        -> frees g
+            gs@(_ : _) -> foldr1 eitherFrees (map frees gs)
+            []         -> []
   where
-    key = case calleeName ctx f of
-        Just name -> Just name
-        Nothing   -> ctName <$> typeOfExpr (cxEnv ctx) (cxTypes ctx) f
     frees k = maybe (Map.findWithDefault [] k builtinFrees) suFrees (Map.lookup k (cxDone ctx))
 
 ------------------------------------------------------------------------------
@@ -2091,7 +2150,7 @@ changePlace _ _ _ Unreached = Unreached
 changePlace ctx pos pl@(Place t _) facts =
     facts { fPoints = Map.insert pl (pointingTo (Set.insert (Place (changedName ctx pos pl) []) kept)) { ptDangling = left } (fPoints facts) }
   where
-    old = valueAt ctx facts pl
+    old = ownValueAt ctx facts pl
     (kept, left)
         | goneAt facts t = (Set.empty, Set.empty)
         | otherwise = (ptTargets old, ptDangling old)
@@ -2345,7 +2404,7 @@ stored :: Ctx Text -> Int -> C.Node (Lexeme Text) -> Pointer -> Facts -> Facts
 stored _ _ _ _ Unreached = Unreached
 stored ctx pos lhs value facts = case map fst <$> (placesOf ctx facts <$> readPathOf lhs) of
     Just [pl] | strong pl -> unrelate onward named facts { fPoints = Map.insert pl value (fPoints facts) }
-    Just pls@(_ : _) -> unrelate onward named facts { fPoints = foldl' (\m pl -> Map.insert pl (value <> valueAt ctx facts pl) m) (fPoints facts) pls }
+    Just pls@(_ : _) -> unrelate onward named facts { fPoints = foldl' (\m pl -> Map.insert pl (value <> ownValueAt ctx facts pl) m) (fPoints facts) pls }
     _ -> unrelate False [ pathName p | (p, foot) <- cxPlaces ctx, mayBe foot ] $
         changePlaces ctx pos (nubOrd [ pl | (p, foot) <- cxPlaces ctx, mayBe foot, (pl, ty) <- placesOf ctx facts p, holdsPointer ty ]) facts
   where
@@ -2479,7 +2538,7 @@ freeing ctx answered spares (sure, sureNames) holders gone facts
             ++ [ (Place h s, Nothing) | (Stored h s _, _, _, _) <- gone, strongTarget h ]
         , holdsPointer ty
         , Map.notMember pl (fPoints facts)
-        , let value = valueAt ctx facts pl
+        , let value = ownValueAt ctx facts pl
         , any (\o -> any (\(t, _, _, _) -> overlaps ctx t o) (mayBe o)) (Set.toList (objectsOf value))
         ]
     -- Index freed targets by normalized 'shapeOf', 'Within' base, and
@@ -2969,9 +3028,32 @@ sameSteps p q = length p == length q && and (zipWith sameStep p q)
   where
     sameStep a b = a == b || (isIndexStep a && isIndexStep b && (isAnyIndex a || isAnyIndex b))
 
--- | Look up 'suUses' for a direct callee in 'cxDone'.
+-- | Internal candidate targets of an indirect call expression (empty for
+-- direct calls, 'NoBackcall', or client callbacks with no internal targets).
+indirectCallees :: Ctx Text -> C.Node (Lexeme Text) -> [Text]
+indirectCallees ctx f = case indirectTargets (cxEffects ctx) (cxName ctx) (cxTypes ctx) f of
+    KnownTargets gs -> gs
+    _               -> []
+
+-- | True when @f@ is an indirect call whose function-pointer typedef is in
+-- 'builtinFrees' (such as @memory_dealloc_cb@ or @memory_realloc_cb@).
+isBuiltinIndirect :: Ctx Text -> C.Node (Lexeme Text) -> Bool
+isBuiltinIndirect ctx f = isNothing (calleeName ctx f)
+    && isJust (typeOfExpr (cxEnv ctx) (cxTypes ctx) f >>= (`Map.lookup` builtinFrees) . ctName . resolveType (cxEnv ctx))
+
+-- | Look up 'suUses' for a direct callee or across all resolved internal
+-- indirect call targets in 'cxDone'.
 calleeUses :: Ctx Text -> C.Node (Lexeme Text) -> [Uses]
-calleeUses ctx f = maybe [] suUses (calleeName ctx f >>= (`Map.lookup` cxDone ctx))
+calleeUses ctx f = Set.toList . Set.fromList $
+    case calleeName ctx f of
+        Just name -> maybe [] suUses (Map.lookup name (cxDone ctx))
+        Nothing   -> concatMap (\g -> maybe [] suUses (Map.lookup g (cxDone ctx))) (indirectCallees ctx f)
+
+-- | True when @o@ is not the original entry-time target @Stored t s _@ of @pl@.
+isForeignTarget :: Place -> Target -> Bool
+isForeignTarget (Place t s) = \case
+    Stored h sh _ -> h /= t || sh /= s
+    _             -> True
 
 -- | Apply callee reallocations ('suMoves') and array trims in caller facts.
 -- Pre-call pointers into a relocated object are redirected to 'Older' and
@@ -2997,8 +3079,15 @@ relocating ctx args before given moves facts
         | (root, steps) <- moves
         ]
     -- Match any place that may alias a holder (same or overlapping object,
-    -- ignoring 'Older', and matching index steps).
-    mayHold pl@(Place t s) = Set.member pl holders || any (\(Place u s') -> maySame s s' && overlaps ctx (latest t) (latest u)) holders
+    -- ignoring 'Older', and matching index steps), unless a non-exact match
+    -- was explicitly written with a foreign pointer overlapping @moved@.
+    mayHold pl@(Place t s) = Set.member pl holders || any aliasesHolder holders
+      where
+        aliasesHolder (Place u s') = maySame s s' && overlaps ctx (latest t) (latest u) && not (writtenForeign pl)
+        writtenForeign p = case before of
+            Facts{} | Just pt <- Map.lookup p (fPoints before) ->
+                any (\o -> isForeignTarget p o && any (overlaps ctx o) (Set.toList moved)) (Set.toList (objectsOf pt))
+            _ -> False
     latest = \case
         Older u -> latest u
         u       -> u
@@ -3232,7 +3321,11 @@ calledWays ctx e f args fs =
     keeping fs1 = case fs1 of
         Facts{} -> foldl' (\acc (fld, i) -> maybe acc (\arg -> giveValue ctx True (Place (Made pos) [Field fld]) (valueOf ctx made arg) acc) (lookup i (zip [0 ..] args))) fs1 keeps
         Unreached -> Unreached
-    keeps = maybe [] (\c -> Map.findWithDefault [] c (cxKeeps ctx)) (calleeName ctx f)
+    keeps = case calleeName ctx f of
+        Just c  -> Map.findWithDefault [] c (cxKeeps ctx)
+        Nothing -> case indirectCallees ctx f of
+            [g] -> Map.findWithDefault [] g (cxKeeps ctx)
+            _   -> []
     -- Retire any prior allocation from this call site and clear stale
     -- guards on its 'resultPath'.
     made = copying (retire (Made pos) fs { fGuards = Set.map (Set.filter ((/= Just (resultPath pos)) . tkNow)) (fGuards fs) })
@@ -3351,7 +3444,32 @@ callWith ctx e f args pos made su = relocating ctx args before (map fst gives >>
     -- Callee frees already handled at this place: frees of a source place
     -- copied here ('FromStart') and frees through this place itself (already in
     -- 'suLeaves').
-    frees = maybe (calleeFrees ctx f) suFrees su
+    frees = maybe (calleeFrees ctx f ++ clientFrees) suFrees su
+    -- For client callbacks with no internal targets (and not in
+    -- 'callsNothingBack'), conservatively mark non-const pointer arguments
+    -- whose pointee is a public/external struct (not in 'callbackSpares') as
+    -- possibly freed, sparing opaque structs and address-of sub-objects.
+    clientFrees = case calleeName ctx f of
+        Just _ -> []
+        Nothing | isBuiltinIndirect ctx f -> []
+        Nothing -> case indirectTargets (cxEffects ctx) (cxName ctx) (cxTypes ctx) f of
+            ClientCallback sparedCb _ ->
+                let cbName = ctName . resolveType (cxEnv ctx) <$> typeOfExpr (cxEnv ctx) (cxTypes ctx) f
+                    constPs = maybe Set.empty (\n -> Map.findWithDefault Set.empty n (cxConstPs ctx)) cbName
+                    isAddr x = case stripped x of
+                        Fix (UnaryExpr C.UopAddress _) -> True
+                        _                              -> False
+                in [ Frees (Param k) [] st False False False
+                   | (k, arg) <- zip [0 ..] args
+                   , Set.notMember k constPs
+                   , not (isAddr arg)
+                   , Just ty <- [typeOfExpr (cxEnv ctx) (cxTypes ctx) arg]
+                   , Just st <- [pointee (cxEnv ctx) ty]
+                   , st /= "", not ("*" `T.isPrefixOf` st)
+                   , Set.member st (cxExternal ctx)
+                   , Set.notMember st sparedCb
+                   ]
+            _ -> []
     known = Map.fromListWith (<>) $
         [ (pl, Set.fromList [ (r, steps) | FromStart r steps _ <- gvFrom g ])
         | (g, pls) <- gives, pl <- pls
@@ -3410,7 +3528,19 @@ callWith ctx e f args pos made su = relocating ctx args before (map fst gives >>
     -- Frees answered for at @pl@: matches 'known' entries on equal or
     -- overlapping array-element objects (with matching/aliasing steps),
     -- plus list unlinks, queue pops, flagged-list frees, and array trims.
-    answered pl@(Place t s) = Set.unions [ ks | (Place t' s', ks) <- Map.toList known, t' == t || alike t' t, sameSteps s' s || maySame s' s ] <> unlinked pl <> popped pl <> listed pl <> past pl
+    answered pl@(Place t s) = Set.unions
+        [ if t' == t && sameSteps s' s then ks else Set.filter (not . aliasedFrom pl) ks
+        | (Place t' s', ks) <- Map.toList known
+        , t' == t || alike t' t
+        , sameSteps s' s || maySame s' s
+        ] <> unlinked pl <> popped pl <> listed pl <> past pl
+    -- True when @pl@ was explicitly written with a foreign pointer overlapping
+    -- the object freed at @(root, steps)@ (e.g. @items[i].data = items[j].data@).
+    aliasedFrom pl (root, steps) = case before of
+        Facts{} | Just pt <- Map.lookup pl (fPoints before) ->
+            let freedObjs = Set.toList (rootObjects ctx before args root steps)
+            in any (\o -> isForeignTarget pl o && any (overlaps ctx o) freedObjs) (Set.toList (objectsOf pt))
+        _ -> False
     -- Check whether two targets have the same concrete shape and overlap
     -- (e.g. aliasing array elements).
     alike a b = isJust (shapeOf a) && shapeOf a == shapeOf b && overlaps ctx a b
@@ -3613,7 +3743,9 @@ steadyNumbers ctx compared defn = Set.fromList [ pathName p | (p, foot) <- compa
 carriedNumbers :: Ctx Text -> C.Node (Lexeme Text) -> [(Path, [Loc])]
 carriedNumbers ctx defn =
     [ (x, footprintOf ctx x)
-    | Fix (FunctionCall (Fix (VarExpr (L _ _ fn))) as) <- subnodes defn, Just su <- [Map.lookup fn (cxDone ctx)]
+    | Fix (FunctionCall fe as) <- subnodes defn
+    , fn <- maybe (indirectCallees ctx fe) pure (calleeName ctx fe)
+    , Just su <- [Map.lookup fn (cxDone ctx)]
     , (taken, _, _, _) <- suWays su, g <- concat taken, Just x <- [callerNumber ctx as (gdRoot g) (gdSteps g)]
     , isJust (askedOf x) || pathRoot x `elem` cxParams ctx || Map.member (pathRoot x) (envGlobals (cxEnv ctx))
     ]
@@ -3746,7 +3878,7 @@ endsOf ctx cfg stmts = (map settled returning, map settled (returning ++ others)
 -- specialized summaries ('suWays').
 summaryOf :: Ctx Text -> CFG Text Stepped -> [(Facts, C.Node (Lexeme Text), [Event])] -> Summary
 summaryOf ctx cfg stmts = whole
-    { suUses = Set.toList (Set.fromList [ u | (_, _, evs) <- stmts, Follows u <- evs ])
+    { suUses = collapseUses [ u | (_, _, evs) <- stmts, Follows u <- evs ]
     , suReturns = if null returns || not isPointerReturn then Nothing else mconcat <$> sequence [ known fs pl | (fs, ts) <- returns, pl <- Set.toList ts ]
     , suWays = numbered
         [ (map Set.toList (Set.toList g), value, waySummary ctx (isNothing value && not (Set.null (cxResult ctx))) given es)
@@ -3803,7 +3935,7 @@ eitherSummary :: Summary -> Summary -> Summary
 eitherSummary a b = Summary
     { suFrees = eitherFrees (suFrees a) (suFrees b)
     , suLeaves = Set.toList (Set.fromList (suLeaves a ++ suLeaves b))
-    , suUses = Set.toList (Set.fromList (suUses a ++ suUses b))
+    , suUses = collapseUses (suUses a ++ suUses b)
     , suGives = Map.elems (Map.intersectionWith (\x y -> x { gvFrom = nubOrd (gvFrom x ++ gvFrom y) }) (byPlace a) (byPlace b))
     , suWhole = filter (`elem` suWhole b) (suWhole a)
     , suReturns = (<>) <$> suReturns a <*> suReturns b
@@ -3819,11 +3951,24 @@ eitherSummary a b = Summary
 -- nullability facts at call @e@, falling back to the whole summary (or an
 -- unknown-callee placeholder when unsummarized).
 calleeWays :: Ctx Text -> C.Node (Lexeme Text) -> C.Node (Lexeme Text) -> [C.Node (Lexeme Text)] -> [(Maybe (Comparison, Integer), Int, Maybe Summary, [[Guard]])]
-calleeWays ctx e f args = case calleeName ctx f >>= (`Map.lookup` cxDone ctx) of
-    Nothing -> [(Nothing, 0, Nothing, [[]])]
-    Just su -> case [ (value, k, Just way, open) | (taken, value, k, way) <- suWays su, let open = filter (not . any (ruledOut ctx e args)) taken, not (null open) ] of
-        []    -> [(Nothing, 0, Just su, [[]])]
-        found -> found
+calleeWays ctx e f args = case calleeName ctx f of
+    Just name -> forSummary (Map.lookup name (cxDone ctx))
+    Nothing
+        | isBuiltinIndirect ctx f -> [(Nothing, 0, Nothing, [[]])]
+        | [g] <- indirectCallees ctx f -> forSummary (Map.lookup g (cxDone ctx))
+        | gs@(_ : _) <- indirectCallees ctx f
+        , Just sus <- traverse (`Map.lookup` cxDone ctx) gs ->
+            -- Keep each indirect target's summary separate so 'suFrees' stays
+            -- paired with its matching 'suGives'/'suUnlinks' before joining
+            -- post-call facts.
+            [ (Nothing, i, Just su, [[]]) | (i, su) <- zip [0 ..] sus ]
+        | otherwise -> [(Nothing, 0, Nothing, [[]])]
+  where
+    forSummary = \case
+        Nothing -> [(Nothing, 0, Nothing, [[]])]
+        Just su -> case [ (value, k, Just way, open) | (taken, value, k, way) <- suWays su, let open = filter (not . any (ruledOut ctx e args)) taken, not (null open) ] of
+            []    -> [(Nothing, 0, Just su, [[]])]
+            found -> found
 
 -- | Maximum number of distinct guarded paths kept apart in joins and
 -- summaries before widening.
@@ -4041,6 +4186,61 @@ through = \case
     s@(Index{} : _) -> s
     s               -> Deref : s
 
+-- | Maximum number of field dereferences kept in a single 'Uses' path before
+-- widening to @usAlong = True@ (covering everything reachable from the prefix).
+maxUseFields :: Int
+maxUseFields = 4
+
+-- | Maximum number of field steps kept in 'fromRoot' / 'placeFromRoot' summary
+-- paths so mutually recursive indirect-call SCCs converge in bounded depth.
+maxSummaryFields :: Int
+maxSummaryFields = 6
+
+-- | Collapse repeated-field or deep 'Uses' paths into broader @usAlong = True@
+-- prefixes and drop entries subsumed by a broader prefix.
+collapseUses :: [Uses] -> [Uses]
+collapseUses = prune . nubOrd . map cap
+  where
+    cap (Uses root steps along) =
+        let (steps', cut) = go Set.empty 0 steps
+        in Uses root steps' (along || cut)
+    go _ _ [] = ([], False)
+    go seen k (s : rest) = case s of
+        Field f
+            | Set.member f seen || k >= maxUseFields -> ([], True)
+            | otherwise -> let (r, c) = go (Set.insert f seen) (k + 1) rest in (s : r, c)
+        _ -> let (r, c) = go seen k rest in (s : r, c)
+    prune us =
+        let broad = [ (usRoot u, usSteps u) | u <- us, usAlong u ]
+            covered u = any (\(r, ps) -> r == usRoot u && ps `isPrefixOf` usSteps u && (ps /= usSteps u || not (usAlong u))) broad
+        in filter (not . covered) us
+
+-- | Collect 0-based parameter indices whose pointee type is @const@-qualified
+-- for every function prototype (including callback typedefs).
+constParamsOf :: [C.Node (Lexeme Text)] -> Map Text (Set Int)
+constParamsOf nodes = Map.fromListWith Set.intersection
+    [ (name, Set.fromList [ k | (k, p) <- zip [0 ..] ps, isConstParam p ])
+    | node <- nodes
+    , Fix (FunctionPrototype _ (L _ _ name) ps) <- subnodes node
+    ]
+  where
+    isConstParam p = case unFix (unwrapParam p) of
+        VarDecl ty _ dims -> if null dims then isConstPtr ty else isConstInner ty
+        _                 -> False
+    isConstPtr (Fix t) = case t of
+        TyConst u    -> isConstPtr u
+        TyNonnull u  -> isConstPtr u
+        TyNullable u -> isConstPtr u
+        TyOwner u    -> isConstPtr u
+        TyPointer u  -> isConstInner u
+        _            -> False
+    isConstInner (Fix t) = case t of
+        TyConst _    -> True
+        TyNonnull u  -> isConstInner u
+        TyNullable u -> isConstInner u
+        TyOwner u    -> isConstInner u
+        _            -> False
+
 -- | Express an entry-time target as @(root, stepsToPointerPlace)@, matching
 -- both parameters and globals. Local or dynamic indices (including retired
 -- 'Older' elements) map to wildcard @"*"@.
@@ -4049,13 +4249,17 @@ fromRoot = fromRootWith callerStep
 
 -- | Like 'fromRoot', parameterized by the step-translation function.
 fromRootWith :: (Ctx Text -> Step -> Step) -> Ctx Text -> Target -> Maybe (Root, [Step])
-fromRootWith step ctx = \case
-    Stored (Frame v) s 0
-        | Just k <- elemIndex v (cxParams ctx) -> Just (Param k, map (step ctx) s)
-        | isGlobal ctx v -> Just (Global v, map (step ctx) s)
-    Stored t s 0 -> (\(root, steps) -> (root, steps ++ through (map (step ctx) s))) <$> fromRootWith step ctx t
-    Older t@(Stored _ s 0) | any heldIndex s -> fromRootWith step ctx t
-    _ -> Nothing
+fromRootWith step ctx target = do
+    res@(_, steps) <- go target
+    if length [ () | Field _ <- steps ] <= maxSummaryFields then Just res else Nothing
+  where
+    go = \case
+        Stored (Frame v) s 0
+            | Just k <- elemIndex v (cxParams ctx) -> Just (Param k, map (step ctx) s)
+            | isGlobal ctx v -> Just (Global v, map (step ctx) s)
+        Stored t s 0 -> (\(root, steps) -> (root, steps ++ through (map (step ctx) s))) <$> go t
+        Older t@(Stored _ s 0) | any heldIndex s -> go t
+        _ -> Nothing
 
 -- | Express a 'Place' inside a caller-visible object in caller terms, matching
 -- both parameters and globals (excluding local and parameter stack frames).
@@ -4064,10 +4268,12 @@ placeFromRoot = placeFromRootWith callerStep
 
 -- | Like 'placeFromRoot', parameterized by the step-translation function.
 placeFromRootWith :: (Ctx Text -> Step -> Step) -> Ctx Text -> Place -> Maybe (Root, [Step])
-placeFromRootWith step ctx (Place t s) = case t of
-    Frame v | isGlobal ctx v -> Just (Global v, map (step ctx) s)
-    Frame _ -> Nothing
-    _ -> (\(root, steps) -> (root, steps ++ through (map (step ctx) s))) <$> fromRootWith step ctx t
+placeFromRootWith step ctx (Place t s) = do
+    res@(_, steps) <- case t of
+        Frame v | isGlobal ctx v -> Just (Global v, map (step ctx) s)
+        Frame _ -> Nothing
+        _ -> (\(root, steps) -> (root, steps ++ through (map (step ctx) s))) <$> fromRootWith step ctx t
+    if length [ () | Field _ <- steps ] <= maxSummaryFields then Just res else Nothing
 
 -- | Check whether @v@ refers to a global not shadowed by a parameter or
 -- local.
@@ -4175,8 +4381,9 @@ checkLifetimes sizes nulls parsed =
             [ (f, if length (filter (Map.member f) (Map.elems (envStructs env))) == 1 then Nothing else Just st)
             | (st, f) <- Set.toList (selfFields env byNameOnly fns stores) ]
         least = leastBefore sizes
+        constPs = constParamsOf nodes
         fnsWith done =
-            [ (file, ctx { cxLeast = Map.findWithDefault Map.empty (file, pos) least, cxNotNull = notNullAt nulls file, cxReturned = notNullReturned nulls file, cxQueues = qs, cxLinks = links, cxOnce = onces, cxInside = insides, cxSelf = selves, cxReports = not (byNameOnly (cxName ctx)), cxFlagged = fls, cxHolding = nodeFields, cxSwept = sweptIn env fls (cxTypes ctx) defn, cxBreaks = breaksIn broken (cxName ctx) defn, cxUncounted = [ (getLexeme n, what, cn, how) | (n, what, cn, how) <- Map.findWithDefault [] (Just (cxName ctx)) uncounted, n `elem` subnodes defn ], cxLetGo = letGoIn (cxName ctx) defn, cxAsks = asks, cxTrims = [ (position call, tr) | (call, tr) <- Map.findWithDefault [] (cxName ctx) trimmed ] }, defn)
+            [ (file, ctx { cxLeast = Map.findWithDefault Map.empty (file, pos) least, cxNotNull = notNullAt nulls file, cxReturned = notNullReturned nulls file, cxQueues = qs, cxLinks = links, cxOnce = onces, cxInside = insides, cxSelf = selves, cxReports = not (byNameOnly (cxName ctx)), cxFlagged = fls, cxHolding = nodeFields, cxSwept = sweptIn env fls (cxTypes ctx) defn, cxBreaks = breaksIn broken (cxName ctx) defn, cxUncounted = [ (getLexeme n, what, cn, how) | (n, what, cn, how) <- Map.findWithDefault [] (Just (cxName ctx)) uncounted, n `elem` subnodes defn ], cxLetGo = letGoIn (cxName ctx) defn, cxAsks = asks, cxTrims = [ (position call, tr) | (call, tr) <- Map.findWithDefault [] (cxName ctx) trimmed ], cxExternal = sizeExternal sizes, cxConstPs = constPs }, defn)
             | (file, ns) <- files, (ctx, defn) <- concatMap (functionsIn env same lists held effects done) ns
             , let L pos _ _ = cxLoc ctx
             ]
@@ -4184,7 +4391,12 @@ checkLifetimes sizes nulls parsed =
         -- Group multiple definitions of the same function (such as platform
         -- variants) to merge summaries via 'eitherSummary'.
         byName = Map.fromListWith (flip (++)) [ (cxName ctx, [(k, def)]) | (k, def@(_, ctx, _)) <- zip [0 :: Int ..] defs ]
-        callsOf ds = nubOrd [ f | (_, (_, _, defn)) <- ds, Fix (FunctionCall (Fix (VarExpr (L _ _ f))) _) <- subnodes defn ]
+        callsOf ds = nubOrd
+            [ g
+            | (_, (_, ctx, defn)) <- ds
+            , Fix (FunctionCall fe _) <- subnodes defn
+            , g <- maybe (if isBuiltinIndirect ctx fe then [] else indirectCallees ctx fe) pure (calleeName ctx fe)
+            ]
         analyse done (file, ctx0, defn) =
             let (ctx, cfg, stmts) = analysed ctx0 { cxDone = done } defn
             in (file, ctx, cfg, stmts, summaryOf ctx cfg stmts)

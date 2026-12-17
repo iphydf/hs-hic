@@ -40,6 +40,8 @@ module Language.Hic.Refined.Effects
     , bytesThrough
     , rawStructs
     , publicStructs
+    , IndirectTargets (..)
+    , indirectTargets
     , releasedAt
     ) where
 
@@ -1307,6 +1309,33 @@ givenBackWith env targets known types f k = case f of
 -- | Return the candidate target functions for a function-pointer typedef.
 targetsOf :: Summaries -> Text -> [Text]
 targetsOf sm name = Map.findWithDefault [] name (smTargets sm)
+
+-- | Result of resolving an indirect call target inside a function: internal
+-- candidate functions (via owner-keyed handlers or function-pointer type),
+-- a client callback with no internal targets (carrying spared struct tags and
+-- callable public API names under 'ClosedExcept'), or a non-reentrant callback
+-- forbidden from calling back ('callsNothingBack').
+data IndirectTargets
+    = KnownTargets [Text]
+    | ClientCallback (Set Text) (Maybe [Text])
+    | NoBackcall
+    deriving (Show, Eq)
+
+-- | Resolve an indirect call expression @f@ occurring inside function @fn@.
+indirectTargets :: Summaries -> Text -> Map Text CType -> C.Node (Lexeme Text) -> IndirectTargets
+indirectTargets sm fn types f = case typeOfExpr (smEnv sm) types f of
+    Just t | name <- ctName (resolveType (smEnv sm) t) ->
+        if callsNothingBack name then NoBackcall
+        else case handlersAt sm owner types f of
+            Just hs -> KnownTargets hs
+            Nothing -> case Map.findWithDefault [] name (smTargets sm) of
+                [] -> ClientCallback (fromMaybe Set.empty (callbackSpares name)) (Map.keys <$> smClient sm)
+                ts -> KnownTargets ts
+    Nothing -> ClientCallback Set.empty (Map.keys <$> smClient sm)
+  where
+    owner = case Map.lookup fn (smOwned sm) of
+        Just fn' -> ownerOf (smEnv sm) (smHandlers sm) Nothing fn'
+        Nothing  -> const Nothing
 
 -- | Check for a client callback typedef forbidden by the API from calling
 -- back into toxcore, so it cannot modify toxcore state. The log callback

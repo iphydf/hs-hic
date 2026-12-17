@@ -517,7 +517,7 @@ without separating layer 4.
     `toxcore` + `toxav` and 0 non-timing diff vs Fix #11 (`222` in
     `third_party/cmp`).
 
-- [ ] **Indirect / function-pointer calls ignored in `Lifetimes`
+- [x] **Indirect / function-pointer calls ignored in `Lifetimes`
   (`Lifetimes.hs:1864-1868, 1998-2004, 2896-2897, 3138, 3462, 3667-3669, 4040`)
   [CRITICAL]**
   - `calleeFrees` looks up typedef names in `cxDone` (keyed by function names),
@@ -531,6 +531,24 @@ without separating layer 4.
     internal targets via `handlersAt` + `targetsOf` plus indirect SCC edges,
     then (2) `smClient` callbacks (or document explicitly as a trust boundary).
     High FP risk (`c-toxcore` has 212 `->field()` calls).
+  - *Fixed* (Fix #18, `Effects.hs`, `Lifetimes.hs`): exported
+    `IndirectTargets` and `indirectTargets` from `Effects.hs` (reusing
+    `handlersAt`, `ownerOf`, `smTargets`, `smOwned`, `callsNothingBack`,
+    `callbackSpares`, and `smClient`); wired internal indirect targets (while
+    preserving `builtinFrees` for `memory_dealloc_cb`/`memory_realloc_cb`) into
+    `calleeFrees` (also fixing `eitherFrees` to clear `fsSure`/`fsLeft` on
+    one-sided entries), `calleeUses`, `calleeWays` (one way per target so
+    `suFrees` stays paired with `suGives`/`suUnlinks` before joining post-call
+    facts), `returnsOf`, `carriedNumbers`, `calledWays.keeping`, and `callsOf`
+    SCC edges; added conservative `clientFrees` on non-`const`, non-`UopAddress`
+    pointer arguments to non-spared public/external structs (`sizeExternal`) for
+    client callbacks with no internal targets (sparing opaque structs,
+    `callsNothingBack`, and `callbackSpares`); added `collapseUses` (widening
+    repeated-field or `> 4`-field `Uses` paths to `usAlong = True` and pruning
+    subsumed entries) and `maxSummaryFields = 6` in
+    `fromRootWith`/`placeFromRootWith` so cyclic indirect-call SCCs converge in
+    bounded depth (note: the 6-field summary cap is a bounded-depth
+    approximation for convergence on mutually recursive callback cycles).
 
 - [x] **`changeWhole` / `zeroed` / `*arr = empty` wipes dangling marks on all
   array elements (`Lifetimes.hs:1251-1256, 1688-1690, 1807, 1966-1984,
@@ -548,7 +566,7 @@ without separating layer 4.
     (no index steps), and added `isPointerLike` / `shiftPointer` for `+`/`-`,
     `++`/`--`, and `+=`/`-=`. Added regression tests in `LifetimesSpec.hs`.
 
-- [ ] **`callWith.answered` suppresses dangling marks across distinct variable
+- [x] **`callWith.answered` suppresses dangling marks across distinct variable
   indices unconditionally (`Lifetimes.hs:2924, 3258-3262, 3291, 3294`)
   [CRITICAL]**
   - Suppresses dangling marks for any `maySame` index pair (and `alike` outer
@@ -558,14 +576,38 @@ without separating layer 4.
     (`2924`) uses the same `maySame` check.
   - Preserve disjoint entry-time elements (`LifetimesSpec.hs:1164` /
     `TCP_server.c` `priority_queue_start`).
+  - *Fixed* (Fix #18, `Lifetimes.hs`): guarded non-exact `maySame`/`alike`
+    matches in both `callWith.answered` and `relocating.mayHold` with
+    `isForeignTarget` so an explicitly written slot holding a foreign pointer
+    overlapping the freed/moved object (e.g. `items[i].data = items[j].data`)
+    is no longer suppressed, while preserving disjoint entry-time slots.
 
-- [ ] **Variable-index aliasing stores missed by `stored` + `valueBeside`
+- [x] **Variable-index aliasing stores missed by `stored` + `valueBeside`
   (`Lifetimes.hs:1306-1323, 2265-2283`) [CRITICAL]**
   - `valueBeside` ignores `maySame` entries and `fMoved`; `stored` does a
     strong insert without mirroring to `Index "*" False` or weakly updating
     `maySame` entries. `t->chats[j].peers = p; free(p);
     t->chats[i].peers->pending = true;` returns fresh `defaultAt` (zero
     errors). High FP risk if merged naively without tracking distinct indices.
+  - *Fixed* (Fix #18, `Lifetimes.hs`): extended `valueBeside` on reads of
+    unwritten indexed slots to dynamically merge targets and dangling marks from
+    explicitly written `maySame` sibling slots of the same object (bounded to
+    the object's key range via `takeWhileAntitone` and skipping pairs ordered by
+    `knownBelow`), while introducing `ownValueAt` for `markPlace`,
+    `changePlace`, `stored` weak updates, and `freeing.named` materialisation so
+    sibling values are not frozen into `fPoints`. Added 5 regression specs (and
+    updated 2 existing expectations at lines 502 and 583 where Fix #18 caught a
+    real indirect-call double-free `free#1 watch` and a dangling
+    `t->chats[i].con->first`) in `LifetimesSpec.hs`. `bazel test
+    //hs-hic:testsuite` passes (`2444 examples, 0 failures, 15 pending` in
+    `29.5s`, 17 test / 16 opt warnings -- 1 fewer pre-existing warning);
+    `-c opt` `c-toxcore` (`82.99s` CPU / `82.97s` elapsed, `109.92 GB` heap,
+    `455.5 MB` max residency) adds 34 `Lifetimes` findings vs Fix #17 across all
+    212 `->field()` indirect calls (22 from `group.c` indirect delete callbacks
+    `peer_on_leave`/`group_on_delete` in `group.c`/`groupav.c`/`tox.c:2363,2379`,
+    9 `tox.c:1274` `tox_iterate_internal` indirect callback paths, 2
+    `TCP_connection.c:1254,1668` `tcp_onion_callback` recursive callback paths,
+    and 1 `tox.c:882` `dht->loaded_nodes` across `state_load` plugin dispatch).
 
 - [x] **Other `Lifetimes.hs` soundness gaps [HIGH]**
   - `leftoversAt.inside` (`3839`) omits `fMoved` (unlike `heldObjects` at
@@ -1282,11 +1324,7 @@ false-positive risk, and reachability (Fixes #1-#9 are already ticked above):
 6. **Public-struct gating:** *(done)*
 7. **`Integers.hs` + `BufferSize.hs` conversions and UB:** *(done)*
 8. **`BufferSize.hs` aliasing and pair-member invalidation:** *(done)*
-9. **High-blast-radius `Lifetimes.hs` fixes:** `callWith.answered` (and
-   `relocating.mayHold`), variable-index aliasing (`stored` + `valueBeside`),
-   and indirect calls (export `handlersAt`/`smClient`/helpers from `Effects.hs`,
-   add indirect edges to `callsOf`; stage internal targets first, then
-   `smClient`).
+9. **High-blast-radius `Lifetimes.hs` fixes:** *(done)*
 10. **Flat `static` function namespaces:** alpha-rename file-local `static`
     functions in `Desugar.hs` before `inlineGetters`/`nameConditionCalls`
     (covers all 15 modules; low urgency on `c-toxcore` with 0 collisions).
