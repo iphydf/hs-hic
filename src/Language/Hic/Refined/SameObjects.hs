@@ -54,6 +54,7 @@ import           Language.Hic.Core.CFG                   (CFG, CFGNode (..),
 import           Language.Hic.Refined.BufferSize.Env     (CType (..), Env (..),
                                                           ParamPlace (..),
                                                           declType, isConstType,
+                                                          isFreshAlloc,
                                                           isNullptr,
                                                           resolveType, stripped,
                                                           subnodes, topSubnodes,
@@ -434,9 +435,7 @@ storesOf env fns nodes = Stores
         , all allocated values
         ]
     addressedIn fn = Set.fromList [ w | Fix (UnaryExpr C.UopAddress (Fix (VarExpr (L _ _ w)))) <- subnodes (fnBody fn) ]
-    allocated e = case stripped e of
-        Fix (FunctionCall (Fix (VarExpr (L _ _ f))) _) -> Map.member f (envAllocSizes env)
-        e'                                             -> isNullptr e'
+    allocated e = isFreshAlloc env e || isNullptr (stripped e)
     initScan ns = concat
         [ case node of
             ConstDefn _ ty _ e                                      -> initOf e (typeOfDecl ty) e

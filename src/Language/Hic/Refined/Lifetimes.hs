@@ -74,8 +74,11 @@ import           Language.Hic.Refined.BufferSize.Env      (CType (..), Env (..),
                                                            Signature (..),
                                                            collectEnv, declType,
                                                            envConstRange,
+                                                           isFreshAlloc,
                                                            isIntegerType,
-                                                           isNullptr, localsOf,
+                                                           isNullptr,
+                                                           isReallocOf,
+                                                           localsOf,
                                                            resolveType,
                                                            stripped, subnodes,
                                                            topSubnodes,
@@ -1342,22 +1345,34 @@ onceFields env stores = Set.fromList
     , let fld = (st, f)
     , Set.notMember fld (stAddressed stores)
     , let ss = Map.findWithDefault [] fld (stByField stores)
-    , all (freshOnce stores ss) ss
+    , all (freshOnce env stores ss) ss
     ]
 
 -- | Check that a store writes either zero/null, a fresh-allocation variable
--- stored into this field at most once in the function, or the field's own
--- saved value restored from an immutable local.
-freshOnce :: Stores -> [(Fn, C.Node (Lexeme Text), C.Node (Lexeme Text))] -> (Fn, C.Node (Lexeme Text), C.Node (Lexeme Text)) -> Bool
-freshOnce stores ss (fn, lhs, rhs) = zeroIn (stZeros stores) rhs || case readPathOf (stripped rhs) of
-    Just (Path v [])
-        | Set.member v (Map.findWithDefault Set.empty (fnName fn) (stFresh stores)) ->
-            length [ () | (fn', _, rhs') <- ss, fnName fn' == fnName fn, readPathOf (stripped rhs') == Just (Path v []) ] == 1
-        -- Restoring the field's prior value from an unchanged local
-        -- initialized from the same path (with unchanged path variables).
-        | Just p <- readPathOf lhs, Set.notMember v (fnChanged fn), all (`Set.notMember` fnChanged fn) (pathVars p) ->
-            [ readPathOf (stripped e) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v') [])) e') <- subnodes (fnBody fn), v' == v, Just e <- [e'] ] == [Just p]
-    _ -> False
+-- stored into this field at most once in the function, an in-place
+-- reallocation of the same path, or the field's own saved value restored from
+-- an immutable local.
+freshOnce :: Env -> Stores -> [(Fn, C.Node (Lexeme Text), C.Node (Lexeme Text))] -> (Fn, C.Node (Lexeme Text), C.Node (Lexeme Text)) -> Bool
+freshOnce env stores ss (fn, lhs, rhs) =
+    zeroIn (stZeros stores) rhs
+    || directRealloc
+    || case readPathOf (stripped rhs) of
+        Just (Path v [])
+            | Set.member v (Map.findWithDefault Set.empty (fnName fn) (stFresh stores)) ->
+                singleStore v
+            -- Restoring the field's prior value or storing an in-place
+            -- reallocation from an unchanged local initialized from the same
+            -- path (with unchanged path variables).
+            | Just p <- readPathOf lhs, Set.notMember v (fnChanged fn), all (`Set.notMember` fnChanged fn) (pathVars p) ->
+                case [ stripped e | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v') [])) (Just e)) <- subnodes (fnBody fn), v' == v ] of
+                    [e] -> readPathOf e == Just p || (isReallocOf env p e && singleStore v)
+                    _   -> False
+        _ -> False
+  where
+    singleStore v = length [ () | (fn', _, rhs') <- ss, fnName fn' == fnName fn, readPathOf (stripped rhs') == Just (Path v []) ] == 1
+    directRealloc = case readPathOf lhs of
+        Just p -> all (`Set.notMember` fnChanged fn) (pathVars p) && isReallocOf env p rhs
+        Nothing -> False
 
 -- | Structurally disjoint singly-linked list fields: single-indirection
 -- self-typed pointer fields. Nothing may copy the struct whole or address the
@@ -1374,7 +1389,7 @@ plainLinks env stores = Set.fromList
     , Set.notMember st (stCopied stores)
     , Set.notMember fld (stAddressed stores)
     , let ss = Map.findWithDefault [] fld (stByField stores)
-    , all (freshOnce stores ss) ss
+    , all (freshOnce env stores ss) ss
     ]
 
 -- | Struct fields that only ever hold null or a pointer to their own
@@ -1855,7 +1870,8 @@ returnsOf ctx f
     | not (null reallocated) = Just (Returns True Set.empty (Set.fromList reallocated) Set.empty)
     | otherwise = case calleeName ctx f of
         Just name
-            | Map.member name (envAllocSizes (cxEnv ctx)) -> Just (Returns True Set.empty Set.empty Set.empty)
+            | Map.member name (envFreshAllocs (cxEnv ctx)) -> Just (Returns True Set.empty Set.empty Set.empty)
+            | Just k <- Map.lookup name (envReallocs (cxEnv ctx)) -> Just (Returns True Set.empty (Set.singleton (k, [])) Set.empty)
             | otherwise -> Map.lookup name (cxDone ctx) >>= suReturns
         Nothing -> Nothing
   where
@@ -3066,9 +3082,7 @@ offList ctx defn = Set.fromList
         PointerAccess _ (L _ _ f) -> f == name
         MemberAccess _ (L _ _ f)  -> f == name
         _                         -> False
-    allocated e = case unFix (stripped e) of
-        FunctionCall (Fix (VarExpr (L _ _ f))) _ -> Map.member f (envAllocSizes env)
-        _                                        -> isNullptr e
+    allocated e = isFreshAlloc env e || isNullptr (stripped e)
     reached v = Set.member v (cxEscaped ctx) || Map.member v (envGlobals env)
 
 -- | Check whether a function may reference nodes of flagged list @fl@,

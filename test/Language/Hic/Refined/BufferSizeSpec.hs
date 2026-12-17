@@ -6793,3 +6793,12 @@ spec = describe "Buffer sizes" $ do
             [ "snprintf#1 vs #2: has 8, up to 16"
             , "memchr#1 vs #3: has 4, up to 8"
             ]
+
+        it "does not treat realloc as a fresh single-struct object for madeFields lower bounds" $
+            [ "typedef struct Box { uint32_t n; } Box;"
+            , "typedef struct Good { uint32_t n; } Good;"
+            , "static void need_pos(uint32_t x) { assert(x >= 1); }"
+            , "Box *bad_make(Box *old) { Box *b = (Box *)realloc(old, sizeof(Box)); if (b == nullptr) { return nullptr; } b->n = 1; return b; }"
+            , "Good *ok_make(void) { Good *g = (Good *)calloc(1, sizeof(Good)); if (g == nullptr) { return nullptr; } g->n = 1; return g; }"
+            , "void use(const Box *b, const Good *g) { need_pos(b->n); need_pos(g->n); }"
+            ] `shouldBeShort` ["need_pos asserts b->n >= 1"]

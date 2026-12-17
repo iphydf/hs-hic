@@ -4,13 +4,14 @@ module Language.Hic.Refined.SameObjectsSpec (spec) where
 import           Control.Exception                     (evaluate)
 import           Data.Fix                              (Fix (..))
 import qualified Data.Map.Strict                       as Map
+import qualified Data.Set                              as Set
 import           Data.Text                             (Text)
 import           Language.Cimple                       (Lexeme (..), NodeF (..))
 import qualified Language.Cimple                       as C
 import           Language.Hic.Refined.BufferSize       (analyseBufferSizes,
                                                         returnedPlaces)
-import           Language.Hic.Refined.BufferSize.Env   (collectEnv, subnodes,
-                                                        typesIn)
+import           Language.Hic.Refined.BufferSize.Env   (Env (..), collectEnv,
+                                                        subnodes, typesIn)
 import           Language.Hic.Refined.BufferSize.Paths (Path (..), Step (..))
 import           Language.Hic.Refined.Lifetimes        (checkLifetimes)
 import           Language.Hic.Refined.Nullability      (analyseNullability)
@@ -219,4 +220,48 @@ spec = describe "SameObjects" $ do
             , "typedef struct Rec { Child *_Nullable a; int *_Nullable b; } Rec;"
             , "Rec *_Nullable make_s(int *_Nullable p, int c) { Rec *s = (Rec *)calloc(1, sizeof(Rec)); if (s == nullptr) { return nullptr; } AGAIN: s->b = p; s->a = new_child(s->b); if (c != 0) { --c; goto AGAIN; } return s; }"
             ] `shouldReturn` []
+
+    describe "realloc vs fresh allocators" $ do
+        it "does not treat realloc or GNU_ALLOC_SIZE reallocators as fresh constructors in sfKept" $ do
+            sf <- factsOf
+                [ "typedef struct Con { void *_Nullable parent; } Con;"
+                , "Con *_Nullable fake_new(void *_Nullable old, void *_Nullable parent) { Con *c = (Con *)realloc(old, sizeof(Con)); if (c == nullptr) { return nullptr; } c->parent = parent; return c; }"
+                ]
+            Set.member ("Con", "parent") (sfKept sf) `shouldBe` False
+
+        it "does not treat a GNU_ALLOC_SIZE wrapper around realloc as fresh" $ do
+            sf <- factsOf
+                [ "typedef struct Memory { int dummy; } Memory;"
+                , "GNU_ALLOC_SIZE(3) void *_Nullable mem_brealloc(const Memory *_Nonnull mem, void *_Nullable ptr, uint32_t size);"
+                , "typedef struct Con { void *_Nullable parent; } Con;"
+                , "Con *_Nullable fake_new(const Memory *_Nonnull mem, void *_Nullable old, void *_Nullable parent) { Con *c = (Con *)mem_brealloc(mem, old, (uint32_t)sizeof(Con)); if (c == nullptr) { return nullptr; } c->parent = parent; return c; }"
+                ]
+            Set.member ("Con", "parent") (sfKept sf) `shouldBe` False
+
+        it "does not treat an opaque GNU_ALLOC_SIZE function taking a mutable void * as fresh" $ do
+            sf <- factsOf
+                [ "GNU_ALLOC_SIZE(2) void *_Nullable resize_buf(void *_Nullable ptr, uint32_t size);"
+                , "typedef struct Con { void *_Nullable parent; } Con;"
+                , "Con *_Nullable fake_new(void *_Nullable old, void *_Nullable parent) { Con *c = (Con *)resize_buf(old, (uint32_t)sizeof(Con)); if (c == nullptr) { return nullptr; } c->parent = parent; return c; }"
+                ]
+            Set.member ("Con", "parent") (sfKept sf) `shouldBe` False
+
+        it "still treats realloc(nullptr, ...) as fresh" $ do
+            sf <- factsOf
+                [ "typedef struct Con { void *_Nullable parent; } Con;"
+                , "Con *_Nullable ok_new(void *_Nullable parent) { Con *c = (Con *)realloc(nullptr, sizeof(Con)); if (c == nullptr) { return nullptr; } c->parent = parent; return c; }"
+                ]
+            Set.member ("Con", "parent") (sfKept sf) `shouldBe` True
+
+        it "spoils envOwnedFields on realloc of another pointer but keeps in-place realloc" $ do
+            badNodes <- mustParseNodes
+                [ "typedef struct Buf { uint8_t *_Nullable data; } Buf;"
+                , "void bad(Buf *_Nonnull b, void *_Nullable other, size_t n) { uint8_t *t = (uint8_t *)realloc(other, n); if (t != nullptr) { b->data = t; } }"
+                ]
+            Set.member ("Buf", "data") (envOwnedFields (collectEnv badNodes)) `shouldBe` False
+            okNodes <- mustParseNodes
+                [ "typedef struct Buf { uint8_t *_Nullable data; } Buf;"
+                , "void ok(Buf *_Nonnull b, size_t n) { uint8_t *t = (uint8_t *)realloc(b->data, n); if (t != nullptr) { b->data = t; } }"
+                ]
+            Set.member ("Buf", "data") (envOwnedFields (collectEnv okNodes)) `shouldBe` True
 

@@ -355,7 +355,7 @@ without separating layer 4.
 
 ## 1.2 Lifetimes, Effects, Handlers, Owners, Linked, Counted, SameObjects, Desugar
 
-- [ ] **`realloc` treated as fresh memory (`stFresh` / `envAllocSizes`)
+- [x] **`realloc` treated as fresh memory (`stFresh` / `envAllocSizes`)
   (`BufferSize/Env.hs:662, 835-847, 1180, 1540-1541`; `SameObjects.hs:398`;
   `Handlers.hs:203`; `Lifetimes.hs:1360, 3085`; `Linked.hs:84, 262, 475`;
   `BufferSize.hs:1963, 5600`; `Effects.hs:726-727`; `Nullability.hs:723`)
@@ -373,6 +373,31 @@ without separating layer 4.
   - `c-toxcore` has 36 `realloc`/`mem_brealloc`/`mem_vrealloc` sites; allow
     in-place `lhs = realloc(lhs, ...)` for `onceFields`, `envOwnedFields`, and
     `Held` to avoid false positives on resized arrays.
+  - *Fixed* (Fix #12, `Env.hs`, `SameObjects.hs`, `Lifetimes.hs`,
+    `BufferSize.hs`, `Effects.hs`, `Nullability.hs`): added `envFreshAllocs`
+    and `envReallocs` (0-based pointer parameter index) plus `isFreshAlloc`
+    (also accepting `realloc(nullptr, ...)`) and `isReallocOf` in `Env.hs`.
+    `reallocsOf` seeds builtins (`realloc`, `reallocarray`,
+    `memory_realloc_cb`), `GNU_ALLOC_SIZE` declarations whose name contains
+    `realloc`, body-less `GNU_ALLOC_SIZE` function declarations taking a
+    mutable `void *` parameter, and propagates transitively through function
+    bodies (direct and callback-typed calls). Switched `SameObjects.stFresh`
+    (covering `Handlers`, `Linked`, `keptParam`, `madeFields`,
+    `writtenBeforeEscape`, and `Lifetimes.freshOnce`), `Lifetimes.offList`,
+    `Lifetimes.returnsOf`, `BufferSize.countedFields.allocates`,
+    `BufferSize.freshObjects`, `Env.ownedFieldsOf.fresh`,
+    `Effects.voidSlotOf.isAllocator` (plus `reallocArg` propagation in `roots`
+    and `converted`), and `Nullability.fresh` to fresh-only allocation checks,
+    while allowing in-place `lhs = realloc(lhs, ...)` (and single-assignment
+    locals) in `Lifetimes.freshOnce` and `Env.ownedFieldsOf` and keeping
+    `envAllocSizes` for size/unpair/`isAllocation`/`fieldAllocs`/`Held`
+    consumers. Added regression tests in `SameObjectsSpec.hs`,
+    `EffectsSpec.hs`, `LifetimesSpec.hs`, and `BufferSizeSpec.hs`. `bazel test
+    //hs-hic:testsuite` passes (`2395 examples, 0 failures, 15 pending` in
+    `31.0s`, 0 new warnings); `-c opt` `c-toxcore` (`94.58s` CPU / `94.54s`
+    elapsed, `130.67 GB` heap, `576.1 MB` max residency) has 0 errors in
+    `toxcore` + `toxav` and 0 non-timing diff vs Fix #11 (`222` in
+    `third_party/cmp`).
 
 - [ ] **Indirect / function-pointer calls ignored in `Lifetimes`
   (`Lifetimes.hs:1864-1868, 1998-2004, 2896-2897, 3138, 3462, 3667-3669, 4040`)
@@ -1097,10 +1122,7 @@ false-positive risk, and reachability (Fixes #1-#9 are already ticked above):
 2. **`Desugar.hs` + `SameObjects.hs` (+ Fix #9 `InitialiserList` follow-up):**
    *(done)*
 3. **Split `realloc` from fresh allocators (`envFreshAllocs` / `envReallocs` /
-   `envAllocSizes`):** cover both sources (`builtinAllocSizes` + `allocSizesOf`
-   `GNU_ALLOC_SIZE`) and all 10 unsound consumers, keeping `envAllocSizes` for
-   size/unpair consumers and allowing in-place `lhs = realloc(lhs, ...)` for
-   `c-toxcore`'s 36 sites.
+   `envAllocSizes`):** *(done)*
 4. **Low-risk `Lifetimes.hs` fixes + 5 neutered `LifetimesSpec.hs` tests:**
    un-neuter the 5 tests, then fix `changeWhole`/`zeroed`/`*arr = empty`/
    `suWhole`/`arr + k`, `leftoversAt.inside` `fMoved`, escaping `Frame v` on

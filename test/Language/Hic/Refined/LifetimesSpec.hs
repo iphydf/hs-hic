@@ -2877,3 +2877,9 @@ spec = describe "Lifetimes" $ do
             countedBox boxAdd
                 "void box_del(Box *_Nonnull b, uint32_t k) { if (k >= b->num_items) { return; } b->items[k].used = 0; uint32_t i; for (i = b->num_items; i != 0; --i) { if (b->items[i - 1].used != 0) { break; } } if (b->num_items != i) { free_items(b, i); b->num_items = i; resize(b, b->num_items); } }"
                 [] `shouldReport` []
+
+        it "does not exempt a reallocated flagged-list node as off-list" $
+            flist flistDel
+                "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
+                [ "void bad(Ev_Watch *_Nonnull old) { Ev_Watch *w = (Ev_Watch *)realloc(old, sizeof(Ev_Watch)); if (w != nullptr) { free(w); } }" ]
+                `shouldReport` ["on list old", "on list w"]

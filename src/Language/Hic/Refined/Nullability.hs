@@ -69,6 +69,7 @@ import           Language.Hic.Refined.BufferSize.Env      (CType (..), Env (..),
                                                            Signature (..),
                                                            collectEnv, declType,
                                                            integerType,
+                                                           isFreshAlloc,
                                                            isNullptr,
                                                            isPointerType,
                                                            localsOf,
@@ -717,7 +718,7 @@ appendedLists ctx body = Map.fromList
     fresh e = case unparen e of
         Fix (CastExpr _ x) -> fresh x
         Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) ->
-            not (isVariable ctx f) && Map.member f (envAllocSizes (cxEnv ctx)) && all plain args
+            not (isVariable ctx f) && isFreshAlloc (cxEnv ctx) e && all plain args
         _ -> False
     plain arg = case unparen arg of
         Fix SizeofType{} -> True

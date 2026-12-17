@@ -698,6 +698,15 @@ slotWritten ws = \case
 isVoidType :: Env -> CType -> Bool
 isVoidType env t0 = let t = resolveType env t0 in ctName t == "void" && ctPointers t == 1 && null (ctDims t)
 
+-- | If @f@ is a known reallocator ('envReallocs'), return its pointer argument
+-- from @args@.
+reallocArg :: Env -> Map Text CType -> C.Node (Lexeme Text) -> [C.Node (Lexeme Text)] -> Maybe (C.Node (Lexeme Text))
+reallocArg env types f args = do
+    j <- case unFix f of
+        VarExpr (L _ _ name) | not (Map.member name types) -> Map.lookup name (envReallocs env)
+        _ -> typeOfExpr env types f >>= \t -> Map.lookup (ctName (resolveType env t)) (envReallocs env)
+    lookup j (zip [0 ..] args)
+
 -- | Extract the concrete 'VoidSlot' of a @void *@ field, global, or
 -- non-allocator call expression.
 voidSlotOf :: Env -> Map Text CType -> C.Node (Lexeme Text) -> Maybe VoidSlot
@@ -716,8 +725,8 @@ voidSlotOf env types e = case unFix e of
   where
     isVoidExpr = maybe False (isVoidType env) (typeOfExpr env types e)
     isAllocator f = case unFix f of
-        VarExpr (L _ _ name) | not (Map.member name types) -> Map.member name (envAllocSizes env)
-        _ -> maybe False (\t -> Map.member (ctName (resolveType env t)) (envAllocSizes env)) (typeOfExpr env types f)
+        VarExpr (L _ _ name) | not (Map.member name types) -> Map.member name (envFreshAllocs env)
+        _ -> maybe False (\t -> Map.member (ctName (resolveType env t)) (envFreshAllocs env)) (typeOfExpr env types f)
 
 -- | Classify a function's pointer parameters and @void *@ slots by how raw
 -- bytes may be written through them, returning
@@ -821,6 +830,8 @@ prepareBytes sm fn =
     -- pointer expression derives from.
     roots e@(Fix node)
         | Just t <- typeOfExpr env types e, not (isPointerType (resolveType env t)) = []
+        | FunctionCall f args <- node
+        , Just arg <- reallocArg env types f args = roots arg
         | Just s <- readSlot e = [Right s]
         | otherwise = case node of
             VarExpr (L _ _ v)                        -> [Left v]
@@ -950,6 +961,7 @@ rawTypes sm fns = grow (Set.fromList (concatMap own fns))
             _ -> typeOfExpr env types f >>= \t -> Map.lookup (ctName (resolveType env t)) (envFunctions env)
         converted mSlot to x = case unFix (stripped x) of
             TernaryExpr _ a b -> converted mSlot to a ++ converted mSlot to b
+            FunctionCall f args | Just arg <- reallocArg env types f args -> converted mSlot to arg
             _ -> case typeOfExpr env types (stripped x) of
                 Just from
                     | Just k <- pointee from, not (samePointer to from)

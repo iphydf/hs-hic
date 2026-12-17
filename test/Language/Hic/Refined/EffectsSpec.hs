@@ -307,3 +307,12 @@ spec = describe "Effects" $ do
             Set.member "Pub" (rawStructs closed) `shouldBe` True
             Set.member "PubInc" (rawStructs closed) `shouldBe` True
             Set.member "Opaque" (rawStructs open) `shouldBe` True
+
+        it "propagates raw byte writes through realloc back to the reallocated struct" $ do
+            nodes <- mustParseNodes
+                [ "typedef struct Bad { uint16_t n; } Bad;"
+                , "void f(Bad *b) { void *p = realloc(b, sizeof(Bad)); if (p != nullptr) { memset(p, 0xff, 1); } }"
+                ]
+            let env = collectEnv nodes
+                sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
+            Set.member "Bad" (rawStructs sm) `shouldBe` True

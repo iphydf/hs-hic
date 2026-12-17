@@ -1956,9 +1956,7 @@ countedFields fns =
             (Just bound, Just most) -> bound + (if strict then 1 else 0) <= most
             _                       -> False
         top = Map.lookup (fst k) (envStructs env) >>= Map.lookup (snd k) >>= integerType env >>= rHigh . itHolds
-    allocates fn e = case unFix (stripped e) of
-        FunctionCall (Fix (VarExpr (L _ _ f))) _ -> Map.member f (envAllocSizes (fcEnv (fnCtx fn)))
-        _                                        -> False
+    allocates fn e = isFreshAlloc (fcEnv (fnCtx fn)) e
     -- Extract the object's released-flag field and parameter index when @fn@
     -- matches the destructor pattern.
     dropped k fn = case break (counts k fn C.UopDecr) (body fn) of
@@ -5600,7 +5598,7 @@ freshObjects ctx body =
     , Just st <- [Map.lookup v (fcTypes ctx) >>= structPointee env]
     , let call = stripped rhs
     , Fix (FunctionCall (Fix (VarExpr (L _ _ g))) args) <- [call]
-    , Just positions <- [Map.lookup g (envAllocSizes env)]
+    , Just positions <- [Map.lookup g (envFreshAllocs env)]
     , let sizes = [ a | (i, a) <- zip [1 ..] args, i `elem` positions ]
     , length sizes == length positions
     , [Fix (SizeofType t)] <- [filter (not . isOne) sizes]

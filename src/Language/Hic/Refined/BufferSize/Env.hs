@@ -62,6 +62,8 @@ module Language.Hic.Refined.BufferSize.Env
     , zeroInitialiser
     , isNullptr
     , stripped
+    , isFreshAlloc
+    , isReallocOf
     ) where
 
 import           Control.Applicative                      ((<|>))
@@ -84,7 +86,8 @@ import           Language.Hic.Core.AstUtils               (getParamName,
                                                            unwrapParam)
 import           Language.Hic.Refined.BufferSize.Facts    (Lin)
 import           Language.Hic.Refined.BufferSize.Integers
-import           Language.Hic.Refined.BufferSize.Paths    (Step)
+import           Language.Hic.Refined.BufferSize.Paths    (Path (..), Step,
+                                                           pathVars, readPathOf)
 import qualified Language.Hic.Refined.Inference.Libraries as Libraries
 import qualified Language.Hic.Refined.Inference.Platform  as Platform
 
@@ -220,6 +223,12 @@ data Env = Env
     , envAllocSizes   :: Map Text [Int]
       -- ^ Allocator functions (@GNU_ALLOC_SIZE@ or builtins) with 1-based
       -- parameter indices that multiply to the byte size.
+    , envFreshAllocs  :: Map Text [Int]
+      -- ^ Subset of 'envAllocSizes' known to allocate fresh memory rather than
+      -- reallocating an existing pointer.
+    , envReallocs     :: Map Text Int
+      -- ^ Reallocator functions and callback typedefs mapped to the 0-based
+      -- parameter index of the reallocated pointer argument.
     , envZeroed       :: Set.Set Text
       -- ^ Functions that always return zero-initialised memory when non-null.
     , envZeroConsts   :: Set.Set Text
@@ -540,6 +549,8 @@ collectEnvOf nodes =
             , envReturnsPlace = Map.empty
             , envCallPlaces = Map.empty
             , envAllocSizes = Map.empty
+            , envFreshAllocs = Map.empty
+            , envReallocs = Map.empty
             , envRequires = Map.empty
             , envZeroed = Set.empty
             , envZeroConsts = Set.empty
@@ -600,7 +611,9 @@ collectEnvOf nodes =
         protos = Map.fromListWith (\_ old -> old) (concatMap (signaturesOf env1 False) nodes)
         defns = Map.fromListWith (\_ old -> old) (concatMap (signaturesOf env1 True) nodes)
         globals = Map.fromList (concatMap (globalsOf env1) nodes)
-        env2 = env1 { envStructs = structs, envGlobals = globals, envAllocSizes = allocSizes }
+        reallocs = reallocsOf env1 { envStructs = structs, envGlobals = globals } allocSizes nodes
+        freshAllocs = Map.withoutKeys allocSizes (Map.keysSet reallocs)
+        env2 = env1 { envStructs = structs, envGlobals = globals, envAllocSizes = allocSizes, envFreshAllocs = freshAllocs, envReallocs = reallocs }
         named = Map.fromListWith (\_ old -> old) (concatMap (pairsOf env1) nodes)
         made = Map.fromListWith (++) (concatMap (madePairsOf env2) nodes)
         paired = Map.unionWith (++) (Map.mapWithKey (\st -> map (allocatedAs (Map.findWithDefault [] st made))) named)
@@ -635,6 +648,8 @@ collectEnvOf nodes =
         , envGlobals = globals
         , envMutable = Set.fromList (concatMap mutableGlobalsOf nodes)
         , envAllocSizes = allocSizes
+        , envFreshAllocs = freshAllocs
+        , envReallocs = reallocs
         , envZeroed = zeroedFunctions allocSizes nodes
         , envZeroConsts = Set.fromList (concatMap zeroConstsOf nodes)
         , envComparators = comparatorsOf env2 nodes
@@ -838,6 +853,106 @@ allocSizesOf (Fix node) = case node of
         TypedefFunction proto           -> declName proto
         FunctionPrototype _ (L _ _ f) _ -> Just f
         _                               -> Nothing
+
+-- | Functions and callback typedefs that reallocate an existing pointer,
+-- mapped to the 0-based parameter index of that pointer argument. Includes
+-- builtins, @GNU_ALLOC_SIZE@ declarations whose name mentions @realloc@,
+-- body-less @GNU_ALLOC_SIZE@ function declarations taking a mutable @void *@
+-- parameter, and transitive wrappers whose body passes a parameter to a known
+-- reallocator (directly or via a function-pointer callback type).
+reallocsOf :: Env -> Map Text [Int] -> [C.Node (Lexeme Text)] -> Map Text Int
+reallocsOf env allocSizes nodes = grow seed
+  where
+    allNodes = concatMap subnodes nodes
+    defined = Set.fromList [ name | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) _) <- allNodes ]
+    seed = Map.unions [builtinReallocs, Map.fromList (concatMap fromAttr allNodes)]
+    fromAttr (Fix (AttrAllocSize _ decl)) = case unFix decl of
+        FunctionDecl _ (Fix (FunctionPrototype _ (L _ _ name) params)) -> classify False name params
+        TypedefFunction (Fix (FunctionPrototype _ (L _ _ name) params)) -> classify True name params
+        _ -> []
+    fromAttr _ = []
+    classify isTypedef name params
+        | Map.member name builtinFreshAllocs = []
+        | Just sizePos <- Map.lookup name allocSizes =
+            let indexed = [ (i, ty) | (i, pr) <- zip [0 ..] params, Fix (VarDecl ty _ _) <- [unwrapParam pr], (i + 1) `notElem` sizePos ]
+                lastOf p = listToMaybe (reverse [ i | (i, ty) <- indexed, p ty ])
+                chosen
+                    | "realloc" `T.isInfixOf` T.toLower name = lastOf isMutablePtr <|> lastOf isAnyPtr
+                    | not isTypedef, Set.notMember name defined = lastOf isMutableVoidPtr
+                    | otherwise = Nothing
+            in [ (name, k) | Just k <- [chosen] ]
+        | otherwise = []
+    isAnyPtr (Fix t) = case t of
+        TyConst x    -> isAnyPtr x
+        TyNonnull x  -> isAnyPtr x
+        TyNullable x -> isAnyPtr x
+        TyOwner x    -> isAnyPtr x
+        TyPointer{}  -> True
+        _            -> False
+    isMutablePtr (Fix t) = case t of
+        TyConst x    -> isMutablePtr x
+        TyNonnull x  -> isMutablePtr x
+        TyNullable x -> isMutablePtr x
+        TyOwner x    -> isMutablePtr x
+        TyPointer x  -> case unFix x of
+            TyConst{} -> False
+            _         -> True
+        _ -> False
+    isMutableVoidPtr (Fix t) = case t of
+        TyConst x    -> isMutableVoidPtr x
+        TyNonnull x  -> isMutableVoidPtr x
+        TyNullable x -> isMutableVoidPtr x
+        TyOwner x    -> isMutableVoidPtr x
+        TyPointer x  -> case unFix x of
+            TyStd (L _ _ "void") -> True
+            TyNonnull y          -> isMutableVoidPtr (Fix (TyPointer y))
+            TyNullable y         -> isMutableVoidPtr (Fix (TyPointer y))
+            _                    -> False
+        _ -> False
+    fnList =
+        [ (name, pNames, typesIn env params body, subnodes body)
+        | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- allNodes
+        , let pNames = map fst (mapMaybe (declType env) params)
+        ]
+    grow cur =
+        let next = Map.union cur $ Map.fromList
+                [ (name, k)
+                | (name, pNames, types, bodyNodes) <- fnList
+                , Map.notMember name cur
+                , Just k <- [forwarded cur pNames types bodyNodes]
+                ]
+        in if next == cur then cur else grow next
+    forwarded cur pNames types bodyNodes = listToMaybe
+        [ k
+        | Fix (FunctionCall callee args) <- bodyNodes
+        , Just g <- [calleeKey types callee]
+        , Just j <- [Map.lookup g cur]
+        , Just arg <- [lookup j (zip [0 ..] args)]
+        , Fix (VarExpr (L _ _ v)) <- [stripped arg]
+        , Just k <- [lookup v (zip pNames [0 ..])]
+        ]
+    calleeKey types callee = case unFix callee of
+        VarExpr (L _ _ g) | Map.notMember g types -> Just g
+        _                                         -> ctName . resolveType env <$> typeOfExpr env types callee
+
+-- | Return 'True' if @e@ calls a fresh allocator ('envFreshAllocs') or calls a
+-- reallocator ('envReallocs') with @nullptr@ as its pointer argument.
+isFreshAlloc :: Env -> C.Node (Lexeme Text) -> Bool
+isFreshAlloc env e = case unFix (stripped e) of
+    FunctionCall (Fix (VarExpr (L _ _ f))) args
+        | Map.member f (envFreshAllocs env) -> True
+        | Just j <- Map.lookup f (envReallocs env)
+        , Just arg <- lookup j (zip [0 ..] args) -> isNullptr (stripped arg)
+    _ -> False
+
+-- | Return 'True' if @e@ calls a reallocator ('envReallocs') whose pointer
+-- argument reads the exact path @p@.
+isReallocOf :: Env -> Path -> C.Node (Lexeme Text) -> Bool
+isReallocOf env p e = case unFix (stripped e) of
+    FunctionCall (Fix (VarExpr (L _ _ f))) args
+        | Just j <- Map.lookup f (envReallocs env)
+        , Just arg <- lookup j (zip [0 ..] args) -> readPathOf (stripped arg) == Just p
+    _ -> False
 
 -- | Extract struct and union definitions as
 -- @(name, (isUnion, fieldTypesAndDims))@.
@@ -1157,7 +1272,26 @@ ownedFieldsOf env nodes =
                     MemberAccess b (L _ _ f)  -> fieldOf b f False
                     ParenExpr y               -> place y
                     _                         -> Nothing
-            in [ k | Fix (AssignExpr lhs op rhs) <- stmts, Just k <- [place lhs], op /= C.AopEq || not (fresh givenOnlyFresh rhs) ]
+                changedVars = Set.fromList $
+                    [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- stmts ]
+                    ++ [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- stmts, o `elem` [C.UopAddress, C.UopIncr, C.UopDecr] ]
+                declCounts = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) _) <- stmts ]
+                initsOf = Map.fromListWith (++) [ (v, [rhs]) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just rhs)) <- stmts ]
+                inPlaceRealloc lhs rhs = case readPathOf (stripped lhs) of
+                    Just p | all (`Set.notMember` changedVars) (pathVars p) ->
+                        isReallocOf env p rhs || case unFix (stripped rhs) of
+                            VarExpr (L _ _ v)
+                                | Set.notMember v changedVars
+                                , Map.lookup v declCounts == Just 1
+                                , Just [ini] <- Map.lookup v initsOf
+                                , isReallocOf env p ini ->
+                                    length [ () | Fix (AssignExpr _ _ r) <- stmts, isVarNode v r ] == 1
+                            _ -> False
+                    _ -> False
+                isVarNode v e = case unFix (stripped e) of
+                    VarExpr (L _ _ w) -> w == v
+                    _                 -> False
+            in [ k | Fix (AssignExpr lhs op rhs) <- stmts, Just k <- [place lhs], op /= C.AopEq || (not (fresh givenOnlyFresh rhs) && not (inPlaceRealloc lhs rhs)) ]
                ++ [ k | Fix (UnaryExpr o x) <- stmts, o `elem` [C.UopAddress, C.UopIncr, C.UopDecr], Just k <- [place x] ]
         FunctionDefn{} -> []
         _ -> concatMap spoilt (toList node)
@@ -1166,12 +1300,12 @@ ownedFieldsOf env nodes =
     fresh vars e@(Fix node)
         | isNullptr e = True
         | otherwise = case node of
-            ParenExpr x -> fresh vars x
-            CastExpr _ x -> fresh vars x
-            FunctionCall (Fix (VarExpr (L _ _ f))) _ -> Map.member f (envAllocSizes env)
-            VarExpr (L _ _ v) -> Set.member v vars
+            ParenExpr x                   -> fresh vars x
+            CastExpr _ x                  -> fresh vars x
+            FunctionCall{}                -> isFreshAlloc env e
+            VarExpr (L _ _ v)             -> Set.member v vars
             LiteralExpr C.Int (L _ _ "0") -> True
-            _ -> False
+            _                             -> False
     -- Find pointer fields initialised positionally with anything besides a new
     -- allocation, @nullptr@ or @0@.
     initialised (Fix node) = case node of
@@ -1526,10 +1660,16 @@ builtinFunctions = Map.fromList
     constCharPtr = Just (Param charPtr Nothing Nothing False)
     size = Just (Param (CType "size_t" 0 []) Nothing Nothing False)
 
+builtinFreshAllocs :: Map Text [Int]
+builtinFreshAllocs = Map.fromList [("malloc", [1]), ("calloc", [1, 2]), ("HeapAlloc", [3])]
+
+builtinReallocs :: Map Text Int
+builtinReallocs = Map.fromList [("realloc", 0), ("reallocarray", 0), ("memory_realloc_cb", 1)]
+
 -- | Map standard and Win32 allocators to 1-based parameter positions that
 -- multiply to the allocated byte size.
 builtinAllocSizes :: Map Text [Int]
-builtinAllocSizes = Map.fromList [("malloc", [1]), ("calloc", [1, 2]), ("realloc", [2]), ("HeapAlloc", [3])]
+builtinAllocSizes = Map.insert "realloc" [2] builtinFreshAllocs
 
 -- | Expand typedefs (up to 10 steps), accumulating pointer depth and array
 -- dimensions.
