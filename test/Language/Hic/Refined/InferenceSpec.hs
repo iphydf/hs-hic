@@ -793,6 +793,7 @@ spec = do
                 , "    p->cb = (callback_cb *)handle_int;"
                 , "    p->userdata = &i;"
                 , "    p->cb(p->userdata);"
+                , "    p->userdata = nullptr;"
                 , "}"
                 ]
 
@@ -806,6 +807,7 @@ spec = do
                 , "    p->cb = (callback_cb *)handle_int;"
                 , "    p->userdata = &f;"
                 , "    p->cb(p->userdata); // Trigger discovery"
+                , "    p->userdata = nullptr;"
                 , "}"
                 ]
                 ["Refined type mismatch detected in fixpoint solver"]
@@ -826,6 +828,8 @@ spec = do
                 , "    b->cb = (callback_cb *)handle_float;"
                 , "    b->userdata = &x;"
                 , "    b->cb(b->userdata);"
+                , "    a->userdata = nullptr;"
+                , "    b->userdata = nullptr;"
                 , "}"
                 ]
 
@@ -847,6 +851,8 @@ spec = do
                 , "    b->cb = (callback_cb *)handle_float;"
                 , "    b->userdata = &x;"
                 , "    call(b);"
+                , "    a->userdata = nullptr;"
+                , "    b->userdata = nullptr;"
                 , "}"
                 ]
 
@@ -864,6 +870,7 @@ spec = do
                 , "    a->cb = (callback_cb *)handle_int;"
                 , "    a->userdata = &x;"
                 , "    call(a);"
+                , "    a->userdata = nullptr;"
                 , "}"
                 ]
                 ["Refined type mismatch detected in fixpoint solver"]
@@ -884,6 +891,8 @@ spec = do
                 , "    y->inner->cb = (callback_cb *)handle_float;"
                 , "    y->inner->userdata = &v;"
                 , "    y->inner->cb(y->inner->userdata);"
+                , "    x->inner->userdata = nullptr;"
+                , "    y->inner->userdata = nullptr;"
                 , "}"
                 ]
 
@@ -901,6 +910,8 @@ spec = do
                 , "    b->cb = (callback_cb *)handle_float;"
                 , "    b->userdata = &x;"
                 , "    a->cb(b->userdata);"
+                , "    a->userdata = nullptr;"
+                , "    b->userdata = nullptr;"
                 , "}"
                 ]
                 ["Refined type mismatch detected in fixpoint solver"]

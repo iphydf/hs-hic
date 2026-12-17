@@ -414,7 +414,7 @@ without separating layer 4.
     then (2) `smClient` callbacks (or document explicitly as a trust boundary).
     High FP risk (`c-toxcore` has 212 `->field()` calls).
 
-- [ ] **`changeWhole` / `zeroed` / `*arr = empty` wipes dangling marks on all
+- [x] **`changeWhole` / `zeroed` / `*arr = empty` wipes dangling marks on all
   array elements (`Lifetimes.hs:1251-1256, 1688-1690, 1807, 1966-1984,
   2037-2048, 3024, 3238-3239`) [CRITICAL]**
   - For a pointer `Elem *arr`, `walkSteps` yields `Place o []` (not
@@ -424,6 +424,11 @@ without separating layer 4.
     `s = []`. Because `[] isPrefixOf [Index "1" False, Field "buf"]` is `True`,
     this erases dangling pointers on sibling elements and `wholeAt:1251-1256`
     bumps every element version.
+  - *Fixed* (Fix #13, `Lifetimes.hs`): restricted `wholeAt` and `changeWhole`
+    with `withinElement` (only matching index-0 suffixes after `stripPrefix`),
+    guarded `zeroed`, `copyWhole`, and `callWith` `suWhole` with `strongPlace`
+    (no index steps), and added `isPointerLike` / `shiftPointer` for `+`/`-`,
+    `++`/`--`, and `+=`/`-=`. Added regression tests in `LifetimesSpec.hs`.
 
 - [ ] **`callWith.answered` suppresses dangling marks across distinct variable
   indices unconditionally (`Lifetimes.hs:2924, 3258-3262, 3291, 3294`)
@@ -444,7 +449,7 @@ without separating layer 4.
     t->chats[i].peers->pending = true;` returns fresh `defaultAt` (zero
     errors). High FP risk if merged naively without tracking distinct indices.
 
-- [ ] **Other `Lifetimes.hs` soundness gaps [HIGH]**
+- [x] **Other `Lifetimes.hs` soundness gaps [HIGH]**
   - `leftoversAt.inside` (`3839`) omits `fMoved` (unlike `heldObjects` at
     `1204-1205`; `candidates` at `3823-3825` does include it), dropping dangling
     pointers inside objects reachable only through retired loop-indexed slots.
@@ -478,6 +483,30 @@ without separating layer 4.
     once fixed.
   - Recursive SCC fixpoint (`4050-4058`) stops after 6 rounds without a
     conservative fallback (and misses indirect recursion via `callsOf:4040`).
+  - *Fixed* (Fix #13, `BufferSize/Env.hs`, `SameObjects.hs`, `Lifetimes.hs`):
+    included `fMoved` in `reachedFrom` and `leftoversAt` (`inside`,
+    `candidates`, `fCopied`); widened `Frees`, `Leaves`, `suSpared`, `suMoves`,
+    `Returns`, `handedOn`, `callWith.known`, and helpers from `Int` to `Root`
+    for globals; returned `Within ty Nothing (Frame "")` instead of `Made` for
+    unknown 0-pointer-arg calls (with `isPointerLike`); added `initPlace` and
+    `derefPlaces` plus `Platform.copiesBytes` struct-copy propagation in
+    `callWith`; flagged escaping `Frame v` stack locals in `leftoversAt` via
+    `escapeStarts` (and decayed 1D array parameters per C11 6.7.6.3p7 in
+    `functionsIn` so `shared_key_cache_new`'s `self_secret_key` parameter is
+    not treated as stack-local storage); added `Env.addressedRoot` and
+    `Env.escapedVars` for `Lifetimes` and `SameObjects`; used `structsWithin`
+    and excluded `stInitialised` in `onceFields`/`plainLinks`/`selfFields`/
+    `insideFields`, added `VarDeclStmt` value copies to `SameObjects.stCopied`,
+    and hardened `freshOnce` against self-cycles, duplicate declarations, and
+    loop-reused allocations; added `widenSummary` fallback when the 6-round SCC
+    cap does not converge. Added 13 regression tests in `LifetimesSpec.hs`,
+    un-neutered the 5 way-splitting tests, and cleared escaping `&local`
+    `userdata` fields in 7 `InferenceSpec.hs` tests. `bazel test
+    //hs-hic:testsuite` passes (`2408 examples, 0 failures, 15 pending` in
+    `30.0s`, 0 new warnings); `-c opt` `c-toxcore` (`93.52s` CPU / `93.46s`
+    elapsed, `128.92 GB` heap, `564.2 MB` max residency) has 0 errors in
+    `toxcore` + `toxav` and 0 non-timing diff vs Fix #12 (`222` in
+    `third_party/cmp`).
 
 - [x] **`Effects.hs` bugs [CRITICAL/HIGH]**
   - `mayChange _ Anything [LOwn "arr"]` returns `False` at line 205.
@@ -1039,12 +1068,17 @@ None of these are called under `--solver refined`. Note on reachability:
 
 ## 5.2 Test Suite & Structural Hygiene (Code + Tests)
 
-- [ ] **Fix 5 neutered regression tests in `LifetimesSpec.hs`
+- [x] **Fix 5 neutered regression tests in `LifetimesSpec.hs`
   (`LifetimesSpec.hs:1286-1454, 2086-2204`)**
   - The 4 positive way-splitting tests and the negative control (`2153-2204`)
     all expect the exact same output (`["on list watch", "ev_del#2 watch"]`)
     because `ev_del` lacks `assert(!watch->deleted)` and `callWith.listed`
     (`Lifetimes.hs:3297-3305`) masks way-splitting.
+  - *Fixed* (Fix #13): simplified `Watch` to `{ int fd; }` and `ev_del`'s
+    running branch to `ev->deleted = watch; return;` so the 4 positive tests
+    report `["ev_del#2 watch"]` and the negative control reports
+    `["ev_del#2 watch", "left loop s->ev->deleted"]`, distinguishing the
+    `ev->running` way-split without the `flagged` list mask.
 - [ ] **Fill major unit-test coverage gaps**
   - Add dedicated specs for `Desugar`, `Counted`, `Owners`, `Linked`, and
     `BufferSize/{Facts,Integers,Escape,Held,Callbacks,Env}`.
@@ -1124,11 +1158,7 @@ false-positive risk, and reachability (Fixes #1-#9 are already ticked above):
 3. **Split `realloc` from fresh allocators (`envFreshAllocs` / `envReallocs` /
    `envAllocSizes`):** *(done)*
 4. **Low-risk `Lifetimes.hs` fixes + 5 neutered `LifetimesSpec.hs` tests:**
-   un-neuter the 5 tests, then fix `changeWhole`/`zeroed`/`*arr = empty`/
-   `suWhole`/`arr + k`, `leftoversAt.inside` `fMoved`, escaping `Frame v` on
-   exit, globals in summaries + 0-ptr-arg `Made`, `cxEscaped` (plus sibling
-   helpers), `freshOnce` + `Env.structsAround`, 6-round SCC cap, and the 5
-   dropped tracking constructs.
+   *(done)*
 5. **Localized fixes in `Callbacks`, `Held`, `Escape`, `Nullability`,
    `BufferSize`, and `Env`:** `Callbacks.assignedIn` `nub` + `VarDeclStmt`/
    `UopAddress`, `unsafe` whole-struct `AssignExpr`, `growing` `maybe True` +

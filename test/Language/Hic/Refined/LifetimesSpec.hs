@@ -1284,14 +1284,14 @@ spec = describe "Lifetimes" $ do
             ] `shouldReport` ["left f b->data"]
 
         it "keeps the ways of a callee apart while the comparison they took holds" $
-            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            [ "typedef struct Watch { int fd; } Watch;"
             , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
             , "typedef struct Conn { Watch *_Nullable watch; int status; } Conn;"
             , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
             , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
             , "{"
             , "    if (watch == nullptr) { return; }"
-            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    if (ev->running) { ev->deleted = watch; return; }"
             , "    free(watch);"
             , "}"
             , "static void kill_con(Server *_Nonnull s, Conn *_Nonnull con)"
@@ -1333,17 +1333,17 @@ spec = describe "Lifetimes" $ do
             , "        if (s->conns != nullptr && s->conns[i].status != 0) { kill_accepted(s, i); }"
             , "    }"
             , "}"
-            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+            ] `shouldReport` ["ev_del#2 watch"]
 
         it "keeps a number apart from a store into an array of the function's own" $
-            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            [ "typedef struct Watch { int fd; } Watch;"
             , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
             , "typedef struct Conn { Watch *_Nullable watch; int status; } Conn;"
             , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
             , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
             , "{"
             , "    if (watch == nullptr) { return; }"
-            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    if (ev->running) { ev->deleted = watch; return; }"
             , "    free(watch);"
             , "}"
             , "static void kill_con(Server *_Nonnull s, Conn *_Nonnull con)"
@@ -1387,17 +1387,17 @@ spec = describe "Lifetimes" $ do
             , "        if (s->conns != nullptr && s->conns[i].status != 0) { kill_accepted(s, i); }"
             , "    }"
             , "}"
-            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+            ] `shouldReport` ["ev_del#2 watch"]
 
         it "takes the field each connection keeps of its server's to be the server's" $
-            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            [ "typedef struct Watch { int fd; } Watch;"
             , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
             , "typedef struct Conn { Ev *_Nullable ev; Watch *_Nullable watch; int status; } Conn;"
             , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
             , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
             , "{"
             , "    if (watch == nullptr) { return; }"
-            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    if (ev->running) { ev->deleted = watch; return; }"
             , "    free(watch);"
             , "}"
             , "Server *_Nullable new_server(Ev *_Nonnull ev)"
@@ -1451,7 +1451,7 @@ spec = describe "Lifetimes" $ do
             , "        if (s->conns != nullptr && s->conns[i].status != 0) { kill_accepted(s, i); }"
             , "    }"
             , "}"
-            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+            ] `shouldReport` ["ev_del#2 watch"]
 
         it "reports a pointer read through one path where the object is freed through another path to it" $
             [ "typedef struct DHT { int *_Nullable friends; uint32_t num; } DHT;"
@@ -2084,14 +2084,14 @@ spec = describe "Lifetimes" $ do
             ] `shouldReport` []
 
         it "takes a variable declared in a loop to be the element it's given, while the index stays" $
-            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            [ "typedef struct Watch { int fd; } Watch;"
             , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
             , "typedef struct Conn { Ev *_Nullable ev; Watch *_Nullable watch; int status; } Conn;"
             , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
             , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
             , "{"
             , "    if (watch == nullptr) { return; }"
-            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    if (ev->running) { ev->deleted = watch; return; }"
             , "    free(watch);"
             , "}"
             , "Server *_Nullable new_server(Ev *_Nonnull ev)"
@@ -2148,17 +2148,17 @@ spec = describe "Lifetimes" $ do
             , "        if (s->conns != nullptr && s->conns[i].status != 0) { kill_accepted(s, i); }"
             , "    }"
             , "}"
-            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+            ] `shouldReport` ["ev_del#2 watch"]
 
         it "joins the ways of a callee again once the number they compared changes" $
-            [ "typedef struct Watch { struct Watch *_Nullable next_deleted; bool deleted; } Watch;"
+            [ "typedef struct Watch { int fd; } Watch;"
             , "typedef struct Ev { Watch *_Nullable deleted; bool running; } Ev;"
             , "typedef struct Conn { Watch *_Nullable watch; int status; } Conn;"
             , "typedef struct Server { Ev *_Nonnull ev; Conn *_Nullable conns; uint32_t count; uint32_t num; } Server;"
             , "void ev_del(Ev *_Nonnull ev, Watch *_Nullable watch)"
             , "{"
             , "    if (watch == nullptr) { return; }"
-            , "    if (ev->running) { watch->deleted = true; watch->next_deleted = ev->deleted; ev->deleted = watch; return; }"
+            , "    if (ev->running) { ev->deleted = watch; return; }"
             , "    free(watch);"
             , "}"
             , "static void kill_con(Server *_Nonnull s, Conn *_Nonnull con)"
@@ -2201,7 +2201,7 @@ spec = describe "Lifetimes" $ do
             , "        s->ev->running = !s->ev->running;"
             , "    }"
             , "}"
-            ] `shouldReport` ["on list watch", "ev_del#2 watch"]
+            ] `shouldReport` ["ev_del#2 watch", "left loop s->ev->deleted"]
 
         it "takes the ways a call returns a value on where a variable keeping the result is tested" $
             [ "typedef struct Box { int *_Nullable data; bool full; } Box;"
@@ -2260,10 +2260,10 @@ spec = describe "Lifetimes" $ do
             , "typedef struct Conns { Client *_Nullable connection; } Conns;"
             , "typedef struct Chat { Conns *_Nullable tcp_conn; int flag_exit; } Chat;"
             , "typedef struct Session { Chat *_Nonnull chats; uint32_t num_chats; } Session;"
-            , "Chat *_Nonnull make_chats(void);"
             , "static void do_conns(Chat *_Nonnull chat) { Client *cl = (Client *)peek(chat); if (cl != nullptr) { cl->x = 1; } }"
             , "void do_gc(Session *_Nonnull c) {"
-            , "    Chat *chats = make_chats();"
+            , "    Chat *chats = (Chat *)calloc(c->num_chats, sizeof(Chat));"
+            , "    if (chats == nullptr) { return; }"
             , "    for (uint32_t i = 0; i < c->num_chats; ++i) {"
             , "        Chat *chat = &chats[i];"
             , "        do_conns(chat);"
@@ -2783,7 +2783,16 @@ spec = describe "Lifetimes" $ do
             queueProg queueSend queueAdd
                 [ "typedef struct Wrap { Node nodes[2]; } Wrap;"
                 , "void copy_wrap(Wrap *_Nonnull a, const Wrap *_Nonnull b) { *a = *b; }"
-                ] `shouldReport` queueBroken
+                ] `shouldReport`
+                    [ "deref p", "deref p", "free#1 pp", "store c->first p"
+                    , "left send (*c->first->next)->next"
+                    , "left handle sv->cons[i].first"
+                    , "left handle sv->cons[i].first->next"
+                    , "left handle sv->cons[i].last->next"
+                    , "left handle sv->cons[i].first->next->next"
+                    , "left handle (*sv->cons)->next"
+                    , "left handle (*sv->cons[i].first)->next"
+                    ]
 
         it "rejects a queue with a non-zero initialiser list containing a call" $
             queueProg queueSend queueAdd
@@ -2883,3 +2892,81 @@ spec = describe "Lifetimes" $ do
                 "void ev_sweep(Ev *_Nonnull ev) { ev->running = false; while (ev->deleted != nullptr) { Ev_Watch *next = ev->deleted->next_deleted; free(ev->deleted); ev->deleted = next; } }"
                 [ "void bad(Ev_Watch *_Nonnull old) { Ev_Watch *w = (Ev_Watch *)realloc(old, sizeof(Ev_Watch)); if (w != nullptr) { free(w); } }" ]
                 `shouldReport` ["on list old", "on list w"]
+
+    describe "Step 4 soundness regressions" $ do
+        it "does not wipe dangling sibling elements on memset(arr, 0, sizeof(Elem))" $
+            [ "typedef struct Elem { int *_Nullable buf; } Elem;"
+            , "void bad(Elem *_Nonnull arr) { if (arr[1].buf != nullptr) { free(arr[1].buf); } memset(arr, 0, sizeof(Elem)); }"
+            ] `shouldReport` ["left bad arr[1].buf"]
+
+        it "does not wipe dangling elements on memset(arr + k, 0, sizeof(Elem))" $
+            [ "typedef struct Elem { int *_Nullable buf; } Elem;"
+            , "void bad(Elem *_Nonnull arr, size_t k) { if (arr[0].buf != nullptr) { free(arr[0].buf); } memset(arr + k, 0, sizeof(Elem)); }"
+            ] `shouldReport` ["left bad arr[0].buf"]
+
+        it "does not wipe dangling sibling elements on *arr = empty" $
+            [ "typedef struct Elem { int *_Nullable buf; } Elem;"
+            , "static const Elem empty = {nullptr};"
+            , "void bad(Elem *_Nonnull arr) { if (arr[1].buf != nullptr) { free(arr[1].buf); } *arr = empty; }"
+            ] `shouldReport` ["left bad arr[1].buf"]
+
+        it "does not wipe dangling sibling elements via callee suWhole" $
+            [ "typedef struct Elem { int *_Nullable buf; } Elem;"
+            , "static void clear_elem(Elem *_Nonnull e) { memset(e, 0, sizeof(Elem)); }"
+            , "void bad(Elem *_Nonnull arr) { if (arr[1].buf != nullptr) { free(arr[1].buf); } clear_elem(arr); }"
+            ] `shouldReport` ["left bad arr[1].buf"]
+
+        it "still clears element 0 on memset(arr, 0, sizeof(Elem))" $
+            [ "typedef struct Elem { int *_Nullable buf; } Elem;"
+            , "void ok(Elem *_Nonnull arr) { if (arr[0].buf != nullptr) { free(arr[0].buf); } memset(arr, 0, sizeof(Elem)); }"
+            ] `shouldReport` []
+
+        it "reports escaping pointers to stack locals" $
+            [ "int *_Nonnull ret_local(void) { int x = 1; return &x; }"
+            , "void out_local(int *_Nullable *_Nonnull out) { int x = 1; *out = &x; }"
+            , "static int *_Nullable g_ptr = nullptr;"
+            , "void glob_local(void) { int x = 1; g_ptr = &x; }"
+            , "static const int g_const = 1;"
+            , "const int *_Nonnull ok_glob(void) { return &g_const; }"
+            , "void ok_rebind(int *_Nullable p) { int x = 1; p = &x; }"
+            , "typedef struct KeyBox { const uint8_t *_Nullable k; } KeyBox;"
+            , "void ok_arr_param(KeyBox *_Nonnull b, const uint8_t a[4]) { b->k = a; }"
+            , "uint8_t *_Nonnull bad_arr_local(void) { uint8_t a[4] = {0}; return a; }"
+            , "const uint8_t *_Nullable *_Nonnull bad_arr_param_addr(const uint8_t a[4]) { return &a; }"
+            ] `shouldReport` ["left ret_local &x", "left out_local &x", "left glob_local &x", "left bad_arr_local &a", "left bad_arr_param_addr &a"]
+
+        it "propagates global frees through function summaries" $
+            [ "static int *_Nullable g_val = nullptr;"
+            , "static void drop_g(void) { free(g_val); g_val = nullptr; }"
+            , "int bad_g(void) { int *p = g_val; if (p == nullptr) { return 0; } drop_g(); return *p; }"
+            ] `shouldReport` ["deref p"]
+
+        it "does not treat an unknown 0-arg call as returning disjoint fresh memory" $
+            [ "int *_Nonnull ext_get(void);"
+            , "int bad_ext(void) { int *a = ext_get(); int *b = ext_get(); free(a); return *b; }"
+            ] `shouldReport` ["deref b"]
+
+        it "tracks dangling pointers stored through a 1-element compound literal" $
+            [ "typedef struct Item { int *_Nullable p; } Item;"
+            , "void bad(Item *_Nonnull out, int *_Nonnull d) { *out = (Item){ d }; free(d); }"
+            ] `shouldReport` ["left bad out->p"]
+
+        it "tracks dangling pointers stored through a nested initialiser list" $
+            [ "typedef struct Inner { int *_Nullable p; } Inner;"
+            , "typedef struct Outer { Inner inner; } Outer;"
+            , "int bad(int *_Nonnull d) { Outer o = { { d } }; free(d); return o.inner.p != nullptr ? *o.inner.p : 0; }"
+            ] `shouldReport` ["deref o.inner.p"]
+
+        it "tracks dangling pointers stored through a local pointer array" $
+            [ "int bad(int *_Nonnull d) { int *arr[1] = { d }; free(d); return *arr[0]; }"
+            ] `shouldReport` ["deref arr[0]"]
+
+        it "tracks dangling pointers copied via memcpy of structs" $
+            [ "typedef struct Item { int *_Nullable p; } Item;"
+            , "int bad(int *_Nonnull d) { Item a = { d }; Item b = { nullptr }; memcpy(&b, &a, sizeof(Item)); free(d); return b.p != nullptr ? *b.p : 0; }"
+            ] `shouldReport` ["deref b.p"]
+
+        it "tracks dangling pointers stored via unparseable struct LHS" $
+            [ "typedef struct Item { int *_Nullable p; } Item;"
+            , "void bad(Item *_Nonnull arr, int *_Nonnull d) { Item src = { d }; *(arr + 1) = src; free(d); }"
+            ] `shouldReport` ["left bad arr[1].p"]

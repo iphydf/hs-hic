@@ -64,6 +64,8 @@ module Language.Hic.Refined.BufferSize.Env
     , stripped
     , isFreshAlloc
     , isReallocOf
+    , addressedRoot
+    , escapedVars
     ) where
 
 import           Control.Applicative                      ((<|>))
@@ -1819,3 +1821,35 @@ stripped e@(Fix node) = case node of
     ParenExpr x  -> stripped x
     CastExpr _ x -> stripped x
     _            -> e
+
+-- | Root variable whose own storage is referenced by the operand of @&@
+-- (unwrapping parentheses, direct member accesses, and indexing into non-pointer
+-- arrays). Returns 'Nothing' when traversing a pointer dereference (@->@ or
+-- @*@) or indexing through a pointer variable.
+addressedRoot :: (Text -> Bool) -> C.Node (Lexeme Text) -> Maybe Text
+addressedRoot isPtr (Fix node) = case node of
+    VarExpr (L _ _ v) -> Just v
+    ParenExpr x       -> addressedRoot isPtr x
+    MemberAccess x _  -> addressedRoot isPtr x
+    ArrayAccess x _   -> addressedRoot isPtr x >>= \v -> if isPtr v then Nothing else Just v
+    _                 -> Nothing
+
+-- | Collect variables whose address escapes inside @body@ via @&v@, @&(v)@,
+-- @&s.f@, @&arr[i]@ (for non-pointer @arr@), or array-to-pointer decay
+-- (excluding direct array indexing and @sizeof@).
+escapedVars :: Env -> Map Text CType -> C.Node (Lexeme Text) -> Set.Set Text
+escapedVars env types = go
+  where
+    isArr v = maybe False (not . null . ctDims . resolveType env) (Map.lookup v types)
+    isPtr v = maybe False (\t -> let t' = resolveType env t in ctPointers t' > 0 && null (ctDims t')) (Map.lookup v types)
+    isArrExpr e = maybe False (not . null . ctDims . resolveType env) (typeOfExpr env types e)
+    go e@(Fix node) = case node of
+        UnaryExpr C.UopAddress x -> maybe Set.empty Set.singleton (addressedRoot isPtr x) <> go x
+        VarExpr (L _ _ v) | isArr v -> Set.singleton v
+        ArrayAccess (Fix (VarExpr (L _ _ v))) i | isArr v -> go i
+        ArrayAccess b i | isArrExpr b -> maybe (go b) (const Set.empty) (addressedRoot isPtr b) <> go i
+        MemberAccess x _
+            | isArrExpr e -> maybe (go x) Set.singleton (addressedRoot isPtr x)
+            | otherwise   -> maybe (go x) (const Set.empty) (addressedRoot isPtr x)
+        SizeofExpr{} -> Set.empty
+        _ -> foldMap go node

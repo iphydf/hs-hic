@@ -53,6 +53,7 @@ import           Language.Hic.Core.CFG                   (CFG, CFGNode (..),
                                                           buildCFG)
 import           Language.Hic.Refined.BufferSize.Env     (CType (..), Env (..),
                                                           ParamPlace (..),
+                                                          addressedRoot,
                                                           declType, isConstType,
                                                           isFreshAlloc,
                                                           isNullptr,
@@ -137,15 +138,22 @@ functions env nodes =
         , fnParams = map fst (mapMaybe (declType env) params)
         , fnTypes = typesIn env params body
         , fnBody = body
-        , fnChanged = changedIn body
+        , fnChanged = changedInWith env (typesIn env params body) body
         }
     | Fix (FunctionDefn scope (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- concatMap subnodes nodes
     ]
 
 changedIn :: Node -> Set Text
-changedIn body = Set.fromList $
-    [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- subnodes body ]
-    ++ [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- subnodes body, o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] ]
+changedIn = changedInWith' (const True)
+
+changedInWith :: Env -> Map Text CType -> Node -> Set Text
+changedInWith env types = changedInWith' (\v -> maybe True (\t -> let t' = resolveType env t in ctPointers t' > 0 && null (ctDims t')) (Map.lookup v types))
+
+changedInWith' :: (Text -> Bool) -> Node -> Set Text
+changedInWith' isPtr body = Set.fromList $
+    [ v | Fix (AssignExpr lhs _ _) <- subnodes body, Fix (VarExpr (L _ _ v)) <- [stripped lhs] ]
+    ++ [ v | Fix (UnaryExpr o x) <- subnodes body, o `elem` [C.UopIncr, C.UopDecr], Fix (VarExpr (L _ _ v)) <- [stripped x] ]
+    ++ [ v | Fix (UnaryExpr C.UopAddress x) <- subnodes body, Just v <- [addressedRoot isPtr x] ]
 
 -- | Count the declarations of @v@ in @body@, in any block.
 declCount :: Node -> Text -> Int
@@ -395,6 +403,13 @@ storesOf env fns nodes = Stores
             [ st | (st, ss) <- Map.toList whole, or [ not (zeroIn zeroGlobals rhs) | (_, _, rhs) <- ss ] ]
             ++ [ st
                | fn <- fns
+               , Fix (VarDeclStmt (Fix (VarDecl ty _ [])) (Just rhs)) <- subnodes (fnBody fn)
+               , case unFix (stripped rhs) of { InitialiserList{} -> False; CompoundLiteral{} -> False; _ -> True }
+               , not (zeroIn zeroGlobals rhs)
+               , Just st <- [structName env (typeOfDecl ty)]
+               ]
+            ++ [ st
+               | fn <- fns
                , Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) <- subnodes (fnBody fn)
                , Just (to, _) <- [Platform.copiesBytes f]
                , Just arg <- [lookup to (zip [0 ..] args)]
@@ -434,7 +449,9 @@ storesOf env fns nodes = Stores
         , not (null values)
         , all allocated values
         ]
-    addressedIn fn = Set.fromList [ w | Fix (UnaryExpr C.UopAddress (Fix (VarExpr (L _ _ w)))) <- subnodes (fnBody fn) ]
+    addressedIn fn = Set.fromList [ w | Fix (UnaryExpr C.UopAddress x) <- subnodes (fnBody fn), Just w <- [addressedRoot isPtr x] ]
+      where
+        isPtr v = maybe True (\t -> let t' = resolveType env t in ctPointers t' > 0 && null (ctDims t')) (Map.lookup v (fnTypes fn))
     allocated e = isFreshAlloc env e || isNullptr (stripped e)
     initScan ns = concat
         [ case node of
