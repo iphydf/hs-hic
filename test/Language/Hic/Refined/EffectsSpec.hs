@@ -333,3 +333,90 @@ spec = describe "Effects" $ do
                 sm = summarise env Nothing (returnedPlaces nodes) [("", nodes)]
             targetsOf sm "outer_cb" `shouldBe` ["real_outer"]
             targetsOf sm "inner_cb" `shouldBe` ["shared_name"]
+
+        it "ignores constructor writes through a private fresh-only pointer field in a fresh struct" $ do
+            let check files = do
+                    parsed <- C.toList <$> mustParseFiles files
+                    let nodes = concatMap snd parsed
+                        env = collectEnv nodes
+                        out = Just (Set.fromList ["make_outer", "invoke_user"])
+                        sm = summarise env out (returnedPlaces nodes) parsed
+                        types = case [ typesIn env ps body | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ "invoke_user") ps)) body) <- concatMap subnodes nodes ] of
+                            t : _ -> t
+                            []    -> error "missing invoke_user"
+                        call = case [ (g, args) | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ "invoke_user") _)) body) <- concatMap subnodes nodes, Fix (FunctionCall g args) <- subnodes body ] of
+                            c : _ -> c
+                            []    -> error "missing call in invoke_user"
+                    return (mayChange sm (uncurry (callEffects sm types (const False) (const Nothing)) call) [LField "Inner" "x" ("int", 0)])
+                baseCode =
+                    [ "#include \"pub.h\""
+                    , "#include \"priv.h\""
+                    , "static Inner *new_inner(void) {"
+                    , "    Inner *in = (Inner *)calloc(1, sizeof(Inner));"
+                    , "    if (in == nullptr) { return nullptr; }"
+                    , "    return in;"
+                    , "}"
+                    , "Outer *make_outer(void) {"
+                    , "    Outer *o = (Outer *)calloc(1, sizeof(Outer));"
+                    , "    if (o == nullptr) { return nullptr; }"
+                    , "    Inner *tmp = new_inner();"
+                    , "    if (tmp == nullptr) { free(o); return nullptr; }"
+                    , "    o->m = tmp;"
+                    , "    o->m->x = 42;"
+                    , "    return o;"
+                    , "}"
+                    , "void invoke_user(user_cb *cb) { cb(); }"
+                    ]
+                privH =
+                    [ "typedef struct Inner { int x; } Inner;"
+                    , "struct Outer { Inner *m; };"
+                    ]
+                pubH =
+                    [ "typedef struct Outer Outer;"
+                    , "typedef void user_cb(void);"
+                    , "Outer *make_outer(void);"
+                    , "void invoke_user(user_cb *cb);"
+                    ]
+                pubExposedH =
+                    [ "typedef struct Inner { int x; } Inner;"
+                    , "typedef struct Outer { Inner *m; } Outer;"
+                    , "typedef void user_cb(void);"
+                    , "Outer *make_outer(void);"
+                    , "void invoke_user(user_cb *cb);"
+                    ]
+            check [("pub.h", pubH), ("priv.h", privH), ("code.c", baseCode)] `shouldReturn` False
+            check [("pub.h", pubH), ("priv.h", privH), ("code.c", baseCode ++ ["void alias_outer(Outer *o, Inner *existing) { o->m = existing; }"])] `shouldReturn` True
+            check [("pub.h", pubExposedH), ("code.c", filter (/= "#include \"priv.h\"") baseCode)] `shouldReturn` True
+
+        it "spares opaque struct pointers passed to client callbacks in callEffects" $ do
+            let check files = do
+                    parsed <- C.toList <$> mustParseFiles files
+                    let nodes = concatMap snd parsed
+                        env = collectEnv nodes
+                        out = Just (Set.fromList ["run_opaque"])
+                        sm = summarise env out (returnedPlaces nodes) parsed
+                        types = case [ typesIn env ps body | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ "run_opaque") ps)) body) <- concatMap subnodes nodes ] of
+                            t : _ -> t
+                            []    -> error "missing run_opaque"
+                        call = case [ (g, args) | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ "run_opaque") _)) body) <- concatMap subnodes nodes, Fix (FunctionCall g args) <- subnodes body ] of
+                            c : _ -> c
+                            []    -> error "missing call in run_opaque"
+                    return (mayChange sm (uncurry (callEffects sm types (const False) (const Nothing)) call) [LObject ("Opaque", 0)])
+                pubH =
+                    [ "typedef struct Opaque Opaque;"
+                    , "typedef void opaque_cb(Opaque *o);"
+                    , "void run_opaque(Opaque *o, opaque_cb *cb);"
+                    ]
+                pubExposedH =
+                    [ "typedef struct Opaque { int x; } Opaque;"
+                    , "typedef void opaque_cb(Opaque *o);"
+                    , "void run_opaque(Opaque *o, opaque_cb *cb);"
+                    ]
+                privH = ["struct Opaque { int x; };"]
+                code =
+                    [ "#include \"pub.h\""
+                    , "#include \"priv.h\""
+                    , "void run_opaque(Opaque *o, opaque_cb *cb) { cb(o); }"
+                    ]
+            check [("pub.h", pubH), ("priv.h", privH), ("code.c", code)] `shouldReturn` False
+            check [("pub.h", pubExposedH), ("code.c", filter (/= "#include \"priv.h\"") code)] `shouldReturn` True

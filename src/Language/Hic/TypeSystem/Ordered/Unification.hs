@@ -301,9 +301,9 @@ subtypeImpl qstate actual expected reason ml ctx = do
 
         (Qualified qs a, e) -> do
             -- Allow nullable actual when:
-            -- (1) The expected type is an Array — nullable pointers can be
+            -- (1) The expected type is an Array: nullable pointers can be
             --     indexed (programmer is responsible for null-checking).
-            -- (2) The constraint comes from a cast — explicit casts should be
+            -- (2) The constraint comes from a cast: explicit casts should be
             --     able to strip nullable (e.g. casting a deVoidified void*
             --     _Nullable return value to a concrete pointer type).
             let isArr = case e of { Array _ _ -> True; _ -> False }

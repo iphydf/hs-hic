@@ -68,9 +68,10 @@ import           Language.Hic.Refined.BufferSize.Env     (CType (..), Env (..),
                                                           Param (..),
                                                           ParamPlace,
                                                           Signature (..),
-                                                          declType,
+                                                          declType, isNullptr,
                                                           isPointerType,
                                                           resolveType, stripped,
+                                                          structsAround,
                                                           subnodes, typeOfDecl,
                                                           typeOfExpr, typesIn,
                                                           unaryFields)
@@ -583,13 +584,21 @@ summarise env outside returned files =
             { smFunctions = smFunctions start <> Map.fromList [ (ownedName (fnName fn) o ks, mempty) | (fn, o, ks) <- owned ]
             , smCopied = Set.fromList [ fnName fn | (fn, _, _) <- owned ]
             }
-        prepared = [ (fn, prepare withCopies Nothing fn) | fn <- fns ]
-            ++ [ (fn { fnName = ownedName (fnName fn) o ks }, prepare withCopies (Just (o, ks)) fn) | (fn, o, ks) <- owned ]
-        stored = go (64 :: Int) prepared withCopies
+        freshFns = freshFunctions env fns
         preparedBytes = [ (fnName fn, prepareBytes start fn) | fn <- fns ]
-        (bytes, writtenSlots) = bytesRound (64 :: Int) preparedBytes stored
-        withBytes = stored { smBytes = bytes, smWrittenSlots = writtenSlots }
-    in withBytes { smRaw = rawTypes withBytes fns }
+        runWith rawSet =
+            let sole = soleFreshFields env withCopies nodes fns freshFns rawSet
+                prepared = [ (fn, prepare withCopies freshFns sole Nothing fn) | fn <- fns ]
+                    ++ [ (fn { fnName = ownedName (fnName fn) o ks }, prepare withCopies freshFns sole (Just (o, ks)) fn) | (fn, o, ks) <- owned ]
+                stored = go (64 :: Int) prepared withCopies
+                (bytes, writtenSlots) = bytesRound (64 :: Int) preparedBytes stored
+                withBytes = stored { smBytes = bytes, smWrittenSlots = writtenSlots }
+                raw = rawTypes withBytes fns
+                rawNames = Set.fromList [ s | (s, 0) <- Set.toList raw ]
+            in if Set.disjoint (Set.map fst sole) rawNames
+                then withBytes { smRaw = raw }
+                else runWith (rawSet <> rawNames)
+    in runWith Set.empty
   where
     -- Iterate byte-write parameter and void*-slot summaries to a fixpoint;
     -- any non-converging function conservatively writes through all its
@@ -630,8 +639,8 @@ summarise env outside returned files =
 -- | Collect a function's direct write effects and lazy call-effect thunks
 -- evaluated against updated 'Summaries' on each fixpoint round. Macro calls
 -- are expanded in place.
-prepare :: Summaries -> Maybe (Field, Set Int) -> Function -> (Effects, [Summaries -> Effects])
-prepare sm given fn = foldMap here (subnodes (fnBody fn))
+prepare :: Summaries -> Set Text -> Set Field -> Maybe (Field, Set Int) -> Function -> (Effects, [Summaries -> Effects])
+prepare sm freshFns soleFresh given fn = foldMap here (subnodes (fnBody fn))
   where
     env = smEnv sm
     types = fnTypes fn
@@ -646,28 +655,22 @@ prepare sm given fn = foldMap here (subnodes (fnBody fn))
     store lhs
         | intoNew lhs = mempty
         | otherwise = foldMap (single sm) (storeLocs env types (isGlobal env types) param lhs)
-    -- Stores into fields of freshly allocated zeroed objects cannot affect
+    -- Stores into fields of freshly allocated objects (or through private
+    -- fresh-only pointer fields of freshly allocated objects) cannot affect
     -- pre-existing caller memory.
     intoNew (Fix e) = case e of
         ParenExpr x                               -> intoNew x
         MemberAccess x _                          -> intoNew x
         PointerAccess (Fix (VarExpr (L _ _ v))) _ -> Set.member v new
+        PointerAccess (Fix (PointerAccess (Fix (VarExpr (L _ _ v))) (L _ _ fld))) _ ->
+            Set.member v new && maybe False (\st -> Set.member (st, fld) soleFresh) (structOfVar v)
         _                                         -> False
+    structOfVar v = case resolveType env <$> Map.lookup v types of
+        Just t | ctPointers t == 1, null (ctDims t) -> Just (ctName t)
+        _                                           -> Nothing
     localDecls = Same.declCounts (fnBody fn)
     changed = Same.changedIn (fnBody fn)
-    paramNames = Set.fromList (fnParams fn)
-    -- Find locals declared once from a zeroing allocator that shadow nothing
-    -- and are never reassigned or address-taken.
-    new = Set.fromList
-        [ v
-        | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just rhs)) <- subnodes (fnBody fn)
-        , Map.lookup v localDecls == Just 1
-        , Set.notMember v paramNames
-        , Map.notMember v (envGlobals env)
-        , Fix (FunctionCall (Fix (VarExpr (L _ _ g))) _) <- [stripped rhs]
-        , Set.member g (envZeroed env)
-        ]
-        `Set.difference` changed
+    new = freshLocals env freshFns fn
     -- Pointer parameters never shadowed, reassigned, or address-taken in the
     -- function.
     unchanged = Set.fromList [ v | v <- fnParams fn, maybe False isPointerType (resolveType env <$> Map.lookup v types) ]
@@ -676,6 +679,112 @@ prepare sm given fn = foldMap here (subnodes (fnBody fn))
     param v
         | Set.member v unchanged = elemIndex v (fnParams fn)
         | otherwise = Nothing
+
+-- | Find locals declared once from a call in @freshFns@ that shadow nothing
+-- and are never reassigned or address-taken.
+freshLocals :: Env -> Set Text -> Function -> Set Text
+freshLocals env freshFns fn = Set.fromList
+    [ v
+    | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just rhs)) <- subnodes (fnBody fn)
+    , Map.lookup v localDecls == Just 1
+    , Set.notMember v paramNames
+    , Map.notMember v (envGlobals env)
+    , Fix (FunctionCall (Fix (VarExpr (L _ _ g))) _) <- [stripped rhs]
+    , Map.notMember g (fnTypes fn)
+    , Set.member g freshFns
+    ]
+    `Set.difference` Same.changedIn (fnBody fn)
+  where
+    localDecls = Same.declCounts (fnBody fn)
+    paramNames = Set.fromList (fnParams fn)
+
+-- | Functions that return either @nullptr@ or freshly allocated memory, seeded
+-- from 'envFreshAllocs' and closed over pointer-returning constructors whose
+-- returns are all @nullptr@, fresh calls, or 'freshLocals'.
+freshFunctions :: Env -> [Function] -> Set Text
+freshFunctions env fns = grow (Map.keysSet (envFreshAllocs env))
+  where
+    byName = Map.fromListWith (++) [ (fnName fn, [fn]) | fn <- fns ]
+    grow cur =
+        let next = cur <> Map.keysSet (Map.filterWithKey (allFresh cur) byName)
+        in if next == cur then cur else grow next
+    allFresh cur name defs =
+        Set.notMember name cur
+        && maybe False (isPointerType . resolveType env . sigReturn) (Map.lookup name (envFunctions env))
+        && all (returnsFresh cur) defs
+    returnsFresh cur fn =
+        let rets = [ m | Fix (Return m) <- subnodes (fnBody fn) ]
+            locals = freshLocals env cur fn
+            ok = \case
+                Nothing -> False
+                Just e ->
+                    let e' = stripped e
+                    in isNullptr e' || case unFix e' of
+                        VarExpr (L _ _ v) -> Set.member v locals
+                        FunctionCall (Fix (VarExpr (L _ _ g))) _ -> Map.notMember g (fnTypes fn) && Set.member g cur
+                        _ -> False
+        in not (null rets) && all ok rets
+
+-- | Pointer fields @(struct, field)@ on private, non-raw, never-whole-written,
+-- non-addressed structs that are written only via @v->field = w@ (or
+-- @nullptr@) where both @v@ and @w@ are 'freshLocals'.
+soleFreshFields :: Env -> Summaries -> [C.Node (Lexeme Text)] -> [Function] -> Set Text -> Set Text -> Set Field
+soleFreshFields env sm nodes fns freshFns rawSet = case smPublic sm of
+    Nothing -> Set.empty
+    Just pub -> Set.fromList
+        [ fldKey
+        | (fldKey@(st, _), okList) <- Map.toList writes
+        , Set.notMember st pub
+        , Set.notMember st rawSet
+        , Set.notMember fldKey (smAddressable sm)
+        , Set.disjoint (structsAround env (Set.singleton st)) wholeWritten
+        , and okList
+        ]
+  where
+    writes = Map.fromListWith (++) [ (fldKey, [ok]) | fn <- fns, (fldKey, ok) <- scanFn fn ]
+    wholeWritten = Set.fromList $
+        [ st
+        | fn <- fns
+        , Fix nd <- expanded (fnBody fn)
+        , Just st <- [case nd of
+            AssignExpr lhs _ _     -> Same.structName env =<< typeOfExpr env (fnTypes fn) lhs
+            CompoundLiteral ty _   -> Same.structName env (typeOfDecl ty)
+            VarDeclStmt d (Just _) -> Same.structName env . snd =<< declType env d
+            _                      -> Nothing]
+        ]
+        ++ [ st
+           | Fix nd <- concatMap subnodes nodes
+           , Just st <- [case nd of
+               ConstDefn _ ty _ _ -> Same.structName env (typeOfDecl ty)
+               _                  -> Nothing]
+           ]
+    expanded root = concatMap expand (subnodes root)
+      where
+        expand n@(Fix (FunctionCall (Fix (LiteralExpr C.ConstId (L _ _ mac))) args))
+            | Just body <- expandMacro (smMacros sm) mac args = n : expanded body
+        expand n = [n]
+    scanFn fn =
+        let locals = freshLocals env freshFns fn
+            types = fnTypes fn
+            isFreshPtr e =
+                let e' = stripped e
+                in isNullptr e' || case unFix e' of
+                    VarExpr (L _ _ w) -> Set.member w locals
+                    _                 -> False
+            isFreshLhs lhs fld = case unFix (stripped lhs) of
+                PointerAccess (Fix (VarExpr (L _ _ v))) (L _ _ f') -> f' == fld && Set.member v locals
+                _                                                  -> False
+        in [ (fldKey, ok)
+           | Fix nd <- expanded (fnBody fn)
+           , (fldKey, ok) <- case nd of
+               AssignExpr lhs op rhs
+                   | Just fldKey@(_, fld) <- Same.fieldOf env types lhs ->
+                       [(fldKey, op == C.AopEq && isFreshLhs lhs fld && isFreshPtr rhs)]
+               UnaryExpr o x | o `elem` [C.UopIncr, C.UopDecr]
+                   , Just fldKey <- Same.fieldOf env types x ->
+                       [(fldKey, False)]
+               _ -> []
+           ]
 
 -- | Storage location that holds an opaque @void *@ pointer across statements
 -- or functions. Tracking byte-writes per slot avoids tainting unrelated
@@ -872,24 +981,11 @@ bytesThrough sm types f args j = case f of
             -- pointer argument except opaque structs without a public header
             -- definition (mutated only via public API calls in 'smClient').
             not (callsNothingBack name) && case Map.findWithDefault [] name (smTargets sm) of
-                [] -> not (opaqueStructArg j)
+                [] -> not (maybe False (isOpaqueStructArg sm types) (listToMaybe (drop j args)))
                 gs -> any (\g -> maybe True (Set.member j) (Map.lookup g (smBytes sm))) gs
         Nothing -> True
   where
     env = smEnv sm
-    opaqueStructArg k = case (smPublic sm, drop k args) of
-        (Just pub, arg : _) -> isOpaqueExpr (stripped arg)
-          where
-            isOpaqueExpr e = case unFix e of
-                TernaryExpr _ x y -> isOpaqueExpr (stripped x) && isOpaqueExpr (stripped y)
-                _ -> case resolveType env <$> typeOfExpr env types e of
-                    Just t | isPointerType t ->
-                        let elemT = resolveType env (elementOf t)
-                            st = ctName elemT
-                        in ctPointers elemT == 0 && null (ctDims elemT)
-                           && Map.member st (envStructs env) && Set.notMember st pub
-                    _ -> False
-        _ -> False
     external name
         | Set.member name (smUnseen sm) = True
         | Platform.writesOnlyZeros name args = False
@@ -1256,12 +1352,35 @@ callEffectsWith owner sm types reached param f args = case f of
                 targets -> foldMap called targets
         Nothing -> anything
     called g = given (fromMaybe anything (Map.lookup (calledAs sm owner g args) (smFunctions sm)))
-    -- Client callbacks may write through their pointer arguments and invoke
-    -- any permitted public API function with arbitrary pointer arguments.
-    client fns = foldMap argument args <> foldMap (uncurry calledBy) (Map.toList fns)
+    -- Client callbacks may write through their pointer arguments (except
+    -- pointers to opaque structs whose definitions are absent from public
+    -- headers) and invoke any permitted public API function with arbitrary
+    -- pointer arguments.
+    client fns = foldMap clientArg args <> foldMap (uncurry calledBy) (Map.toList fns)
+    clientArg a
+        | isOpaqueStructArg sm types a = mempty
+        | otherwise                    = argument a
     calledBy g ps = case Map.findWithDefault anything g (smFunctions sm) of
         Only st -> Only st { stParams = Set.empty } <> foldMap (\k -> maybe anything (single sm . LObject) (join (listToMaybe (drop k ps)))) (Set.toList (stParams st))
         Anything a _ -> Anything a Set.empty
+
+-- | True when @arg@ (and every arm of a ternary) is a pointer to an opaque
+-- struct whose layout is hidden from public headers ('smPublic').
+isOpaqueStructArg :: Summaries -> Map Text CType -> C.Node (Lexeme Text) -> Bool
+isOpaqueStructArg sm types arg = case smPublic sm of
+    Just pub -> go (stripped arg)
+      where
+        env = smEnv sm
+        go e = case unFix e of
+            TernaryExpr _ x y -> go (stripped x) && go (stripped y)
+            _ -> case resolveType env <$> typeOfExpr env types e of
+                Just t | isPointerType t ->
+                    let elemT = resolveType env (elementOf t)
+                        st = ctName elemT
+                    in ctPointers elemT == 0 && null (ctDims elemT)
+                       && Map.member st (envStructs env) && Set.notMember st pub
+                _ -> False
+    Nothing -> False
 
 -- | Find pointer parameter indices (0-based) that each function only passes to
 -- deallocation/release sinks without reading or writing their pointees,

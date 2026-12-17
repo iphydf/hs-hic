@@ -3119,6 +3119,70 @@ spec = describe "Lifetimes" $ do
                 ]
             errs `shouldSatisfy` any ("deref alias" `T.isInfixOf`)
 
+        it "propagates truncated leftover pointers through wrappers to direct, local, and callee uses" $ do
+            let structs =
+                    [ "typedef struct L13 { int x; } L13;"
+                    , "typedef struct L12 { L13 *_Nullable m; } L12;"
+                    , "typedef struct L11 { L12 *_Nonnull l; } L11;"
+                    , "typedef struct L10 { L11 *_Nonnull k; } L10;"
+                    , "typedef struct L9 { L10 *_Nonnull j; } L9;"
+                    , "typedef struct L8 { L9 *_Nonnull i; } L8;"
+                    , "typedef struct L7 { L8 *_Nonnull h; } L7;"
+                    , "typedef struct L6 { L7 *_Nonnull g; } L6;"
+                    , "typedef struct L5 { L6 *_Nonnull f; } L5;"
+                    , "typedef struct L4 { L5 *_Nonnull e; } L4;"
+                    , "typedef struct L3 { L4 *_Nonnull d; } L3;"
+                    , "typedef struct L2 { L3 *_Nonnull c; } L2;"
+                    , "typedef struct L1 { L2 *_Nonnull b; int y; } L1;"
+                    , "typedef struct L0 { L1 *_Nonnull a; } L0;"
+                    ]
+                badWrap =
+                    [ "static void bad_leave(L0 *_Nonnull r) { free(r->a->b->c->d->e->f->g->h->i->j->k->l->m); }"
+                    , "static void leave_wrap(L0 *_Nonnull r) { bad_leave(r); }"
+                    ]
+            directErrs <- freedErrors $ structs ++ badWrap ++
+                [ "int use_direct(L0 *_Nonnull r) {"
+                , "    leave_wrap(r);"
+                , "    return r->a->b->c->d->e->f->g->h->i->j->k->l->m != nullptr ? r->a->b->c->d->e->f->g->h->i->j->k->l->m->x : 0;"
+                , "}"
+                ]
+            localErrs <- freedErrors $ structs ++ badWrap ++
+                [ "int use_via_local(L0 *_Nonnull r) {"
+                , "    leave_wrap(r);"
+                , "    L6 *p = r->a->b->c->d->e->f;"
+                , "    return p->g->h->i->j->k->l->m != nullptr ? p->g->h->i->j->k->l->m->x : 0;"
+                , "}"
+                ]
+            calleeErrs <- freedErrors $ structs ++ badWrap ++
+                [ "static int read_deep(const L0 *_Nonnull r) {"
+                , "    return r->a->b->c->d->e->f->g->h->i->j->k->l->m != nullptr ? r->a->b->c->d->e->f->g->h->i->j->k->l->m->x : 0;"
+                , "}"
+                , "int use_via_callee(L0 *_Nonnull r) {"
+                , "    leave_wrap(r);"
+                , "    return read_deep(r);"
+                , "}"
+                ]
+            shallowErrs <- freedErrors $ structs ++ badWrap ++
+                [ "static int read_shallow(const L0 *_Nonnull r) { return r->a->y; }"
+                , "int use_shallow(L0 *_Nonnull r) {"
+                , "    leave_wrap(r);"
+                , "    return read_shallow(r);"
+                , "}"
+                ]
+            cleanErrs <- freedErrors $ structs ++
+                [ "static void clean_drop(L0 *_Nonnull r) { free(r->a->b->c->d->e->f->g->h->i->j->k->l->m); r->a->b->c->d->e->f->g->h->i->j->k->l->m = nullptr; }"
+                , "static void clean_wrap(L0 *_Nonnull r) { clean_drop(r); }"
+                , "int ok_after_clean(L0 *_Nonnull r) {"
+                , "    clean_wrap(r);"
+                , "    return r->a->b->c->d->e->f->g->h->i->j->k->l->m != nullptr ? r->a->b->c->d->e->f->g->h->i->j->k->l->m->x : 0;"
+                , "}"
+                ]
+            directErrs `shouldSatisfy` any ("deref " `T.isInfixOf`)
+            localErrs `shouldSatisfy` any ("deref " `T.isInfixOf`)
+            calleeErrs `shouldSatisfy` any ("use read_deep " `T.isInfixOf`)
+            shallowErrs `shouldSatisfy` (not . any ("use read_shallow " `T.isInfixOf`))
+            cleanErrs `shouldBe` []
+
         it "treats swap-and-pop of the last counted array element as removed before freeing via callback" $ do
             let header =
                     [ "typedef void peer_leave_cb(void *_Nullable obj);"
@@ -3271,3 +3335,415 @@ spec = describe "Lifetimes" $ do
                 , "}"
                 ]
             badErrs `shouldSatisfy` any ("deref p" `T.isInfixOf`)
+
+        it "accepts guarded shrinks past early-return branches and lockstep zeroed load loops in safePopPairs" $ do
+            let run extra = freedErrors $
+                    [ "typedef struct Peer { void *_Nullable object; int id; } Peer;"
+                    , "typedef struct Group { Peer *_Nullable frozen; uint32_t num_frozen; uint32_t maxfrozen; } Group;"
+                    , "typedef void sort_set_cb(void *_Nonnull arr, const void *_Nonnull val);"
+                    , "typedef struct Sort_Funcs { sort_set_cb *_Nonnull set_callback; } Sort_Funcs;"
+                    , "static void peer_set(void *_Nonnull arr, const void *_Nonnull val) { Peer *p = (Peer *)arr; const Peer *v = (const Peer *)val; p[0] = *v; }"
+                    , "static const Sort_Funcs peer_funcs = { peer_set };"
+                    , "void sort_peers(void *_Nonnull arr, const Sort_Funcs *_Nonnull funcs) { funcs->set_callback(arr, arr); }"
+                    , "static const Peer empty_peer = {nullptr, 0};"
+                    , "static const Group empty_group = {nullptr, 0, 0};"
+                    , "static void setup_group(Group *_Nonnull g) { *g = empty_group; g->maxfrozen = 4; }"
+                    , "void shrink_frozen(Group *_Nonnull g) {"
+                    , "    if (g->num_frozen <= g->maxfrozen) { return; }"
+                    , "    if (g->maxfrozen == 0) { free(g->frozen); g->frozen = nullptr; g->num_frozen = 0; return; }"
+                    , "    sort_peers(g->frozen, &peer_funcs);"
+                    , "    Peer *tmp = (Peer *)realloc(g->frozen, g->maxfrozen * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return; }"
+                    , "    g->frozen = tmp;"
+                    , "    g->num_frozen = g->maxfrozen;"
+                    , "}"
+                    , "void del_frozen(Group *_Nonnull g, uint32_t idx) {"
+                    , "    if (idx >= g->num_frozen || g->frozen == nullptr) { return; }"
+                    , "    --g->num_frozen;"
+                    , "    void *obj = g->frozen[idx].object;"
+                    , "    if (g->num_frozen == 0) { free(g->frozen); g->frozen = nullptr; }"
+                    , "    else {"
+                    , "        if (g->num_frozen != idx) { g->frozen[idx] = g->frozen[g->num_frozen]; }"
+                    , "        Peer *tmp = (Peer *)realloc(g->frozen, g->num_frozen * sizeof(Peer));"
+                    , "        if (tmp != nullptr) { g->frozen = tmp; }"
+                    , "    }"
+                    , "    free(obj);"
+                    , "}"
+                    ] ++ extra
+                okLoad =
+                    [ "void load_ok(Group *_Nonnull g, uint32_t n) {"
+                    , "    setup_group(g);"
+                    , "    for (uint32_t j = 0; j < n; ++j) {"
+                    , "        Peer *tmp = (Peer *)realloc(g->frozen, (j + 1) * sizeof(Peer));"
+                    , "        if (tmp == nullptr) { return; }"
+                    , "        g->frozen = tmp;"
+                    , "        Peer *peer = &g->frozen[j];"
+                    , "        *peer = empty_peer;"
+                    , "        peer->id = (int)j;"
+                    , "        ++g->num_frozen;"
+                    , "    }"
+                    , "}"
+                    ]
+                badContinue =
+                    [ "void load_cont(Group *_Nonnull g, uint32_t n, bool skip) {"
+                    , "    setup_group(g);"
+                    , "    for (uint32_t j = 0; j < n; ++j) {"
+                    , "        Peer *tmp = (Peer *)realloc(g->frozen, (j + 1) * sizeof(Peer));"
+                    , "        if (tmp == nullptr) { return; }"
+                    , "        g->frozen = tmp;"
+                    , "        Peer *peer = &g->frozen[j];"
+                    , "        *peer = empty_peer;"
+                    , "        if (skip) { continue; }"
+                    , "        ++g->num_frozen;"
+                    , "    }"
+                    , "}"
+                    ]
+                badNoZero =
+                    [ "void load_nozero(Group *_Nonnull g, uint32_t n) {"
+                    , "    for (uint32_t j = 0; j < n; ++j) {"
+                    , "        Peer *tmp = (Peer *)realloc(g->frozen, (j + 1) * sizeof(Peer));"
+                    , "        if (tmp == nullptr) { return; }"
+                    , "        g->frozen = tmp;"
+                    , "        Peer *peer = &g->frozen[j];"
+                    , "        *peer = empty_peer;"
+                    , "        ++g->num_frozen;"
+                    , "    }"
+                    , "}"
+                    ]
+                badWidth =
+                    [ "void load_narrow(Group *_Nonnull g, uint8_t n) {"
+                    , "    setup_group(g);"
+                    , "    for (uint8_t j = 0; j < n; ++j) {"
+                    , "        Peer *tmp = (Peer *)realloc(g->frozen, (j + 1) * sizeof(Peer));"
+                    , "        if (tmp == nullptr) { return; }"
+                    , "        g->frozen = tmp;"
+                    , "        Peer *peer = &g->frozen[j];"
+                    , "        *peer = empty_peer;"
+                    , "        ++g->num_frozen;"
+                    , "    }"
+                    , "}"
+                    ]
+            okErrs <- run okLoad
+            okErrs `shouldBe` []
+            contErrs <- run badContinue
+            contErrs `shouldSatisfy` (not . null)
+            noZeroErrs <- run badNoZero
+            noZeroErrs `shouldSatisfy` (not . null)
+            widthErrs <- run badWidth
+            widthErrs `shouldSatisfy` (not . null)
+
+        it "rejects nested loop/switch break or continue and helper early returns in Counted" $ do
+            let base shrinkBody extra = freedErrors $
+                    [ "typedef struct Peer { void *_Nullable object; int id; } Peer;"
+                    , "typedef struct Group { Peer *_Nullable frozen; uint32_t num_frozen; uint32_t maxfrozen; } Group;"
+                    , "static const Peer empty_peer = {nullptr, 0};"
+                    , "static const Group empty_group = {nullptr, 0, 0};"
+                    , "static void push_frozen(Group *_Nonnull g) {"
+                    , "    const uint32_t idx = g->num_frozen;"
+                    , "    Peer *tmp = (Peer *)realloc(g->frozen, (idx + 1) * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return; }"
+                    , "    g->frozen = tmp;"
+                    , "    g->frozen[idx] = empty_peer;"
+                    , "    ++g->num_frozen;"
+                    , "}"
+                    , "static void clear_frozen(Group *_Nonnull g) {"
+                    , "    free(g->frozen);"
+                    , "    g->frozen = nullptr;"
+                    , "    g->num_frozen = 0;"
+                    , "}"
+                    , "void shrink_frozen(Group *_Nonnull g, bool c, int x) {"
+                    , "    if (g->num_frozen <= g->maxfrozen) { return; }"
+                    ] ++ shrinkBody ++
+                    [ "    Peer *tmp = (Peer *)realloc(g->frozen, g->maxfrozen * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return; }"
+                    , "    g->frozen = tmp;"
+                    , "    g->num_frozen = g->maxfrozen;"
+                    , "}"
+                    , "void del_frozen(Group *_Nonnull g, uint32_t idx) {"
+                    , "    if (idx >= g->num_frozen || g->frozen == nullptr) { return; }"
+                    , "    --g->num_frozen;"
+                    , "    void *obj = g->frozen[idx].object;"
+                    , "    if (g->num_frozen == 0) { free(g->frozen); g->frozen = nullptr; }"
+                    , "    else {"
+                    , "        if (g->num_frozen != idx) { g->frozen[idx] = g->frozen[g->num_frozen]; }"
+                    , "        Peer *tmp = (Peer *)realloc(g->frozen, g->num_frozen * sizeof(Peer));"
+                    , "        if (tmp != nullptr) { g->frozen = tmp; }"
+                    , "    }"
+                    , "    free(obj);"
+                    , "}"
+                    ] ++ extra
+                okNestedReturn =
+                    [ "    for (int i = 0; i < 1; ++i) { if (c) { g->maxfrozen = 100; return; } }"
+                    ]
+                badLoopBreakRp =
+                    [ "    for (int i = 0; i < 1; ++i) { if (c) { g->maxfrozen = 100; break; } }"
+                    ]
+                badLoopBreakCnt =
+                    [ "    for (int i = 0; i < 1; ++i) { if (c) { clear_frozen(g); break; } }"
+                    ]
+                badLoopContinue =
+                    [ "    for (int i = 0; i < 1; ++i) { if (c) { g->maxfrozen = 100; continue; } }"
+                    ]
+                badSwitchBreak =
+                    [ "    switch (x) { case 1: { if (c) { g->maxfrozen = 100; break; } break; } default: { break; } }"
+                    ]
+                badHelperReturn =
+                    [ "static void setup_bad(Group *_Nonnull g, bool flag) {"
+                    , "    *g = empty_group;"
+                    , "    g->maxfrozen = 4;"
+                    , "    if (flag) { push_frozen(g); return; }"
+                    , "}"
+                    , "void load_bad(Group *_Nonnull g, uint32_t n, bool flag) {"
+                    , "    setup_bad(g, flag);"
+                    , "    for (uint32_t j = 0; j < n; ++j) {"
+                    , "        Peer *tmp = (Peer *)realloc(g->frozen, (j + 1) * sizeof(Peer));"
+                    , "        if (tmp == nullptr) { return; }"
+                    , "        g->frozen = tmp;"
+                    , "        g->frozen[j] = empty_peer;"
+                    , "        ++g->num_frozen;"
+                    , "    }"
+                    , "}"
+                    ]
+                badLoopCond =
+                    [ "static uint32_t bump_limit(Group *_Nonnull g, uint32_t n) { push_frozen(g); return n; }"
+                    , "void load_cond(Group *_Nonnull g, uint32_t n) {"
+                    , "    *g = empty_group;"
+                    , "    for (uint32_t j = 0; j < bump_limit(g, n); ++j) {"
+                    , "        Peer *tmp = (Peer *)realloc(g->frozen, (j + 1) * sizeof(Peer));"
+                    , "        if (tmp == nullptr) { return; }"
+                    , "        g->frozen = tmp;"
+                    , "        g->frozen[j] = empty_peer;"
+                    , "        ++g->num_frozen;"
+                    , "    }"
+                    , "}"
+                    ]
+                badGuardCond =
+                    [ "static bool bump_max(Group *_Nonnull g) { g->maxfrozen = 100; return false; }"
+                    , "void shrink_cond(Group *_Nonnull g) {"
+                    , "    if (g->num_frozen <= g->maxfrozen || bump_max(g)) { return; }"
+                    , "    Peer *tmp = (Peer *)realloc(g->frozen, g->maxfrozen * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return; }"
+                    , "    g->frozen = tmp;"
+                    , "    g->num_frozen = g->maxfrozen;"
+                    , "}"
+                    ]
+                badGotoLabel =
+                    [ "void shrink_goto(Group *_Nonnull g) {"
+                    , "    if (g->num_frozen <= g->maxfrozen) { goto DONE; DONE: g->maxfrozen = 100; }"
+                    , "    Peer *tmp = (Peer *)realloc(g->frozen, g->maxfrozen * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return; }"
+                    , "    g->frozen = tmp;"
+                    , "    g->num_frozen = g->maxfrozen;"
+                    , "}"
+                    ]
+            okErrs <- base okNestedReturn []
+            okErrs `shouldBe` []
+            loopBreakRpErrs <- base badLoopBreakRp []
+            loopBreakRpErrs `shouldSatisfy` (not . null)
+            loopBreakCntErrs <- base badLoopBreakCnt []
+            loopBreakCntErrs `shouldSatisfy` (not . null)
+            loopContErrs <- base badLoopContinue []
+            loopContErrs `shouldSatisfy` (not . null)
+            switchBreakErrs <- base badSwitchBreak []
+            switchBreakErrs `shouldSatisfy` (not . null)
+            helperRetErrs <- base [] badHelperReturn
+            helperRetErrs `shouldSatisfy` (not . null)
+            loopCondErrs <- base [] badLoopCond
+            loopCondErrs `shouldSatisfy` (not . null)
+            guardCondErrs <- base [] badGuardCond
+            guardCondErrs `shouldSatisfy` (not . null)
+            gotoLabelErrs <- base [] badGotoLabel
+            gotoLabelErrs `shouldSatisfy` (not . null)
+
+        it "tracks popped swap-and-pop transfers and sentinel return bounds across callers" $ do
+            let base =
+                    [ "typedef struct Peer { void *_Nullable object; int id; } Peer;"
+                    , "typedef struct Group { Peer *_Nullable frozen; uint32_t num_frozen; Peer *_Nullable peers; uint32_t num_peers; } Group;"
+                    , "static const Peer empty_peer = {nullptr, 0};"
+                    , "void push_frozen(Group *_Nonnull g, int id) {"
+                    , "    if (g->num_frozen >= 1000) { return; }"
+                    , "    Peer *tmp = (Peer *)realloc(g->frozen, (g->num_frozen + 1) * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return; }"
+                    , "    g->frozen = tmp;"
+                    , "    g->frozen[g->num_frozen] = empty_peer;"
+                    , "    g->frozen[g->num_frozen].id = id;"
+                    , "    ++g->num_frozen;"
+                    , "}"
+                    , "void push_peer(Group *_Nonnull g, int id, void *_Nullable obj) {"
+                    , "    if (g->num_peers >= 1000) { return; }"
+                    , "    Peer *tmp = (Peer *)realloc(g->peers, (g->num_peers + 1) * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return; }"
+                    , "    g->peers = tmp;"
+                    , "    g->peers[g->num_peers] = empty_peer;"
+                    , "    g->peers[g->num_peers].id = id;"
+                    , "    g->peers[g->num_peers].object = obj;"
+                    , "    ++g->num_peers;"
+                    , "}"
+                    , "static int find_frozen(const Group *_Nonnull g, int id) {"
+                    , "    for (uint32_t i = 0; i < g->num_frozen; ++i) { if (g->frozen[i].id == id) { return (int)i; } }"
+                    , "    return -1;"
+                    , "}"
+                    , "static int find_peer(const Group *_Nonnull g, int id) {"
+                    , "    for (uint32_t i = 0; i < g->num_peers; ++i) { if (g->peers[i].id == id) { return (int)i; } }"
+                    , "    return -1;"
+                    , "}"
+                    , "static bool delete_frozen(Group *_Nonnull g, uint32_t idx) {"
+                    , "    if (idx >= g->num_frozen || g->frozen == nullptr) { return false; }"
+                    , "    --g->num_frozen;"
+                    , "    if (g->num_frozen == 0) { free(g->frozen); g->frozen = nullptr; }"
+                    , "    else {"
+                    , "        if (g->num_frozen != idx) { g->frozen[idx] = g->frozen[g->num_frozen]; }"
+                    , "        Peer *tmp = (Peer *)realloc(g->frozen, g->num_frozen * sizeof(Peer));"
+                    , "        if (tmp != nullptr) { g->frozen = tmp; }"
+                    , "    }"
+                    , "    return true;"
+                    , "}"
+                    , "static bool delpeer(Group *_Nonnull g, int idx) {"
+                    , "    if (idx < 0 || (uint32_t)idx >= g->num_peers || g->peers == nullptr) { return false; }"
+                    , "    --g->num_peers;"
+                    , "    void *obj = g->peers[idx].object;"
+                    , "    if (g->num_peers == 0) { free(g->peers); g->peers = nullptr; }"
+                    , "    else {"
+                    , "        if (g->num_peers != (uint32_t)idx) { g->peers[idx] = g->peers[g->num_peers]; }"
+                    , "        Peer *tmp = (Peer *)realloc(g->peers, g->num_peers * sizeof(Peer));"
+                    , "        if (tmp != nullptr) { g->peers = tmp; }"
+                    , "    }"
+                    , "    free(obj);"
+                    , "    return true;"
+                    , "}"
+                    , "static int note_active(Group *_Nonnull g, int id) {"
+                    , "    const int pi = find_peer(g, id);"
+                    , "    if (pi != -1) { return pi; }"
+                    , "    const int fi = find_frozen(g, id);"
+                    , "    if (fi == -1 || g->frozen == nullptr) { return -1; }"
+                    , "    if (g->num_peers >= 2147483647) { return -1; }"
+                    , "    Peer *tmp = (Peer *)realloc(g->peers, (g->num_peers + 1) * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return -1; }"
+                    , "    const uint32_t thawed = g->num_peers;"
+                    , "    g->peers = tmp;"
+                    , "    g->peers[thawed] = g->frozen[fi];"
+                    , "    ++g->num_peers;"
+                    , "    delete_frozen(g, (uint32_t)fi);"
+                    , "    return (int)thawed;"
+                    , "}"
+                    , "static int addpeer_ok(Group *_Nonnull g, int id, int other, bool fresh) {"
+                    , "    const int pi = fresh ? note_active(g, id) : find_peer(g, id);"
+                    , "    if (pi != -1) { return pi; }"
+                    , "    const int oi = find_peer(g, other);"
+                    , "    if (oi >= 0) { delpeer(g, oi); }"
+                    , "    return -1;"
+                    , "}"
+                    ]
+                okProg = base ++
+                    [ "int pub_add(Group *_Nonnull g, int id, int other, bool fresh) {"
+                    , "    return addpeer_ok(g, id, other, fresh);"
+                    , "}"
+                    , "void pub_kill(Group *_Nonnull g, int id, bool ignore) {"
+                    , "    const int idx = ignore ? find_peer(g, id) : note_active(g, id);"
+                    , "    if (idx == -1) { return; }"
+                    , "    delpeer(g, idx);"
+                    , "}"
+                    , "void pub_new_peer(Group *_Nonnull g, int id, int id2, int other, bool ignore) {"
+                    , "    const int idx = ignore ? find_peer(g, id) : note_active(g, id);"
+                    , "    if (idx == -1) { return; }"
+                    , "    addpeer_ok(g, id2, other, true);"
+                    , "}"
+                    , "void pub_loop_add(Group *_Nonnull g, int n, int id, int other) {"
+                    , "    for (int i = 0; i < n; ++i) {"
+                    , "        const int pi = addpeer_ok(g, id, other, false);"
+                    , "        if (pi == -1) { return; }"
+                    , "    }"
+                    , "}"
+                    , "void pub_loop_thaw_kill(Group *_Nonnull g, int n, int id) {"
+                    , "    for (int i = 0; i < n; ++i) {"
+                    , "        const int pi = note_active(g, id);"
+                    , "        if (pi != -1) { delpeer(g, pi); }"
+                    , "    }"
+                    , "}"
+                    , "void pub_loop_add_fresh(Group *_Nonnull g, int n, int id, int other) {"
+                    , "    for (int i = 0; i < n; ++i) {"
+                    , "        addpeer_ok(g, id, other, true);"
+                    , "    }"
+                    , "}"
+                    ]
+                badNoPop = base ++
+                    [ "static int copy_without_pop(Group *_Nonnull g, int id) {"
+                    , "    const int fi = find_frozen(g, id);"
+                    , "    if (fi == -1 || g->frozen == nullptr || g->num_peers >= 2147483647) { return -1; }"
+                    , "    Peer *tmp = (Peer *)realloc(g->peers, (g->num_peers + 1) * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return -1; }"
+                    , "    const uint32_t k = g->num_peers;"
+                    , "    g->peers = tmp;"
+                    , "    g->peers[k] = g->frozen[fi];"
+                    , "    ++g->num_peers;"
+                    , "    return (int)k;"
+                    , "}"
+                    , "void bad_kill(Group *_Nonnull g, int id) {"
+                    , "    const int idx = copy_without_pop(g, id);"
+                    , "    if (idx == -1) { return; }"
+                    , "    delpeer(g, idx);"
+                    , "}"
+                    ]
+                badSaved = base ++
+                    [ "void sink(void *_Nullable p) { if (p != nullptr) { free(p); } }"
+                    , "void bad_saved(Group *_Nonnull g, int id) {"
+                    , "    if (g->frozen == nullptr || g->num_frozen == 0) { return; }"
+                    , "    void *saved = g->frozen[0].object;"
+                    , "    const int idx = note_active(g, id);"
+                    , "    if (idx == -1) { return; }"
+                    , "    delpeer(g, idx);"
+                    , "    sink(saved);"
+                    , "}"
+                    , "void bad_loop_saved(Group *_Nonnull g, int n, int id) {"
+                    , "    void *leaked = nullptr;"
+                    , "    for (int i = 0; i < n; ++i) {"
+                    , "        const int idx = note_active(g, id);"
+                    , "        if (idx != -1 && g->peers != nullptr) {"
+                    , "            leaked = g->peers[idx].object;"
+                    , "            delpeer(g, idx);"
+                    , "        }"
+                    , "    }"
+                    , "    sink(leaked);"
+                    , "}"
+                    ]
+                badDupSlot = base ++
+                    [ "void bad_dup(Group *_Nonnull g, int id, void *_Nonnull q) {"
+                    , "    if (g->frozen == nullptr || g->num_frozen < 2) { return; }"
+                    , "    g->frozen[0].object = q;"
+                    , "    g->frozen[1].object = q;"
+                    , "    const int idx = note_active(g, id);"
+                    , "    if (idx == -1) { return; }"
+                    , "    delpeer(g, idx);"
+                    , "}"
+                    ]
+                badWrap = base ++
+                    [ "static int copy_unbounded(Group *_Nonnull g, int id) {"
+                    , "    const int fi = find_frozen(g, id);"
+                    , "    if (fi == -1 || g->frozen == nullptr) { return -1; }"
+                    , "    Peer *tmp = (Peer *)realloc(g->peers, (g->num_peers + 1) * sizeof(Peer));"
+                    , "    if (tmp == nullptr) { return -1; }"
+                    , "    const uint32_t k = g->num_peers;"
+                    , "    g->peers = tmp;"
+                    , "    g->peers[k] = g->frozen[fi];"
+                    , "    ++g->num_peers;"
+                    , "    return (int)k;"
+                    , "}"
+                    , "int bad_wrap_add(Group *_Nonnull g, int id, int other, bool fresh) {"
+                    , "    const int pi = fresh ? copy_unbounded(g, id) : find_peer(g, id);"
+                    , "    if (pi != -1) { return pi; }"
+                    , "    const int oi = find_peer(g, other);"
+                    , "    if (oi >= 0) { delpeer(g, oi); }"
+                    , "    return -1;"
+                    , "}"
+                    ]
+            okErrs <- freedErrors okProg
+            okErrs `shouldBe` []
+            noPopErrs <- freedErrors badNoPop
+            noPopErrs `shouldSatisfy` any ("frozen[*].object" `T.isInfixOf`)
+            savedErrs <- freedErrors badSaved
+            savedErrs `shouldSatisfy` any ("saved" `T.isInfixOf`)
+            savedErrs `shouldSatisfy` any ("leaked" `T.isInfixOf`)
+            dupErrs <- freedErrors badDupSlot
+            dupErrs `shouldSatisfy` any ("frozen[1].object" `T.isInfixOf`)
+            wrapErrs <- freedErrors badWrap
+            wrapErrs `shouldSatisfy` any ("frozen[*].object" `T.isInfixOf`)

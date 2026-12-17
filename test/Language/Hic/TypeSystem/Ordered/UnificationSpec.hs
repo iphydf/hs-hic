@@ -259,7 +259,7 @@ spec = do
                 void $ unify t1 (Pointer t0) GeneralMismatch Nothing []
                 applyBindingsDeep t0
         -- T0 = T1* and T1 = T0*.  The graph solver detects the mutual cycle
-        -- and resolves T0 to Pointer(TIdRec 0) — a recursive type where
+        -- and resolves T0 to Pointer(TIdRec 0), a recursive type where
         -- TIdRec 0 is a back-reference to T0 itself.
         case resolved of
             Pointer (Template (TS.TIdRec _) Nothing) -> return ()
@@ -395,7 +395,7 @@ spec = do
         let res1 = runUnification ts (subtype sized base GeneralMismatch Nothing [])
         urErrors res1 `shouldSatisfy` null
 
-        -- base <: Sized (allowed — Sized is metadata from joinSizer, not a constraint on actual)
+        -- base <: Sized (allowed: Sized is metadata from joinSizer, not a constraint on actual)
         let res2 = runUnification ts (subtype base sized GeneralMismatch Nothing [])
         urErrors res2 `shouldSatisfy` null
 

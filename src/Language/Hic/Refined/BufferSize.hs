@@ -26,6 +26,7 @@ module Language.Hic.Refined.BufferSize
     , Counted (..)
     , sizeCounted
     , sizeSummaries
+    , sizeOutside
     , sizeWithBytes
     , sizeExternal
     , analyseBufferSizes
@@ -7370,6 +7371,9 @@ data FieldPhase
 data Sizes = Sizes
     { szAnalysed  :: [Analysed]
     , szSummaries :: Summaries
+    , szOutside   :: Maybe (Set.Set Text)
+      -- ^ Externally callable names under 'ClosedExcept', or 'Nothing' under
+      -- 'OpenWorld'.
     , szClosed    :: Set.Set Text
       -- ^ Set of functions with all callers visible in the analysed program.
     , szCounted   :: [Counted]
@@ -7429,6 +7433,11 @@ sizeClosed = szClosed
 -- | Precomputed side-effect summaries reused by other checkers.
 sizeSummaries :: Sizes -> Summaries
 sizeSummaries = szSummaries
+
+-- | Externally callable names under 'ClosedExcept', or 'Nothing' under
+-- 'OpenWorld'.
+sizeOutside :: Sizes -> Maybe (Set.Set Text)
+sizeOutside = szOutside
 
 sizeWithBytes :: Sizes -> Set.Set Text
 sizeWithBytes = szWithBytes
@@ -7622,7 +7631,8 @@ analyseBufferSizesWith world parsed =
             , Set.notMember name (fst asValues)
             , not (seenInParsed file name)
             ]
-        storeSummaries = summarise env0 (case world of { ClosedExcept out -> Just out; OpenWorld -> Nothing }) (returnedPlaces (concatMap snd files)) files
+        outside = case world of { ClosedExcept out -> Just out; OpenWorld -> Nothing }
+        storeSummaries = summarise env0 outside (returnedPlaces (concatMap snd files)) files
         functionTypes = functionTargets env0 (concatMap snd files)
         (through, closedTypes) = throughOnly env0 world functionTypes files
         functionsWith e = concat [ concatMap (functionsOf e storeSummaries world asValues called through file) nodes | (file, nodes) <- files ]
@@ -7735,7 +7745,7 @@ analyseBufferSizesWith world parsed =
         bounded' = boundFields blocked functions1 mentions1 bounds settledFirst
         settledAll = maybe (fst settledFirst) (\(env', done') -> fst (summaries initialised blocked externalStructs functions1 mentions1 Safe env' summaryRounds done')) bounded'
         analysed = filter (not . fnSuperseded . anFunction) (map fst (Map.elems settledAll))
-    in Sizes analysed storeSummaries closed' counted (neverRun (closed' `Set.difference` fst asValues) unnamed functions0) withBytes externalStructs
+    in Sizes analysed storeSummaries outside closed' counted (neverRun (closed' `Set.difference` fst asValues) unnamed functions0) withBytes externalStructs
   where
     -- Iterate interprocedural summaries (returns, field ranges/sizes, caller
     -- arguments, and requirements) to fixpoint, re-analyzing only functions

@@ -105,7 +105,7 @@ spec = do
                             -- Construct a new graph from the solved results, restricted
                             -- to original keys.  External templates get synthetic
                             -- Template(self) entries that are placeholders, not real
-                            -- solutions — feeding them back creates spurious cycles.
+                            -- solutions: feeding them back creates spurious cycles.
                             graph2 = Map.map Set.singleton (Map.restrictKeys solved1 origKeys)
                             solved2 = solveAll graph2 keys
                             restrict m = Map.restrictKeys m origKeys

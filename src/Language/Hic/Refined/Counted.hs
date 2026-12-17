@@ -13,11 +13,12 @@ module Language.Hic.Refined.Counted
     ) where
 
 import           Control.Monad                            (foldM)
-import           Data.Fix                                 (Fix (..))
+import           Data.Fix                                 (Fix (..), unFix)
+import           Data.Foldable                            (toList)
 import           Data.List                                (elemIndex)
 import           Data.Map.Strict                          (Map)
 import qualified Data.Map.Strict                          as Map
-import           Data.Maybe                               (fromMaybe)
+import           Data.Maybe                               (fromMaybe, isJust)
 import qualified Data.Set                                 as Set
 import           Data.Text                                (Text)
 import           Language.Cimple                          (Lexeme (..),
@@ -285,7 +286,7 @@ safePopPairs env external effects fns nodes stores = Map.fromList
         && and
             [ case o of
                 C.UopDecr -> True
-                C.UopIncr -> growsWhole env effects zeros holder arr cnt elemTy fn e
+                C.UopIncr -> growsWhole env effects zeros fns holder arr cnt elemTy fn e
                 _         -> False
             | fn <- fns
             , e@(Fix (UnaryExpr o x)) <- subnodes (fnBody fn)
@@ -316,6 +317,8 @@ safePopPairs env external effects fns nodes stores = Map.fromList
         ]
     guardedShrink holder cnt fn lhs rp stmts = or
         [ not (any hasJump between)
+          && not (touchesFieldIn subnodes env effects (fnTypes fn) (holder, cnt) cond)
+          && not (writesPathIn subnodes env effects (fnTypes fn) rp cond)
           && not (any (touchesField env effects (fnTypes fn) (holder, cnt)) between)
           && not (any (writesPath env effects (fnTypes fn) rp) between)
         | (a, Fix (ExprStmt (Fix (AssignExpr lhs' C.AopEq rhs')))) <- zip [0 :: Int ..] stmts
@@ -323,15 +326,10 @@ safePopPairs env external effects fns nodes stores = Map.fromList
         , Just lp <- [pathOf lhs']
         , pathOf rhs' == Just rp
         , (g, Fix (IfStmt cond thenB Nothing)) <- zip [0 ..] (take a stmts)
-        , exitsAlways thenB
+        , exitsAlways True True thenB
         , exitsWhenAbove lp rp cond
         , let between = take (a - g - 1) (drop (g + 1) stmts)
         ]
-    exitsAlways (Fix n) = case n of
-        Return{}        -> True
-        Goto{}          -> True
-        CompoundStmt ss -> any exitsAlways ss
-        _               -> False
     -- True if @cond@ holds whenever @lp <= rp@, so continuing past the guarded
     -- early exit proves @rp < lp@.
     exitsWhenAbove lp rp c = case stripped c of
@@ -342,15 +340,15 @@ safePopPairs env external effects fns nodes stores = Map.fromList
         Fix (BinaryExpr a C.BopGt b)  -> pathOf a == Just rp && pathOf b == Just lp
         _                             -> False
 
-growsWhole :: Env -> Summaries -> Set.Set Text -> Text -> Text -> Text -> CType -> Fn -> Node -> Bool
-growsWhole env effects zeros holder arr cnt elemTy fn e = or
-    [ or [ validWrite stmts w (w + 1)
+growsWhole :: Env -> Summaries -> Set.Set Text -> [Fn] -> Text -> Text -> Text -> CType -> Fn -> Node -> Bool
+growsWhole env effects zeros fns holder arr cnt elemTy fn e = or
+    [ or [ validWrite stmts (w + 1)
          | (w, Fix (ExprStmt (Fix (AssignExpr lhs C.AopEq rhs)))) <- zip [0 ..] (take g stmts)
          , wholeRhs rhs
          , Just lp <- [pathOf lhs]
          , directSlot stmts w lp
          ]
-      || or [ validWrite stmts w (a + 1)
+      || or [ validWrite stmts (a + 1)
               && not (any hasJump (slice w a stmts))
               && not (any (touchesField env effects types countField) (slice w a stmts))
             | (w, Fix (ExprStmt (Fix (AssignExpr lhs C.AopEq rhs)))) <- zip [0 ..] (take g stmts)
@@ -358,7 +356,7 @@ growsWhole env effects zeros holder arr cnt elemTy fn e = or
             , Just (Path tmp [ix]) <- [pathOf lhs]
             , Set.notMember tmp (fnChanged fn)
             , declCount (fnBody fn) tmp == 1
-            , isCountIndex stmts w countPath ix
+            , isCountIndex stmts w ix
             , (a, Fix (ExprStmt (Fix (AssignExpr alhs C.AopEq arhs)))) <- zip [w + 1 ..] (drop (w + 1) (take g stmts))
             , pathOf alhs == Just arrPath
             , pathOf arhs == Just (Path tmp [])
@@ -369,20 +367,119 @@ growsWhole env effects zeros holder arr cnt elemTy fn e = or
     , Just countPath@(Path h [Deref, Field _]) <- [pathOf x]
     , Set.notMember h (fnChanged fn)
     , let arrPath = Path h [Deref, Field arr]
-          validWrite stmts' _ start =
+          validWrite stmts' start =
               let after = take (g - start) (drop start stmts')
               in not (any hasJump after)
                  && not (any (touchesField env effects types countField) after)
                  && not (any (touchesField env effects types arrField) after)
           directSlot stmts' w = \case
-              Path h' [Deref, Field a', ix] | h' == h, a' == arr -> isCountIndex stmts' w countPath ix
-              _                                                  -> False
+              Path h' [Deref, Field a', ix] | h' == h, a' == arr -> isCountIndex stmts' w ix
+              -- Also accept writing through an immutable single-declaration
+              -- pointer initialized to @&h->arr[ix]@ earlier in the block.
+              Path alias [Deref] -> or
+                  [ not (any hasJump (slice d w stmts'))
+                    && not (any (touchesField env effects types arrField) (slice d w stmts'))
+                    && isCountIndex stmts' d ix
+                  | Set.notMember alias (fnChanged fn)
+                  , declCount (fnBody fn) alias == 1
+                  , (d, Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ alias') [])) (Just ini))) <- zip [0 ..] (take w stmts')
+                  , alias' == alias
+                  , Fix (UnaryExpr C.UopAddress target) <- [stripped ini]
+                  , Just (Path h' [Deref, Field a', ix]) <- [pathOf target]
+                  , h' == h, a' == arr
+                  ]
+              _ -> False
+          isCountIndex stmts' atPos = \case
+              IndexAt q    -> q == countPath
+              Index k True -> or
+                  [ not (any hasJump (slice d atPos stmts'))
+                    && not (any (touchesField env effects types countField) (slice d atPos stmts'))
+                  | (d, Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ k') [])) (Just from))) <- zip [0 ..] (take atPos stmts')
+                  , k' == k
+                  , pathOf from == Just countPath
+                  , Set.notMember k (fnChanged fn)
+                  , declCount (fnBody fn) k == 1
+                  ]
+                  || lockstepFor stmts' atPos k
+              _ -> False
+          -- True when @k@ is the 0-based @++k@ loop index of a @for@ loop
+          -- whose body is @stmts'@, with no @continue@/@goto@ and no other
+          -- writes to @k@ or @countField@, entered while @h->cnt == 0@.
+          lockstepFor stmts' atPos k =
+              atPos < g
+              && Map.notMember k (envGlobals env)
+              && declCount (fnBody fn) k == 1
+              && sameIntType k
+              && not (any hasJump stmts')
+              && not (any hasOuterContinue stmts')
+              && not (any (modifiesVar k) stmts')
+              && and [ idx == g || not (touchesField env effects types countField st) | (idx, st) <- zip [0 ..] stmts' ]
+              && or
+                  [ not (any hasJump (slice zi fi outer))
+                    && not (any (touchesField env effects types countField) (slice zi fi outer))
+                    && not (modifiesVar k condS)
+                    && not (touchesFieldIn subnodes env effects types countField condS)
+                    && zeroesCount (2 :: Int) types h zStmt
+                  | Fix (CompoundStmt outer) <- subnodes (fnBody fn)
+                  , (fi, Fix (ForStmt ini condS stepS (Fix (CompoundStmt bodyStmts)))) <- zip [0 :: Int ..] outer
+                  , bodyStmts == stmts'
+                  , Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ k') [])) (Just initRhs)) <- [ini]
+                  , k' == k
+                  , zeroIn zeros initRhs
+                  , incrementsVar k stepS
+                  , (zi, zStmt) <- zip [0 ..] (take fi outer)
+                  ]
     ]
   where
     types = fnTypes fn
     countField = (holder, cnt)
     arrField = (holder, arr)
     slice lo hi = take (hi - lo - 1) . drop (lo + 1)
+    cntIntType = Map.lookup holder (envStructs env) >>= Map.lookup cnt >>= integerType env
+    sameIntType k =
+        let kIntType = Map.lookup k types >>= integerType env
+        in isJust kIntType && kIntType == cntIntType
+    unwrapExpr s = case s of
+        Fix (ExprStmt inner) -> inner
+        _                    -> s
+    incrementsVar k s = case unwrapExpr s of
+        Fix (UnaryExpr C.UopIncr (Fix (VarExpr (L _ _ k')))) -> k' == k
+        Fix (AssignExpr (Fix (VarExpr (L _ _ k'))) C.AopPlus (Fix (LiteralExpr C.Int (L _ _ "1")))) -> k' == k
+        _ -> False
+    modifiesVar k s = not $ null
+        [ ()
+        | Fix nd <- subnodes s
+        , case nd of
+            AssignExpr lhs _ _ -> pathOf lhs == Just (Path k [])
+            UnaryExpr o u | o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] -> pathOf u == Just (Path k [])
+            _ -> False
+        ]
+    hasOuterContinue (Fix nd) = case nd of
+        Continue      -> True
+        ForStmt{}     -> False
+        WhileStmt{}   -> False
+        DoWhileStmt{} -> False
+        _             -> any hasOuterContinue (toList nd)
+    canExitEarly s = any (\case { Fix Return{} -> True; Fix Goto{} -> True; _ -> False }) (subnodes s)
+    zeroesCount depth curTypes targetVar stmt = case unFix stmt of
+        ExprStmt (Fix (AssignExpr lhs C.AopEq rhs)) ->
+            zeroIn zeros rhs
+            && pathOf lhs `elem` [Just (Path targetVar [Deref, Field cnt]), Just (Path targetVar [Deref])]
+        ExprStmt (Fix (FunctionCall (Fix (VarExpr (L _ _ callee))) args))
+            | depth > 0, Map.notMember callee curTypes ->
+                case [ calleeFn | calleeFn <- fns, fnName calleeFn == callee ] of
+                    [calleeFn] | Fix (CompoundStmt cstmts) <- fnBody calleeFn -> or
+                        [ Set.notMember p (fnChanged calleeFn)
+                          && not (any hasJump cstmts)
+                          && not (any canExitEarly (take ci cstmts))
+                          && not (any (touchesFieldIn subnodes env effects (fnTypes calleeFn) countField) (drop (ci + 1) cstmts))
+                          && zeroesCount (depth - 1) (fnTypes calleeFn) p cs
+                        | (k, p) <- zip [0 :: Int ..] (fnParams calleeFn)
+                        , (pathOf =<< lookup k (zip [0 ..] args)) == Just (Path targetVar [])
+                        , (ci, cs) <- zip [0 :: Int ..] cstmts
+                        ]
+                    _ -> False
+        _ -> False
     wholeRhs rhs =
         zeroIn zeros rhs
         || (not (fromSameArray rhs)
@@ -397,18 +494,59 @@ growsWhole env effects zeros holder arr cnt elemTy fn e = or
         Index{}   -> True
         IndexAt{} -> True
         _         -> False
-    isCountIndex stmts w countPath = \case
-        IndexAt q    -> q == countPath
-        Index k True -> or
-            [ not (any hasJump (slice d w stmts))
-              && not (any (touchesField env effects types countField) (slice d w stmts))
-            | (d, Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ k') [])) (Just from))) <- zip [0 ..] (take w stmts)
-            , k' == k
-            , pathOf from == Just countPath
-            , Set.notMember k (fnChanged fn)
-            , declCount (fnBody fn) k == 1
-            ]
-        _ -> False
+
+-- | Return 'True' when executing @node@ always transfers control out of the
+-- current statement sequence without falling through. @allowBreak@ and
+-- @allowContinue@ control whether bare @break@ / @continue@ leave that
+-- sequence (set to 'False' when descending into nested loops or @switch@
+-- statements).
+exitsAlways :: Bool -> Bool -> Node -> Bool
+exitsAlways allowBreak allowContinue = go
+  where
+    go (Fix nd) = case nd of
+        Return{}            -> True
+        Goto{}              -> True
+        Break               -> allowBreak
+        Continue            -> allowContinue
+        CompoundStmt ss     -> exitsBlock ss
+        Group ss            -> exitsBlock ss
+        Commented _ x       -> go x
+        IfStmt _ t (Just e) -> go t && go e
+        _                   -> False
+    exitsBlock [] = False
+    exitsBlock (s : rest)
+        | go s      = not (any hasLabel rest)
+        | otherwise = exitsBlock rest
+    hasLabel s = any (\case { Fix Label{} -> True; _ -> False }) (subnodes s)
+
+-- | Subnodes reachable on a path that can fall through out of the current
+-- statement sequence. Skips @if@ branches that always exit the outer sequence;
+-- inside nested loops and @switch@ statements, @break@ (and for loops,
+-- @continue@) only transfers control locally, so those branches are not
+-- skipped.
+fallthroughNodes :: Node -> [Node]
+fallthroughNodes = go True True
+  where
+    go allowBreak allowContinue s@(Fix nd) = s : case nd of
+        IfStmt cond t mElse ->
+            go allowBreak allowContinue cond
+            ++ (if exitsAlways allowBreak allowContinue t then [] else go allowBreak allowContinue t)
+            ++ maybe [] (\el -> if exitsAlways allowBreak allowContinue el then [] else go allowBreak allowContinue el) mElse
+        ForStmt ini cond step body ->
+            go allowBreak allowContinue ini
+            ++ go allowBreak allowContinue cond
+            ++ go allowBreak allowContinue step
+            ++ go False False body
+        WhileStmt cond body ->
+            go allowBreak allowContinue cond
+            ++ go False False body
+        DoWhileStmt body cond ->
+            go False False body
+            ++ go allowBreak allowContinue cond
+        SwitchStmt cond cases ->
+            go allowBreak allowContinue cond
+            ++ concatMap (go False allowContinue) cases
+        _ -> concatMap (go allowBreak allowContinue) (toList nd)
 
 hasJump :: Node -> Bool
 hasJump s = not $ null
@@ -421,9 +559,12 @@ hasJump s = not $ null
     ]
 
 touchesField :: Env -> Summaries -> Map Text CType -> (Text, Text) -> Node -> Bool
-touchesField env effects types fld@(st, f) s = not $ null
+touchesField = touchesFieldIn fallthroughNodes
+
+touchesFieldIn :: (Node -> [Node]) -> Env -> Summaries -> Map Text CType -> (Text, Text) -> Node -> Bool
+touchesFieldIn nodesOf env effects types fld@(st, f) s = not $ null
     [ ()
-    | Fix n <- subnodes s
+    | Fix n <- nodesOf s
     , case n of
         AssignExpr lhs _ _                              -> fieldOf env types lhs == Just fld
         UnaryExpr o x | o `elem` [C.UopIncr, C.UopDecr] -> fieldOf env types x == Just fld
@@ -434,10 +575,13 @@ touchesField env effects types fld@(st, f) s = not $ null
     foot = footprint env (Map.insert "$h" (CType st 1 []) types) (const True) (Path "$h" [Deref, Field f])
 
 writesPath :: Env -> Summaries -> Map Text CType -> Path -> Node -> Bool
-writesPath env effects types p s = case (pathSteps p, Map.lookup (pathRoot p) types) of
+writesPath = writesPathIn fallthroughNodes
+
+writesPathIn :: (Node -> [Node]) -> Env -> Summaries -> Map Text CType -> Path -> Node -> Bool
+writesPathIn nodesOf env effects types p s = case (pathSteps p, Map.lookup (pathRoot p) types) of
     ([], _) -> not $ null
         [ ()
-        | Fix n <- subnodes s
+        | Fix n <- nodesOf s
         , case n of
             AssignExpr lhs _ _                              -> pathOf lhs == Just p
             UnaryExpr o x | o `elem` [C.UopIncr, C.UopDecr] -> pathOf x == Just p
@@ -446,7 +590,7 @@ writesPath env effects types p s = case (pathSteps p, Map.lookup (pathRoot p) ty
         ]
     (steps, Just ty) -> case reverse steps of
         Field f : pre -> case foldM (pathStep env) ty (reverse pre) >>= structName env of
-            Just st -> touchesField env effects types (st, f) s
+            Just st -> touchesFieldIn nodesOf env effects types (st, f) s
             Nothing -> True
         _ -> True
     _ -> True

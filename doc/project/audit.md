@@ -549,14 +549,16 @@ without separating layer 4.
     elapsed, `130.67 GB` heap, `576.1 MB` max residency) has 0 errors in
     `toxcore` + `toxav` and 0 non-timing diff vs Fix #11 (`222` in
     `third_party/cmp`).
-  - *Follow-up* (`BufferSize/Env.hs`, `SameObjectsSpec.hs`): dropped both
-    heuristics from `reallocsOf` (removed the `allocSizes` parameter, `"realloc"`
-    name matching, and body-less `GNU_ALLOC_SIZE` mutable `void *` matching).
-    Kept `memory_realloc_cb` alongside `realloc` and `reallocarray` in
-    `builtinReallocs` as library knowledge; `mem_brealloc` and `mem_vrealloc`
-    are now inferred solely via `grow` from their bodies. Rewrote the two
-    body-less specs in `SameObjectsSpec.hs` to use wrapper functions with bodies
-    calling `memory_realloc_cb` and `realloc`.
+  - *Follow-up* (`BufferSize/Env.hs`, `SameObjectsSpec.hs`, `doc/model/trust.md`):
+    dropped both heuristics from `reallocsOf` (removed the `allocSizes`
+    parameter, `"realloc"` name matching, and body-less `GNU_ALLOC_SIZE` mutable
+    `void *` matching). Kept `memory_realloc_cb` alongside `realloc` and
+    `reallocarray` in `builtinReallocs` as library knowledge; `mem_brealloc` and
+    `mem_vrealloc` are now inferred solely via `grow` from their bodies. Rewrote
+    the two body-less specs in `SameObjectsSpec.hs` to use wrapper functions
+    with bodies calling `memory_realloc_cb` and `realloc`, and documented in
+    `doc/model/trust.md` that any other body-less `GNU_ALLOC_SIZE` declaration
+    is assumed to return fresh memory (`envFreshAllocs`).
 
 - [x] **Indirect / function-pointer calls ignored in `Lifetimes`
   (`Lifetimes.hs:1864-1868, 1998-2004, 2896-2897, 3138, 3462, 3667-3669, 4040`)
@@ -738,6 +740,67 @@ without separating layer 4.
       `hs-hic`, `testsuite`, and `-c opt` `hic-check` after fixing the 14
       shadowing warnings and removing unused `settleMoves` across
       `BufferSize.hs`, `Lifetimes.hs`, and `BufferSizeSpec.hs`).
+  - *Post-`d424d0b` follow-up* (`BufferSize.hs`, `Counted.hs`, `Effects.hs`,
+    `Lifetimes.hs`, `EffectsSpec.hs`, `LifetimesSpec.hs`, `doc/model/trust.md`):
+    - **Transitive `lvAlong` (`Lifetimes.hs`, `LifetimesSpec.hs`)**: added
+      `fLeftAlong :: Map Target Dangling` on `Facts` so truncated `lvAlong`
+      leftovers propagate transitively through intermediate wrappers that never
+      mention a place below the prefix (and fixed `clientFrees` to pass
+      `baseName (cxName ctx)`). Added failing-first 2-hop wrapper specs in
+      `LifetimesSpec.hs`; lower depth caps now only add widened reports.
+    - **Eliminated all `48` remaining false `Lifetimes` reports** (each backed
+      by failing-first specs in `EffectsSpec.hs` / `LifetimesSpec.hs`):
+      - `tox.c:1274` (`30` reports): added `freshLocals`, `freshFunctions`, and
+        `soleFreshFields` to `Effects.intoNew` so constructor stores through
+        private fresh pointers (such as `tox->m`) do not pollute `smClient`, and
+        lifted `isOpaqueStructArg` into `callEffectsWith.client` (`trust.md`
+        updated).
+      - `Group_c.frozen` (`safePopPairs`): added scope-aware `fallthroughNodes`
+        / `exitsAlways` (tracking `allowBreak`/`allowContinue` so nested loops
+        and `switch` statements never skip `break`/`continue` branches, and
+        requiring no following `Label` in exiting blocks), `touchesFieldIn` /
+        `writesPathIn` (using full `subnodes` for `guardedShrink` guard
+        conditions, `lockstepFor` loop conditions, and `zeroesCount` callee
+        tails where an early `return` returns to the caller), local alias writes
+        in `directSlot`, and `lockstepFor`/`zeroesCount` in `Counted.hs`;
+        exported `BufferSize.sizeOutside` so `Lifetimes.hs` runs
+        `Effects.summarise` on its own pre-`copiesPerTable` AST (fixing
+        `merge_sort` `Sort_Funcs` indirect targets); restricted `isPopGuard`
+        non-count operands with `isSteadyPath`.
+      - Swap-and-pop slot transfers, sentinel returns, and loop retirement (`16`
+        `frozen[*].object` / `peers[*].object` reports and `2`
+        `chats[*].{frozen,peers}` reports): added `fPopped`/`suPopped`/`FromPopped`
+        (with `calledWays.retirePop`, `solePopped` in `aliasedFrom`, and
+        popped-slot skipping in `freeing`, `calleeFollows`, `leftoversAt`, and
+        `joinFacts.freedOnOne`), `endsOf` `sentinelBound` + value-preserving
+        `preservesRet`, `TernaryExpr` propagation in `resultIn`/`cxResults`,
+        loop-local `cxResults` gated on `cxIndices` + `VarDeclStmt`
+        `retireIndexVar` before `walk`, `summaryOf` shallow (`<= 2` steps) and
+        0-step guard fallbacks when `ways` exceeds `maxWays`, and
+        `isForeignTarget` unwrapping `Older`.
+    - **Re-measured `maxSummaryFields`** on `-c opt` `c-toxcore` (`a0bcd34e0`,
+      with `toxav/toxav_old.c` and `maxUseFields = 6`; `222` unchanged in
+      `third_party/cmp`; `0` GHC warnings):
+      - `cap = 6`: `28` reports (`97.92s` CPU / `97.87s` elapsed, `126.33 GB`
+        heap, `608.4 MB` max residency) -- strict superset of `cap = 8`, adding
+        `17` truncation-widening reports (`Messenger.c:3177` x8,
+        `Messenger.c:3190` x5, `state.c:47` x2, `tox.c:882` x2).
+      - `cap = 8` (selected): `11` reports (`110.03s` CPU / `110.73s` elapsed,
+        `136.26 GB` heap, `602.4 MB` max residency) -- exact 0-line diff vs
+        `cap = 12` while saving `31.59s` (`-22.3%`), `34.13 GB` (`-20.0%`) heap,
+        and `150.4 MB` (`-20.0%`) max residency. Cost vs Fix #19 (`83.60s` /
+        `110.06 GB` / `628.9 MB`): `+26.43s` (`+31.6%`) CPU, `+26.20 GB`
+        (`+23.8%`) heap, `-26.5 MB` (`-4.2%`) max residency; vs `d424d0b`
+        (`96.45s` / `126.51 GB` / `640.3 MB`): `+13.58s` (`+14.1%`) CPU,
+        `+9.75 GB` (`+7.7%`) heap, `-37.9 MB` (`-5.9%`) max residency.
+      - `cap = 12`: `11` reports (`141.61s` CPU / `141.51s` elapsed, `170.40 GB`
+        heap, `752.7 MB` max residency).
+    - **Final `11` reports at `maxSummaryFields = 8`** (`0` `Lifetimes` reports,
+      `0` false reports): strictly the `11` verified Win64 LLP64/HANDLE findings
+      (`10` `net_crypto.c:2606-2652`, `1` `os_event.c:298`).
+    - **Testsuite**: `bazel test //hs-hic:testsuite` passes (`2459 examples, 0
+      failures, 15 pending` in `31.0s`; `0` GHC warnings across `testsuite` and
+      `-c opt` `hic-check`).
 
 - [x] **Other `Lifetimes.hs` soundness gaps [HIGH]**
   - `leftoversAt.inside` (`3839`) omits `fMoved` (unlike `heldObjects` at

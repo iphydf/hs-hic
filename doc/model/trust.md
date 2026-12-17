@@ -31,6 +31,11 @@ undocumented.
 - On Windows XP and later, `QueryPerformanceFrequency` always succeeds and
   writes a strictly positive frequency (counts per second) to
   `lpFrequency->QuadPart` (`outFieldAtLeast`).
+- Reallocators are seeded from `Env.builtinReallocs` (`realloc`,
+  `reallocarray`, and `memory_realloc_cb`, which has no body) and inferred
+  transitively from wrapper function bodies (`reallocsOf`). Any other
+  declaration carrying `GNU_ALLOC_SIZE` without a visible body is assumed to
+  return fresh memory (`envFreshAllocs`).
 - We trust casts required by OS interfaces (`Platform`) according to each
   interface contract.
 - Code between `//!TOKSTYLE-` and `//!TOKSTYLE+` isn't looked at: it's the
@@ -54,8 +59,9 @@ undocumented.
   cause the side effects of those functions. We exclude running the event
   loop and freeing the instance because the API forbids both inside
   callbacks (`notFromCallbacks`). A client callback with no internal targets
-  never writes raw bytes through pointers to opaque structs (structs not
-  defined in public headers or their includes); it must use public functions.
+  never writes through pointers to opaque structs (including raw bytes) whose
+  definitions are absent from public headers and their includes; it must use
+  public functions.
 - `qsort` passes elements matching the requested element size to the
   comparator.
 - With that list, a function that nothing in the program calls or takes
