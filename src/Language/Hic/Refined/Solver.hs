@@ -2,6 +2,7 @@
 {-# LANGUAGE DeriveGeneric       #-}
 {-# LANGUAGE GADTs               #-}
 {-# LANGUAGE LambdaCase          #-}
+{-# LANGUAGE MagicHash           #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StrictData          #-}
 module Language.Hic.Refined.Solver
@@ -25,6 +26,8 @@ import qualified Data.Set                         as Set
 import           Data.Text                        (Text)
 import           Data.Word                        (Word32)
 import qualified Debug.Trace                      as Debug
+import           GHC.Exts                         (isTrue#,
+                                                   reallyUnsafePtrEquality#)
 import           GHC.Generics                     (Generic)
 import           Language.Cimple                  (Lexeme (..))
 import qualified Language.Cimple                  as C
@@ -97,7 +100,7 @@ solve :: Registry Word32
 solve registry nodes constraints terminals =
     let constraintMap = Map.fromList [ (constraintState c, constraintPathContext c) | c <- constraints ]
         topLevel = Map.keysSet constraintMap
-    in case worklist (baseEnv registry nodes terminals) True 0 Map.empty Map.empty constraintMap emptyRefinements topLevel Set.empty IntMap.empty Map.empty of
+    in case worklist (baseEnv registry nodes terminals) True 0 [] Map.empty constraintMap emptyRefinements topLevel Set.empty IntMap.empty Map.empty of
         (_, Just ps, _, _, _)    -> Left ps
         (_, Nothing, refs, _, _) -> Right refs
 
@@ -126,8 +129,14 @@ solveAll registry nodes definitions constraints terminals =
         declared = [ (variableKey nodes 0 tid, ty) | (var, ty) <- definitions, Just (AnyRigidNodeF (RObject (VVar tid _) _)) <- [Map.lookup var nodes] ]
         initialRefs = clearChanged (foldr (uncurry setRefinement) emptyRefinements declared)
         env = (baseEnv registry nodes terminals) { teFixed = IntSet.fromList (map fst declared) }
-        (results, _, refs, steps, origins) =
-            worklist env False 0 Map.empty Map.empty constraintMap initialRefs topLevel Set.empty IntMap.empty Map.empty
+        (results, _, refs, steps, originsByFile) =
+            worklist env False 0 [] Map.empty constraintMap initialRefs topLevel Set.empty IntMap.empty Map.empty
+        byFile = Map.fromListWith (IntMap.unionWith (+)) originsByFile
+        origins = Map.fromDistinctAscList
+            [ ((f, ln), n)
+            | (f, lm) <- Map.toAscList byFile
+            , (ln, n) <- IntMap.toAscList lm
+            ]
     in (finalConflicts results topLevel, refs, steps, origins)
 
 -- | Build the shared 'TransitionEnv' with graph indexes precomputed once;
@@ -171,17 +180,39 @@ finalConflicts results = go Set.empty [] . map (\c -> (c, c)) . Set.toList
       where
         seen' = Set.insert ps seen
 
+-- | Increment the step count for @(file, line)@ in a move-to-front per-file
+-- table. Searching by pointer equality first avoids scanning shared path
+-- prefixes when states from the same file are processed together.
+incOrigin :: Maybe FilePath -> Int -> [(Maybe FilePath, IntMap Int)] -> [(Maybe FilePath, IntMap Int)]
+incOrigin f !line = \case
+    (g, m) : xs | sameFilePtr f g -> (g, IntMap.insertWith (+) line 1 m) : xs
+    xs -> case pick sameFilePtr xs of
+        Just (g, m, rest) -> (g, IntMap.insertWith (+) line 1 m) : rest
+        Nothing -> case pick (==) xs of
+            Just (g, m, rest) -> (g, IntMap.insertWith (+) line 1 m) : rest
+            Nothing           -> (f, IntMap.singleton line 1) : xs
+  where
+    sameFilePtr Nothing Nothing   = True
+    sameFilePtr (Just a) (Just b) = isTrue# (reallyUnsafePtrEquality# a b)
+    sameFilePtr _ _               = False
+    pick _ [] = Nothing
+    pick eq (p@(g, m) : rest)
+        | eq f g    = Just (g, m, rest)
+        | otherwise = case pick eq rest of
+            Just (g', m', rest') -> Just (g', m', p : rest')
+            Nothing              -> Nothing
+
 -- | Core fixpoint worklist loop. Steps states until no unvisited state remains
 -- and no refinement changes invalidate previous steps. When @stopAtFirst@ is
 -- @True@, halts immediately on the first conflict.
-worklist :: TransitionEnv Word32 -> Bool -> Int -> Map (Maybe FilePath, Int) Int -> Results
+worklist :: TransitionEnv Word32 -> Bool -> Int -> [(Maybe FilePath, IntMap Int)] -> Results
             -> Map ProductState PathContext
             -> MappingRefinements
             -> Set ProductState
             -> Set ProductState
             -> IntMap (Set ProductState)
             -> Map ProductState IntSet
-            -> (Results, Maybe ProductState, MappingRefinements, Int, Map (Maybe FilePath, Int) Int)
+            -> (Results, Maybe ProductState, MappingRefinements, Int, [(Maybe FilePath, IntMap Int)])
 worklist env0 stopAtFirst !steps !origins !results constraints !refs work visited deps revDeps
     | Set.null work = (results, Nothing, refs, steps, origins)
     | otherwise =
@@ -197,7 +228,8 @@ worklist env0 stopAtFirst !steps !origins !results constraints !refs work visite
 
                    -- Special handling for CInherit: Don't refine psNodeR
                    (result, !newRefsStep, psDeps) = step env ps (clearChanged refs)
-                   !origins' = Map.insertWith (+) (psFile ps, maybe 0 (\(L (C.AlexPn _ line _) _ _) -> line) (psOrigin ps)) 1 origins
+                   !line = maybe 0 (\(L (C.AlexPn _ l _) _ _) -> l) (psOrigin ps)
+                   !origins' = incOrigin (psFile ps) line origins
 
                    -- Update dependency tracking
                    oldDeps = Map.findWithDefault IntSet.empty ps revDeps

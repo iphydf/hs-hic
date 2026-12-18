@@ -1,12 +1,19 @@
 {-# LANGUAGE LambdaCase        #-}
+{-# LANGUAGE MagicHash         #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms   #-}
 {-# LANGUAGE StrictData        #-}
 
 -- | Memory locations tracked like variables: struct fields, array elements
 -- indexed by a variable, constant, or another path, and pointer dereferences.
 module Language.Hic.Refined.BufferSize.Paths
-    ( Step (..)
+    ( Step (Field, Deref, Index, IndexAt)
     , Path (..)
+    , stepHash
+    , stepsHash
+    , eqSteps
+    , cmpSteps
+    , lexCmpSteps
     , pathOf
     , readPathOf
     , pathName
@@ -16,54 +23,171 @@ module Language.Hic.Refined.BufferSize.Paths
     ) where
 
 import           Data.Fix        (Fix (..))
-import           Data.List       (isPrefixOf)
+import           Data.Hashable   (hashWithSalt)
+import           Data.List       (foldl', isPrefixOf)
 import           Data.Text       (Text)
+import           GHC.Exts        (isTrue#, reallyUnsafePtrEquality#)
 import           Language.Cimple (Lexeme (..), NodeF (..))
 import qualified Language.Cimple as C
 
+-- | One access step in a memory path. Each constructor carries an unpacked
+-- structural hash so 'Eq', 'Ord', and compound-key hashing avoid repeated
+-- 'Text' scans.
 data Step
-    = Field Text
+    = Field# {-# UNPACK #-} !Int Text
     | Deref
-    | Index Text Bool
+    | Index# {-# UNPACK #-} !Int Text Bool
       -- ^ Array element at a variable ('True') or literal ('False') index.
-    | IndexAt Path
+    | IndexAt# {-# UNPACK #-} !Int Path
       -- ^ Array element indexed by a compound path ('readPathOf').
-    deriving (Show, Eq, Ord)
+
+stepHash :: Step -> Int
+stepHash = \case
+    Field# h _     -> h
+    Deref          -> 12
+    Index# h _ _   -> h
+    IndexAt# h _   -> h
+{-# INLINE stepHash #-}
+
+stepsHash :: Int -> [Step] -> Int
+stepsHash = foldl' (\h s -> hashWithSalt h (stepHash s))
+{-# INLINE stepsHash #-}
+
+pattern Field :: Text -> Step
+pattern Field f <- Field# _ f
+  where Field f = Field# (hashWithSalt 11 f) f
+
+pattern Index :: Text -> Bool -> Step
+pattern Index t b <- Index# _ t b
+  where Index t b = Index# (hashWithSalt (hashWithSalt 13 t) b) t b
+
+pattern IndexAt :: Path -> Step
+pattern IndexAt p <- IndexAt# _ p
+  where IndexAt p@(Path r st) = IndexAt# (stepsHash (hashWithSalt 14 r) st) p
+
+{-# COMPLETE Field, Deref, Index, IndexAt #-}
+
+instance Show Step where
+    showsPrec d = \case
+        Field# _ f   -> showParen (d > 10) $ showString "Field " . showsPrec 11 f
+        Deref        -> showString "Deref"
+        Index# _ t b -> showParen (d > 10) $ showString "Index " . showsPrec 11 t . showChar ' ' . showsPrec 11 b
+        IndexAt# _ p -> showParen (d > 10) $ showString "IndexAt " . showsPrec 11 p
+
+instance Eq Step where
+    a == b
+        | isTrue# (reallyUnsafePtrEquality# a b) = True
+        | stepHash a /= stepHash b = False
+        | otherwise = eqStep a b
+    {-# INLINE (==) #-}
+
+eqStep :: Step -> Step -> Bool
+eqStep (Field# _ a) (Field# _ b)       = isTrue# (reallyUnsafePtrEquality# a b) || a == b
+eqStep Deref Deref                     = True
+eqStep (Index# _ t b) (Index# _ t' b') = b == b' && (isTrue# (reallyUnsafePtrEquality# t t') || t == t')
+eqStep (IndexAt# _ a) (IndexAt# _ b)   = a == b
+eqStep _ _                             = False
+
+instance Ord Step where
+    compare a b
+        | isTrue# (reallyUnsafePtrEquality# a b) = EQ
+        | otherwise = case compare (stepHash a) (stepHash b) of
+            EQ -> cmpStep a b
+            o  -> o
+    {-# INLINE compare #-}
+
+cmpStep :: Step -> Step -> Ordering
+cmpStep (Field# _ a) (Field# _ b)       = if isTrue# (reallyUnsafePtrEquality# a b) then EQ else compare a b
+cmpStep Deref Deref                     = EQ
+cmpStep (Index# _ t b) (Index# _ t' b') = (if isTrue# (reallyUnsafePtrEquality# t t') then EQ else compare t t') <> compare b b'
+cmpStep (IndexAt# _ a) (IndexAt# _ b)   = lexCmpPath a b
+cmpStep a b                             = compare (stepTag a) (stepTag b)
+  where
+    stepTag :: Step -> Int
+    stepTag = \case
+        Field#{}   -> 0
+        Deref      -> 1
+        Index#{}   -> 2
+        IndexAt#{} -> 3
+
+-- | Compare two step lists lexicographically by constructor and field text
+-- (ignoring hashes), for deterministic canonical path selection.
+lexCmpSteps :: [Step] -> [Step] -> Ordering
+lexCmpSteps a b
+    | isTrue# (reallyUnsafePtrEquality# a b) = EQ
+    | otherwise = go a b
+  where
+    go [] []             = EQ
+    go [] _              = LT
+    go _ []              = GT
+    go (x : xs) (y : ys) = case cmpStep x y of
+        EQ -> go xs ys
+        o  -> o
+
+lexCmpPath :: Path -> Path -> Ordering
+lexCmpPath (Path r s) (Path r' s') = compare r r' <> lexCmpSteps s s'
+
+eqSteps :: [Step] -> [Step] -> Bool
+eqSteps a b
+    | isTrue# (reallyUnsafePtrEquality# a b) = True
+    | otherwise = a == b
+{-# INLINE eqSteps #-}
+
+cmpSteps :: [Step] -> [Step] -> Ordering
+cmpSteps a b
+    | isTrue# (reallyUnsafePtrEquality# a b) = EQ
+    | otherwise = compare a b
+{-# INLINE cmpSteps #-}
 
 data Path = Path
     { pathRoot  :: Text
     , pathSteps :: [Step]
     }
-    deriving (Show, Eq, Ord)
+    deriving (Show)
+
+instance Eq Path where
+    a@(Path r s) == b@(Path r' s')
+        | isTrue# (reallyUnsafePtrEquality# a b) = True
+        | otherwise = r == r' && eqSteps s s'
+    {-# INLINE (==) #-}
+
+instance Ord Path where
+    compare a@(Path r s) b@(Path r' s')
+        | isTrue# (reallyUnsafePtrEquality# a b) = EQ
+        | otherwise = case compare r r' of
+            EQ -> cmpSteps s s'
+            o  -> o
+    {-# INLINE compare #-}
 
 pathOf :: C.Node (Lexeme Text) -> Maybe Path
-pathOf (Fix node) = case node of
-    VarExpr (L _ _ v)                             -> Just (Path v [])
-    ParenExpr e                                   -> pathOf e
-    PointerAccess b (L _ _ f)                     -> step [Deref, Field f] b
-    MemberAccess b (L _ _ f)                      -> step [Field f] b
-    UnaryExpr C.UopDeref b                        -> step [Deref] b
-    ArrayAccess b (Fix (VarExpr (L _ _ i)))       -> step [Index i True] b
-    ArrayAccess b (Fix (LiteralExpr _ (L _ _ i))) -> step [Index i False] b
-    _                                             -> Nothing
+pathOf = go []
   where
-    step s b = (\p -> p { pathSteps = pathSteps p ++ s }) <$> pathOf b
+    go acc (Fix node) = case node of
+        VarExpr (L _ _ v)                             -> Just (Path v acc)
+        ParenExpr e                                   -> go acc e
+        PointerAccess b (L _ _ f)                     -> go (Deref : Field f : acc) b
+        MemberAccess b (L _ _ f)                      -> go (Field f : acc) b
+        UnaryExpr C.UopDeref b                        -> go (Deref : acc) b
+        ArrayAccess b (Fix (VarExpr (L _ _ i)))       -> go (Index i True : acc) b
+        ArrayAccess b (Fix (LiteralExpr _ (L _ _ i))) -> go (Index i False : acc) b
+        _                                             -> Nothing
 
 -- | Extract a path, allowing array indices that are themselves compound paths
 -- (e.g. @a[b->i]@, referring to the same element while neither path changes).
 readPathOf :: C.Node (Lexeme Text) -> Maybe Path
-readPathOf (Fix node) = case node of
-    ParenExpr e                -> readPathOf e
-    PointerAccess b (L _ _ f)  -> step [Deref, Field f] b
-    MemberAccess b (L _ _ f)   -> step [Field f] b
-    UnaryExpr C.UopDeref b     -> step [Deref] b
-    ArrayAccess b i            -> case unFix i of
-        VarExpr (L _ _ v)       -> step [Index v True] b
-        LiteralExpr _ (L _ _ v) -> step [Index v False] b
-        _                       -> readPathOf i >>= \q -> if null (pathSteps q) then Nothing else step [IndexAt q] b
-    _                          -> pathOf (Fix node)
+readPathOf = go []
   where
-    step s b = (\p -> p { pathSteps = pathSteps p ++ s }) <$> readPathOf b
+    go acc (Fix node) = case node of
+        VarExpr (L _ _ v)         -> Just (Path v acc)
+        ParenExpr e               -> go acc e
+        PointerAccess b (L _ _ f) -> go (Deref : Field f : acc) b
+        MemberAccess b (L _ _ f)  -> go (Field f : acc) b
+        UnaryExpr C.UopDeref b    -> go (Deref : acc) b
+        ArrayAccess b i           -> case unFix i of
+            VarExpr (L _ _ v)       -> go (Index v True : acc) b
+            LiteralExpr _ (L _ _ v) -> go (Index v False : acc) b
+            _                       -> readPathOf i >>= \q -> if null (pathSteps q) then Nothing else go (IndexAt q : acc) b
+        _                         -> Nothing
 
 -- | Format a path in C syntax.
 pathName :: Path -> Text

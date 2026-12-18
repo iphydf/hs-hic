@@ -46,6 +46,7 @@ import           Data.Set                                (Set)
 import qualified Data.Set                                as Set
 import           Data.Text                               (Text)
 import qualified Data.Text                               as T
+import qualified Data.Text.Read                          as TR
 import           Language.Cimple                         (Lexeme (..),
                                                           NodeF (..))
 import qualified Language.Cimple                         as C
@@ -54,7 +55,9 @@ import           Language.Hic.Core.CFG                   (CFG, CFGNode (..),
 import           Language.Hic.Refined.BufferSize.Env     (CType (..), Env (..),
                                                           ParamPlace (..),
                                                           addressedRoot,
-                                                          declType, isConstType,
+                                                          declType,
+                                                          functionDefns,
+                                                          isConstType,
                                                           isFreshAlloc,
                                                           isNullptr,
                                                           resolveType, stripped,
@@ -63,9 +66,9 @@ import           Language.Hic.Refined.BufferSize.Env     (CType (..), Env (..),
                                                           typeOfExpr, typesIn,
                                                           unaryFields)
 import           Language.Hic.Refined.BufferSize.Paths   (Path (..), Step (..),
-                                                          pathVars, readPathOf)
+                                                          lexCmpSteps, pathVars,
+                                                          readPathOf)
 import qualified Language.Hic.Refined.Inference.Platform as Platform
-import           Text.Read                               (readMaybe)
 
 type Node = C.Node (Lexeme Text)
 
@@ -140,7 +143,7 @@ functions env nodes =
         , fnBody = body
         , fnChanged = changedInWith env (typesIn env params body) body
         }
-    | Fix (FunctionDefn scope (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- concatMap subnodes nodes
+    | Fix (FunctionDefn scope (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- concatMap functionDefns nodes
     ]
 
 changedIn :: Node -> Set Text
@@ -292,7 +295,7 @@ aliasesIn env returned params fn = Map.fromList locals <> params
     -- index) with the corresponding argument variable, or @"*"@ if the
     -- argument is not a plain variable.
     argIndex args = \case
-        Index i True | Just k <- T.stripPrefix "#" i >>= readMaybe . T.unpack ->
+        Index i True | Just s <- T.stripPrefix "#" i, Right (k, rest) <- TR.decimal s, T.null rest ->
             case lookup (k :: Int) (zip [0 ..] args) of
                 Just (Fix (VarExpr (L _ _ v))) -> Index v True
                 _                              -> Index "*" True
@@ -327,9 +330,13 @@ paramAliases env returned fns nodes = Map.fromList
     callerAliases = Map.fromList [ (fnName fn, aliasesIn env returned Map.empty fn) | fn <- fns ]
     -- Functions referenced outside a direct call may escape and be called
     -- indirectly.
-    escaping = Map.keysSet $ Map.filter (> 0) $ Map.unionWith (+)
-        (Map.fromListWith (+) [ (f, 1 :: Int) | n <- nodes, Fix (VarExpr (L _ _ f)) <- subnodes n, Set.member f names ])
-        (Map.fromListWith (+) [ (f, -1) | n <- nodes, Fix (FunctionCall (Fix (VarExpr (L _ _ f))) _) <- subnodes n ])
+    escaping = Map.keysSet $ Map.filter (> 0) $ foldl' countEsc Map.empty (concatMap subnodes nodes)
+      where
+        countEsc acc (Fix (VarExpr (L _ _ f)))
+            | Set.member f names = Map.insertWith (+) f (1 :: Int) acc
+        countEsc acc (Fix (FunctionCall (Fix (VarExpr (L _ _ f))) _))
+            | Set.member f names = Map.insertWith (+) f (-1) acc
+        countEsc acc _ = acc
     -- If argument @j@ is the address of a path rooted at a dereference of
     -- caller variable @r@ passed uniquely as argument @i@, returns
     -- @(i, wildcardedSteps)@.
@@ -395,42 +402,43 @@ storesOf env fns nodes = Stores
             (\types x -> maybe [] pure (fieldOf env types x)) [ (fnTypes fn, fnBody fn) | fn <- fns ] nodes
         , stInitialised = Map.fromListWith (++)
             [ (field, [(mFn, val)])
-            | (mFn, ns) <- (Nothing, concatMap topSubnodes nodes) : [ (Just (fnName fn), subnodes (fnBody fn)) | fn <- fns ]
+            | (mFn, ns) <- (Nothing, concatMap topSubnodes nodes) : [ (Just (fnName fn), bNodes) | (fn, bNodes) <- fnBodyNodes ]
             , (field, val) <- initScan ns
             ]
         , stWhole = whole
         , stCopied = Set.fromList $
             [ st | (st, ss) <- Map.toList whole, or [ not (zeroIn zeroGlobals rhs) | (_, _, rhs) <- ss ] ]
             ++ [ st
-               | fn <- fns
-               , Fix (VarDeclStmt (Fix (VarDecl ty _ [])) (Just rhs)) <- subnodes (fnBody fn)
+               | (_, bNodes) <- fnBodyNodes
+               , Fix (VarDeclStmt (Fix (VarDecl ty _ [])) (Just rhs)) <- bNodes
                , case unFix (stripped rhs) of { InitialiserList{} -> False; CompoundLiteral{} -> False; _ -> True }
                , not (zeroIn zeroGlobals rhs)
                , Just st <- [structName env (typeOfDecl ty)]
                ]
             ++ [ st
-               | fn <- fns
-               , Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) <- subnodes (fnBody fn)
+               | (fn, bNodes) <- fnBodyNodes
+               , Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args) <- bNodes
                , Just (to, _) <- [Platform.copiesBytes f]
                , Just arg <- [lookup to (zip [0 ..] args)]
                , Just t <- [typeOfExpr env (fnTypes fn) (stripped arg)]
                , Just st <- [structName env =<< pathStep env t Deref]
                ]
         , stZeros = zeroGlobals
-        , stFresh = Map.fromList [ (fnName fn, freshIn fn) | fn <- fns ]
+        , stFresh = Map.fromList [ (fnName fn, freshIn fn bNodes) | (fn, bNodes) <- fnBodyNodes ]
         }
   where
+    fnBodyNodes = [ (fn, subnodes (fnBody fn)) | fn <- fns ]
     zeroGlobals = Set.fromList
         [ g
         | n <- nodes
-        , (ty, g, e) <- [ (ty, g, e) | Fix (ConstDefn _ ty (L _ _ g) e) <- subnodes n ]
+        , (ty, g, e) <- [ (ty, g, e) | Fix (ConstDefn _ ty (L _ _ g) e) <- topSubnodes n ]
             ++ [ (ty, g, e) | Fix (VarDeclStmt (Fix (VarDecl ty (L _ _ g) [])) (Just e)) <- n : concat [ ns | Fix (Group ns) <- [n] ] ]
         -- Indirect writes through a pointer can mutate a non-@const@ global.
         , isConstType ty
         , zeros e
         , Set.notMember g stored
         ]
-    all' = [ (fn, lhs, rhs) | fn <- fns, Fix (AssignExpr lhs _ rhs) <- subnodes (fnBody fn) ]
+    all' = [ (fn, lhs, rhs) | (fn, bNodes) <- fnBodyNodes, Fix (AssignExpr lhs _ rhs) <- bNodes ]
     whole = Map.fromListWith (++)
         [ (st, [s]) | s@(fn, lhs, _) <- all', Just st <- [structName env =<< typeOfExpr env (fnTypes fn) lhs] ]
     stored = Set.fromList [ pathRoot p | (_, lhs, _) <- all', Just p <- [readPathOf lhs] ]
@@ -439,19 +447,26 @@ storesOf env fns nodes = Stores
         Fix (ArrayAccess _ _)        -> True
         Fix (ParenExpr x)            -> isThrough x
         _                            -> False
-    freshIn fn = Set.fromList
+    freshIn fn bNodes = Set.fromList
         [ v
-        | v <- Map.keys (fnTypes fn)
-        , v `notElem` fnParams fn
-        , Set.notMember v (addressedIn fn)
-        , let values = [ e | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v') [])) (Just e)) <- subnodes (fnBody fn), v' == v ]
-                ++ [ e | Fix (AssignExpr (Fix (VarExpr (L _ _ v'))) _ e) <- subnodes (fnBody fn), v' == v ]
-        , not (null values)
+        | (v, values) <- Map.toList valuesByVar
+        , Map.member v (fnTypes fn)
+        , Set.notMember v params
+        , Set.notMember v addressed
         , all allocated values
         ]
-    addressedIn fn = Set.fromList [ w | Fix (UnaryExpr C.UopAddress x) <- subnodes (fnBody fn), Just w <- [addressedRoot isPtr x] ]
       where
+        params = Set.fromList (fnParams fn)
+        addressed = Set.fromList [ w | Fix (UnaryExpr C.UopAddress x) <- bNodes, Just w <- [addressedRoot isPtr x] ]
         isPtr v = maybe True (\t -> let t' = resolveType env t in ctPointers t' > 0 && null (ctDims t')) (Map.lookup v (fnTypes fn))
+        valuesByVar = Map.fromListWith (++)
+            [ (v, [e])
+            | Fix node <- bNodes
+            , (v, e) <- case node of
+                VarDeclStmt (Fix (VarDecl _ (L _ _ v') [])) (Just e') -> [(v', e')]
+                AssignExpr (Fix (VarExpr (L _ _ v'))) _ e'            -> [(v', e')]
+                _                                                     -> []
+            ]
     allocated e = isFreshAlloc env e || isNullptr (stripped e)
     initScan ns = concat
         [ case node of
@@ -855,7 +870,7 @@ settled env cfgOf stores fn at (Same st _ short) = and
 -- second: fewer steps first, then in 'Step' order. Canonical names are the
 -- smallest in this order.
 smallerPath :: Path -> Path -> Bool
-smallerPath (Path _ a) (Path _ b) = (length a, a) < (length b, b)
+smallerPath (Path _ a) (Path _ b) = (compare (length a) (length b) <> lexCmpSteps a b) == LT
 
 -- | Struct fields traversed by @steps@ starting from an instance of @st@,
 -- paired with their enclosing struct name.

@@ -1,4 +1,5 @@
 {-# LANGUAGE LambdaCase            #-}
+{-# LANGUAGE MagicHash             #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings     #-}
 {-# LANGUAGE StrictData            #-}
@@ -24,6 +25,8 @@ module Language.Hic.Refined.Nullability
     , analyseNullability
     , checkNullability
     , nullErrors
+    , nullFiles
+    , nullEnv
     , notNullAt
     , notNullReturned
     , unscopeNullUse
@@ -35,6 +38,7 @@ import           Control.Monad.Identity                   (Identity (..))
 import           Data.Containers.ListUtils                (nubOrd)
 import           Data.Fix                                 (Fix (..))
 import           Data.Foldable                            (toList)
+import qualified Data.IntMap.Strict                       as IntMap
 import           Data.List                                (foldl', inits,
                                                            mapAccumL, nub,
                                                            tails)
@@ -46,6 +50,8 @@ import           Data.Maybe                               (catMaybes, fromMaybe,
 import qualified Data.Set                                 as Set
 import           Data.Text                                (Text)
 import qualified Data.Text                                as T
+import           GHC.Exts                                 (isTrue#,
+                                                           reallyUnsafePtrEquality#)
 import           Language.Cimple                          (Lexeme (..),
                                                            NodeF (..))
 import qualified Language.Cimple                          as C
@@ -62,6 +68,7 @@ import           Language.Hic.Core.Errors                 (Context (..),
 import           Language.Hic.Refined.BufferSize          (Known (..), Sizes,
                                                            leastBefore,
                                                            sizeClosed,
+                                                           sizeDesugared,
                                                            sizeExternal,
                                                            sizeSummaries,
                                                            sizeUnreached,
@@ -71,7 +78,9 @@ import           Language.Hic.Refined.BufferSize.Env      (CType (..), Env (..),
                                                            Param (..),
                                                            Signature (..),
                                                            changesNothing,
-                                                           collectEnv, declType,
+                                                           collectEnv,
+                                                           declSubnodes,
+                                                           declType,
                                                            envConstRange,
                                                            integerType,
                                                            isFreshAlloc,
@@ -81,13 +90,14 @@ import           Language.Hic.Refined.BufferSize.Env      (CType (..), Env (..),
                                                            localsOf,
                                                            resolveType,
                                                            structsWithin,
-                                                           subnodes, typeOfExpr)
+                                                           subnodes,
+                                                           topSubnodes,
+                                                           typeOfExpr)
 import           Language.Hic.Refined.BufferSize.Integers (IntType (..),
                                                            Range (..),
                                                            parseIntLiteral)
 import           Language.Hic.Refined.BufferSize.Paths
-import           Language.Hic.Refined.Desugar             (desugar,
-                                                           unscopeStatic)
+import           Language.Hic.Refined.Desugar             (unscopeStatic)
 import           Language.Hic.Refined.Effects             (Loc (..), Summaries,
                                                            callEffects,
                                                            expandIn, footprint,
@@ -246,7 +256,7 @@ typedefDims arrays (Fix t) = case t of
 arrayTypedefs :: [C.Node (Lexeme Text)] -> Map Text Int
 arrayTypedefs nodes = go (4 :: Int) Map.empty
   where
-    defs = [ (name, ty, length dims) | Fix (Typedef ty (L _ _ name) dims) <- concatMap subnodes nodes ]
+    defs = [ (name, ty, length dims) | Fix (Typedef ty (L _ _ name) dims) <- concatMap topSubnodes nodes ]
     go n known
         | n <= 0 || next == known = known
         | otherwise = go (n - 1) next
@@ -295,14 +305,14 @@ declsOf nodes = Decls
     -- inherits that typedef's contract.
     declaredAs =
         [ (name, c)
-        | Fix (CallbackDecl (L _ _ t) (L _ _ name)) <- concatMap subnodes nodes
+        | Fix (CallbackDecl (L _ _ t) (L _ _ name)) <- concatMap topSubnodes nodes
         , Just c <- [Map.lookup t contracts]
         ]
-    prototypes (Fix node) = case node of
-        FunctionPrototype ret (L _ _ name) params ->
-            let ps = filter isParam params
-            in [(name, Contract (map paramShape ps) (typeShape ret) (map paramWritableElem ps))]
-        _ -> concatMap prototypes (toList node)
+    prototypes n =
+        [ (name, Contract (map paramShape ps) (typeShape ret) (map paramWritableElem ps))
+        | Fix (FunctionPrototype ret (L _ _ name) params) <- declSubnodes n
+        , let ps = filter isParam params
+        ]
     isParam (Fix p) = case p of
         TyStd{} -> False
         _       -> True
@@ -405,7 +415,12 @@ data Facts
     | Facts (Map Text Entry)
       -- ^ Map printed path names to 'Entry'. We omit entries that match the
       -- declared state and have no copy or zero-guard metadata.
-    deriving (Show, Eq)
+    deriving (Show)
+
+instance Eq Facts where
+    Unreached == Unreached = True
+    Facts a == Facts b     = isTrue# (reallyUnsafePtrEquality# a b) || a == b
+    _ == _                 = False
 
 joinFacts :: Facts -> Facts -> Facts
 joinFacts = joinFactsWith [] []
@@ -519,6 +534,7 @@ instance DataFlow Identity Ctx Text Facts () where
     emptyFacts _ = return Unreached
     join _ a b = return (joinFacts a b)
     transfer ctx _ k facts stmt = return (fst (stepStmt (knowing (cxKnown ctx k stmt) ctx) facts stmt), Set.empty)
+    pureTransfer _ = True
 
 functionsIn :: Env -> Decls -> Summaries -> C.Node (Lexeme Text) -> [(Ctx Text, C.AlexPosn, C.Node (Lexeme Text))]
 functionsIn env decls summaries n@(Fix node) = case node of
@@ -529,12 +545,13 @@ functionsIn env decls summaries n@(Fix node) = case node of
                   ] `withDeclared` Map.lookup name (dFunctions decls)
             ownTypes = Map.fromList [ (p, ty) | (p, ty, _) <- own ]
             localTypes = Map.fromList (localsOf env (ownTypes <> envGlobals env) body)
+            bodyNodes = subnodes body
             localShapes = Map.fromList (concat
                 [ case local of
                     VarDecl ty (L _ _ v) dims -> [(v, declShapeWith (dArrays decls) False ty dims)]
                     VLA _ (L _ _ v) _         -> [(v, [DeclNonnull])]
                     _                         -> []
-                | Fix local <- subnodes body ])
+                | Fix local <- bodyNodes ])
             types = Map.unions [localTypes, ownTypes, envGlobals env]
             shapes = Map.unions [localShapes, Map.fromList [ (p, s) | (p, _, s) <- own ], dGlobals decls]
             ownNames = Map.keysSet localTypes <> Map.keysSet ownTypes
@@ -554,33 +571,34 @@ functionsIn env decls summaries n@(Fix node) = case node of
                 | (p, len) <- paramLengths
                 , not (any (`Set.member` (assigned <> escaped)) [p, len])
                 ]
-            assignedTo = [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- subnodes body ]
-                ++ [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- subnodes body, o `elem` [C.UopIncr, C.UopDecr] ]
+            assignedTo = Set.fromList $
+                [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- bodyNodes ]
+                ++ [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- bodyNodes, o `elem` [C.UopIncr, C.UopDecr] ]
             bound = Map.fromList
                 [ (v, call)
-                | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just call@(Fix FunctionCall{}))) <- subnodes body
-                , v `notElem` assignedTo ]
-            addressed = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (UnaryExpr C.UopAddress (Fix (VarExpr (L _ _ v)))) <- subnodes body ]
-            givenToCalls = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (FunctionCall _ args) <- subnodes body, Fix (UnaryExpr C.UopAddress (Fix (VarExpr (L _ _ v)))) <- args ]
-            outVars = Set.fromList [ v | (v, 1) <- Map.toList addressed, Map.lookup v givenToCalls == Just 1, v `notElem` assignedTo ]
+                | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) [])) (Just call@(Fix FunctionCall{}))) <- bodyNodes
+                , Set.notMember v assignedTo ]
+            addressed = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (UnaryExpr C.UopAddress (Fix (VarExpr (L _ _ v)))) <- bodyNodes ]
+            givenToCalls = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (FunctionCall _ args) <- bodyNodes, Fix (UnaryExpr C.UopAddress (Fix (VarExpr (L _ _ v)))) <- args ]
+            outVars = Set.fromList [ v | (v, 1) <- Map.toList addressed, Map.lookup v givenToCalls == Just 1, Set.notMember v assignedTo ]
             outCalls = Map.fromList
                 [ (x, (f, k, v))
                 | (v, Fix (FunctionCall (Fix (VarExpr (L _ _ f))) args)) <- Map.toList bound
                 , (k, Fix (UnaryExpr C.UopAddress (Fix (VarExpr (L _ _ x))))) <- zip [0 ..] args
                 , Set.member x outVars ]
-            givenBare = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (FunctionCall _ args) <- subnodes body, Fix (VarExpr (L _ _ v)) <- args ]
-            storedThrough = [ v | assign@(Fix (AssignExpr (Fix lhs) _ _)) <- subnodes body, Just v <- [through lhs], assign `notElem` onTheWayOut ]
+            givenBare = Map.fromListWith (+) [ (v, 1 :: Int) | Fix (FunctionCall _ args) <- bodyNodes, Fix (VarExpr (L _ _ v)) <- args ]
+            storedThrough = Set.fromList [ v | assign@(Fix (AssignExpr (Fix lhs) _ _)) <- bodyNodes, Just v <- [through lhs], assign `notElem` onTheWayOut ]
             -- Exclude stores through an out-parameter immediately before a
             -- return (with no intervening references to the parameter or any
             -- bound call result), since no call-result check follows them.
             onTheWayOut =
                 [ assign
-                | Fix (CompoundStmt ss) <- subnodes body
+                | Fix (CompoundStmt ss) <- bodyNodes
                 , (Fix (ExprStmt assign@(Fix (AssignExpr (Fix lhs) _ _))), rest) <- zip ss (drop 1 (tails ss))
                 , Just v <- [through lhs]
                 , let (before, after) = break isReturn rest
                 , not (null after)
-                , all (`notElem` (v : Map.keys bound)) [ x | st <- before, Fix (VarExpr (L _ _ x)) <- subnodes st ]
+                , all (\x -> x /= v && Map.notMember x bound) [ x | st <- before, Fix (VarExpr (L _ _ x)) <- subnodes st ]
                 ]
             isReturn = \case
                 Fix Return{} -> True
@@ -590,8 +608,8 @@ functionsIn env decls summaries n@(Fix node) = case node of
                 | (p, ty, _) <- own
                 , ctPointers (resolveType env ty) >= 2
                 , Map.lookup p givenBare == Just 1
-                , p `notElem` assignedTo, p `notElem` storedThrough, not (Map.member p addressed) ]
-            fixed = Set.filter (\v -> v `notElem` assignedTo && not (Map.member v addressed)) ownNames `Set.difference` escaped
+                , Set.notMember p assignedTo, Set.notMember p storedThrough, not (Map.member p addressed) ]
+            fixed = Set.filter (\v -> Set.notMember v assignedTo && not (Map.member v addressed)) ownNames `Set.difference` escaped
             ctx = Ctx
                 { cxEnv = env
                 , cxDecls = decls
@@ -1664,14 +1682,14 @@ storedBefore cfg = go (Set.empty <$ cfg)
 -- (pointer-to-pointer) or null-checked fixed pointer parameters, record per
 -- return interval which out-parameters are written non-null and which
 -- parameters are proven non-null on that path.
-outSetsIn :: [(Ctx Text, Map (Int, Int) Known, C.Node (Lexeme Text))] -> Map Text OutSets
+outSetsIn :: [(Ctx Text, Map (Int, Int) Known, C.Node (Lexeme Text), [C.Node (Lexeme Text)])] -> Map Text OutSets
 outSetsIn fns = Map.fromList
     [ (cxName ctx, OutSets returns)
-    | (ctx, least, defn@(Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ params)) _))) <- fns
+    | (ctx, least, defn@(Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ params)) _)), dNodes) <- fns
     , let indexed = [ (k, p) | (k, param) <- zip [0 ..] params, Just p <- [getParamName param] ]
           outs = [ (k, p) | (k, p) <- indexed, maybe False ((>= 2) . ctPointers) (Map.lookup p (cxTypes ctx)) ]
           -- Fixed single-pointer parameters compared against nullptr.
-          compared = Set.fromList [ v | Fix (BinaryExpr a o b) <- subnodes defn, o `elem` [C.BopEq, C.BopNe], (Fix (VarExpr (L _ _ v)), n) <- [(a, b), (b, a)], isNullptr n ]
+          compared = Set.fromList [ v | Fix (BinaryExpr a o b) <- dNodes, o `elem` [C.BopEq, C.BopNe], (Fix (VarExpr (L _ _ v)), n) <- [(a, b), (b, a)], isNullptr n ]
           checkable = [ (k, p) | (k, p) <- indexed, Set.member p compared, Set.member p (cxFixed ctx)
                                , maybe False ((\t -> ctPointers t + length (ctDims t) == 1) . resolveType (cxEnv ctx)) (Map.lookup p (cxTypes ctx)) ]
     , not (null outs && null checkable)
@@ -1729,7 +1747,7 @@ callsIn ctx defn =
 -- parameters into fields of an object in adjacent statements. Return @(fn, kc,
 -- ko)@ triples where every reachable call passes @nullptr@ for @kc@ or a
 -- non-null value for @ko@.
-verifiedSetters :: Set.Set Text -> [(Ctx Text, C.Node (Lexeme Text))] -> Set.Set (Text, Int, Int)
+verifiedSetters :: Set.Set Text -> [(Ctx Text, C.Node (Lexeme Text), [C.Node (Lexeme Text)])] -> Set.Set (Text, Int, Int)
 verifiedSetters closed fns = Set.fromList
     [ (name, kc, ko)
     | (name, kc, ko) <- candidates
@@ -1747,12 +1765,12 @@ verifiedSetters closed fns = Set.fromList
   where
     setters = Set.fromList [ n | (n, _, _) <- candidates ]
     -- Total identifier references to each candidate setter across the program.
-    mentions = Map.fromListWith (+) [ (f, 1 :: Int) | (_, defn) <- fns, Fix (VarExpr (L _ _ f)) <- subnodes defn, Set.member f setters ]
+    mentions = Map.fromListWith (+) [ (f, 1 :: Int) | (_, _, dNodes) <- fns, Fix (VarExpr (L _ _ f)) <- dNodes, Set.member f setters ]
     candidates = nub
         [ (cxName ctx, kc, ko)
-        | (ctx, defn@(Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ ps)) _))) <- fns
+        | (ctx, Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ ps)) _), dNodes) <- fns
         , let paramIdx = Map.fromList [ (p, k) | (k, param) <- zip [0 ..] ps, Just p <- [getParamName param] ]
-        , Fix (CompoundStmt ss) <- subnodes defn
+        , Fix (CompoundStmt ss) <- dNodes
         , (s1, rest) <- zip ss (drop 1 (tails ss))
         , s2 <- take 1 rest
         , (b1, v1) <- stored s1, (b2, v2) <- stored s2, b1 == b2
@@ -1766,8 +1784,8 @@ verifiedSetters closed fns = Set.fromList
         _ -> []
     allCalls =
         [ (ctx, fs, f, args)
-        | (ctx, defn) <- fns
-        , any (\case Fix (VarExpr (L _ _ f)) -> Set.member f setters; _ -> False) (subnodes defn)
+        | (ctx, defn, dNodes) <- fns
+        , any (\case Fix (VarExpr (L _ _ f)) -> Set.member f setters; _ -> False) dNodes
         , (fs, f, args) <- callsIn ctx defn ]
 
 -- | Infer co-stored struct fields @(struct, c) -> [o]@: fields that are only
@@ -1775,14 +1793,14 @@ verifiedSetters closed fns = Set.fromList
 -- where every write to @c@ either sets @c@ to @nullptr@ or sets @o@ to a
 -- non-null value. Since zero-initialised objects start with both null,
 -- proving @c@ non-null implies @o@ is non-null.
-besideIn :: Env -> Set.Set Text -> Set.Set (Text, Int, Int) -> [(Ctx Text, C.Node (Lexeme Text))] -> Map (Text, Text) [Text]
+besideIn :: Env -> Set.Set Text -> Set.Set (Text, Int, Int) -> [(Ctx Text, C.Node (Lexeme Text), [C.Node (Lexeme Text)])] -> Map (Text, Text) [Text]
 besideIn env withBytes verified fns = Map.filter (not . null) $ Map.mapWithKey (\k os -> filter (holds k) (Set.toList os)) candidates
   where
     wholeWritten = Set.fromList
         [ ctName t'
-        | (ctx, defn) <- fns
-        , let shadowed = Map.keysSet (paramsOf defn) <> Set.fromList [ v | Fix (VarDecl _ (L _ _ v) _) <- subnodes defn ]
-        , Fix (AssignExpr lhs op rhs) <- subnodes defn
+        | (ctx, defn, dNodes) <- fns
+        , let shadowed = Map.keysSet (paramsOf defn) <> Set.fromList [ v | Fix (VarDecl _ (L _ _ v) _) <- dNodes ]
+        , Fix (AssignExpr lhs op rhs) <- dNodes
         , not (op == C.AopEq && isZeroValue env shadowed rhs)
         , Just t <- [typeOfExpr env (cxTypes ctx) lhs]
         , let t' = resolveType env t
@@ -1806,9 +1824,9 @@ besideIn env withBytes verified fns = Map.filter (not . null) $ Map.mapWithKey (
     paired _ _ = False
     -- Every field write in a function, paired with its surrounding call-free
     -- same-object store run (if plain).
-    storesIn (ctx, defn) =
-        let runs = Map.unions (map (runIn ctx (paramsOf defn)) [ ss | Fix (CompoundStmt ss) <- subnodes defn ])
-        in [ (structOf ctx b, f, Map.lookup p runs) | (b, f, p) <- concatMap fieldsWritten (subnodes defn) ]
+    storesIn (ctx, defn, dNodes) =
+        let runs = Map.unions (map (runIn ctx (paramsOf defn)) [ ss | Fix (CompoundStmt ss) <- dNodes ])
+        in [ (structOf ctx b, f, Map.lookup p runs) | (b, f, p) <- concatMap fieldsWritten dNodes ]
     fieldsWritten (Fix node) = case node of
         AssignExpr lhs _ _                              -> field lhs
         UnaryExpr C.UopAddress x                        -> field x
@@ -1862,43 +1880,64 @@ besideIn env withBytes verified fns = Map.filter (not . null) $ Map.mapWithKey (
 -- pointer expression.
 data Nulls = Nulls
     { nuFailures :: [(FilePath, Failure)]
-    , nuNotNull  :: Map (FilePath, Int) (Set.Set Int)
-    , nuReturns  :: Map (FilePath, Int) Bool
+    , nuNotNull  :: Map FilePath (IntMap.IntMap (Set.Set Int))
+    , nuReturns  :: Map FilePath (IntMap.IntMap Bool)
+    , nuFiles    :: [(FilePath, [C.Node (Lexeme Text)])]
+    , nuEnv      :: Env
     }
+
+nullFiles :: Nulls -> [(FilePath, [C.Node (Lexeme Text)])]
+nullFiles = nuFiles
+
+nullEnv :: Nulls -> Env
+nullEnv = nuEnv
 
 -- | Run the nullability analysis across all parsed files, using integer and
 -- buffer-size facts from 'Sizes'.
 analyseNullability :: Sizes -> [(FilePath, [C.Node (Lexeme Text)])] -> Nulls
-analyseNullability sizes parsed =
-    let files = scopeMacros (desugar parsed)
+analyseNullability sizes _parsed =
+    let files = scopeMacros (sizeDesugared sizes)
         nodes = concatMap snd files
         env = collectEnv nodes
         decls0 = declsOf nodes
-        fnsWith ds = [ (ctx, Map.findWithDefault Map.empty (file, loc) least, defn) | (file, ns) <- files, (ctx, loc, defn) <- concatMap (functionsIn env ds summaries) ns ]
-        fns0 = fnsWith decls0
+        perFileBase =
+            [ (file, [ (ctx, Map.findWithDefault Map.empty loc fileLeast, defn)
+                     | (ctx, loc, defn) <- concatMap (functionsIn env decls0 summaries) ns ])
+            | (file, ns) <- files
+            , let fileLeast = Map.findWithDefault Map.empty file least
+            ]
+        fns0 = [ (ctx, mLeast, defn, subnodes defn) | (_, fs) <- perFileBase, (ctx, mLeast, defn) <- fs ]
+        withDecls ds = [ (ctx { cxDecls = ds }, mLeast, defn, dNodes) | (ctx, mLeast, defn, dNodes) <- fns0 ]
         -- Iterate out-parameter summaries (up to 4 rounds) so transitive
         -- out-parameter forwarding converges.
         outSets = settle (4 :: Int) (outSetsIn fns0)
         settle n os
             | n <= 0 = os
-            | otherwise = let os' = outSetsIn (fnsWith decls0 { dOutSets = os }) in if os' == os then os else settle (n - 1) os'
-        defns0 = [ (ctx, defn) | (ctx, _, defn) <- fns0 ]
+            | otherwise = let os' = outSetsIn (withDecls decls0 { dOutSets = os }) in if os' == os then os else settle (n - 1) os'
+        defns0 = [ (ctx, defn, dNodes) | (ctx, _, defn, dNodes) <- fns0 ]
         decls = decls0 { dBeside = besideIn env (sizeWithBytes sizes <> sizeExternal sizes) (verifiedSetters (sizeClosed sizes) defns0) defns0, dOutSets = outSets }
         least = leastBefore sizes
         summaries = sizeSummaries sizes
-        events =
-            [ (file, ev)
-            | (file, ns) <- files
-            , (ctx, loc, defn) <- concatMap (functionsIn env decls summaries) ns
-            , Set.notMember (cxName ctx) (sizeUnreached sizes)
-            , ev <- eventsOf ctx (Map.findWithDefault Map.empty (file, loc) least) defn
+        perFile =
+            [ (file, evs)
+            | (file, fs) <- perFileBase
+            , let evs =
+                      [ ev
+                      | (ctx, mLeast, defn) <- fs
+                      , Set.notMember (cxName ctx) (sizeUnreached sizes)
+                      , ev <- eventsOf ctx { cxDecls = decls } mLeast defn
+                      ]
             ]
     in Nulls
-        { nuFailures = nubOrd [ (file, fl) | (file, Failed fl) <- events ]
+        { nuFailures = nubOrd [ (file, fl) | (file, evs) <- perFile, Failed fl <- evs ]
         -- A call or return may run on multiple paths such as a loop. Intersect
         -- facts to retain only facts valid on every visit.
-        , nuNotNull = Map.fromListWith Set.intersection [ ((file, pos), ks) | (file, Calls pos ks) <- events ]
-        , nuReturns = Map.fromListWith (&&) [ ((file, pos), ok) | (file, Returns pos ok) <- events ]
+        , nuNotNull = Map.fromListWith (IntMap.unionWith Set.intersection)
+            [ (file, IntMap.fromListWith Set.intersection [ (pos, ks) | Calls pos ks <- evs ]) | (file, evs) <- perFile ]
+        , nuReturns = Map.fromListWith (IntMap.unionWith (&&))
+            [ (file, IntMap.fromListWith (&&) [ (pos, ok) | Returns pos ok <- evs ]) | (file, evs) <- perFile ]
+        , nuFiles = files
+        , nuEnv = env
         }
 
 -- | Convert nullability failures into 'ErrorInfo' diagnostics.
@@ -1922,14 +1961,18 @@ checkNullability :: Sizes -> [(FilePath, [C.Node (Lexeme Text)])] -> [ErrorInfo 
 checkNullability sizes = nullErrors . analyseNullability sizes
 
 -- | Return the 0-based indices of pointer arguments proven non-null at a call
--- site.
+-- site. Partially apply to @file@ to resolve the file's table once.
 notNullAt :: Nulls -> FilePath -> C.Node (Lexeme Text) -> Set.Set Int
-notNullAt nulls file call = Map.findWithDefault Set.empty (file, position call) (nuNotNull nulls)
+notNullAt nulls file =
+    let byPos = Map.findWithDefault IntMap.empty file (nuNotNull nulls)
+    in \call -> IntMap.findWithDefault Set.empty (position call) byPos
 
 -- | Check whether a returned pointer expression (the operand of @return@) is
--- proven non-null.
+-- proven non-null. Partially apply to @file@ to resolve the file's table once.
 notNullReturned :: Nulls -> FilePath -> C.Node (Lexeme Text) -> Bool
-notNullReturned nulls file e = Map.findWithDefault False (file, position e) (nuReturns nulls)
+notNullReturned nulls file =
+    let byPos = Map.findWithDefault IntMap.empty file (nuReturns nulls)
+    in \e -> IntMap.findWithDefault False (position e) byPos
 
 -- | Byte offset of an expression's leading lexeme (0 if absent).
 position :: C.Node (Lexeme Text) -> Int

@@ -31,8 +31,7 @@ import           Data.Fix                                    (Fix (..), foldFix,
 import           Data.Foldable                               (fold)
 import           Data.Hashable                               (hash)
 import qualified Data.IntMap.Strict                          as IntMap
-import           Data.List                                   (find, findIndex,
-                                                              nub)
+import           Data.List                                   (find, findIndex)
 import           Data.Map.Strict                             (Map)
 import qualified Data.Map.Strict                             as Map
 import           Data.Maybe                                  (fromMaybe,
@@ -94,15 +93,40 @@ getHicLoc n = case foldFix C.concats n of
 inferRefined :: TS.TypeSystem -> Program (Lexeme Text) -> RefinedResult
 inferRefined ts prog = solveCollected prog (collectRefined ts prog)
 
--- | Type registry and constraints collected from a program, ready to solve.
-data Collected = Collected (Registry Word32) TranslatorState
+-- | Type registry and solver inputs collected from a program. Drops transient
+-- translation tables (such as 'tsTypeSystem' and 'tsCache') so they can be
+-- garbage-collected before refined solving and dataflow checks run.
+data Collected = Collected
+    { colRegistry       :: Registry Word32
+    , colNodes          :: Map Word32 (AnyRigidNodeF TemplateId Word32)
+    , colDefinitions    :: [(Word32, Word32)]
+    , colConstraints    :: [Constraint]
+    , colCasts          :: Set.Set (Word32, Word32)
+    , colNodesByFn      :: Map (FilePath, Text) Int
+    , colFunctionStarts :: Map FilePath (Map Int Text)
+    , colErrors         :: [ErrorInfo 'TS.Global]
+    , colTaggedUnions   :: [Text]
+    }
 
 collectRefined :: TS.TypeSystem -> Program (Lexeme Text) -> Collected
-collectRefined ts prog = uncurry Collected $ runState (translateAndCollect ts prog) (emptyTranslatorState ts)
+collectRefined ts prog =
+    let (registry, st0) = runState (translateAndCollect ts prog) (emptyTranslatorState ts)
+        st = flushFileNodes st0
+    in Collected
+        { colRegistry       = registry
+        , colNodes          = tsNodes st
+        , colDefinitions    = Map.toList (tsDefinitions st)
+        , colConstraints    = tsConstraints st
+        , colCasts          = tsCasts st
+        , colNodesByFn      = tsNodesByFunction st
+        , colFunctionStarts = tsFunctionStarts st
+        , colErrors         = tsErrors st
+        , colTaggedUnions   = Map.keys (tsTaggedUnions st)
+        }
 
 -- | Number of type nodes collected.
 collectedSize :: Collected -> Int
-collectedSize (Collected _ st) = Map.size (tsNodes st)
+collectedSize = Map.size . colNodes
 
 solveCollected :: Program (Lexeme Text) -> Collected -> RefinedResult
 solveCollected = solveCollectedWith OpenWorld
@@ -110,9 +134,9 @@ solveCollected = solveCollectedWith OpenWorld
 -- | Like 'solveCollected', parameterized by the 'World' assumption on external
 -- callers.
 solveCollectedWith :: World -> Program (Lexeme Text) -> Collected -> RefinedResult
-solveCollectedWith world prog (Collected registry st) =
-    let hotspots = nub $ concatMap (concatMap collectHotspots) (Map.elems (progAsts prog))
-        (conflicts, finalRefs, steps, origins) = solveAll registry (tsNodes st) (Map.toList (tsDefinitions st)) (tsConstraints st) (0, 1, 2, 0)
+solveCollectedWith world prog Collected{..} =
+    let hotspots = nubOrd $ concatMap (concatMap collectHotspots) (Map.elems (progAsts prog))
+        (conflicts, finalRefs, steps, origins) = solveAll colRegistry colNodes colDefinitions colConstraints (0, 1, 2, 0)
         resSolved = case conflicts of
             (ps, _):_ -> Left ps
             []        -> Right finalRefs
@@ -120,8 +144,8 @@ solveCollectedWith world prog (Collected registry st) =
         -- cast and enclosing assignment. Report a conflicting node pair only
         -- once per line.
         conflictKey ps = (psFile ps, fmap (\(L (C.AlexPn _ line _) _ _) -> line) (psOrigin ps), psNodeL ps, psNodeR ps)
-        fromCast (_, root) = Set.member (psNodeL root, psNodeR root) (tsCasts st)
-        solverErrs = [ solverStateToErrorInfo (tsNodes st) finalRefs (fromCast c) (fst c) | c <- nubOrdOn (conflictKey . fst) conflicts ]
+        fromCast (_, root) = Set.member (psNodeL root, psNodeR root) colCasts
+        solverErrs = [ solverStateToErrorInfo colNodes finalRefs (fromCast c) (fst c) | c <- nubOrdOn (conflictKey . fst) conflicts ]
         lowered = [ (path, map lower ast) | (path, ast) <- Map.toList (progAsts prog) ]
         sizes = analyseBufferSizesWith world lowered
         sizeErrs = sizeErrors sizes
@@ -129,8 +153,8 @@ solveCollectedWith world prog (Collected registry st) =
         nulls = analyseNullability sizes lowered
         nullErrs = nullErrors nulls
         lifetimeErrs = checkLifetimes sizes nulls lowered
-        res = RefinedResult hotspots (tsNodes st) registry resSolved steps origins (tsNodesByFunction st) (tsFunctionStarts st) (solverErrs ++ tsErrors st ++ sizeErrs ++ platformErrs ++ nullErrs ++ lifetimeErrs)
-    in dtrace ("tsTaggedUnions: " ++ show (Map.keys (tsTaggedUnions st))) res
+        res = RefinedResult hotspots colNodes colRegistry resSolved steps origins colNodesByFn colFunctionStarts (solverErrs ++ colErrors ++ sizeErrs ++ platformErrs ++ nullErrs ++ lifetimeErrs)
+    in dtrace ("tsTaggedUnions: " ++ show colTaggedUnions) res
 
 solverStateToErrorInfo :: Map Word32 (AnyRigidNodeF TemplateId Word32) -> MappingRefinements -> Bool -> ProductState -> ErrorInfo 'TS.Global
 solverStateToErrorInfo nodes refs cast ps =
@@ -171,7 +195,7 @@ addError loc err = modify $ \s ->
 
 translateAndCollect :: TS.TypeSystem -> Program (Lexeme Text) -> State TranslatorState (Registry Word32)
 translateAndCollect ts prog = do
-    modify $ \s -> s { tsCurrentFile = "<types>", tsCurrentFunction = "<struct types>" }
+    modify $ \s -> (setCurrentFile "<types>" s) { tsCurrentFunction = "<struct types>" }
     initialReg <- translateRegistry ts
     modify $ \s -> s { tsCurrentFunction = "<implicit parameters>" }
     reg <- liftImplicitPolymorphism initialReg
@@ -184,14 +208,15 @@ translateAndCollect ts prog = do
     -- header prototypes (which carry annotations often omitted on definitions)
     -- overwrite definition signatures, and bodies bind against them.
     forM_ [True, False] $ \definitions -> forM_ (Map.toList (progAsts prog)) $ \(path, ast) -> do
-        modify $ \s -> s { tsCurrentFile = path }
+        modify (setCurrentFile path)
         mapM_ (declareFunctions definitions) ast
     mapM_ (\(path, ast) -> do
-        modify $ \s -> s { tsCurrentFile = path }
+        modify (setCurrentFile path)
         mapM_ (collectRefinements reg (PathContext Map.empty Map.empty)) ast
         ) (Map.toList (progAsts prog))
-    modify $ \s -> s { tsCurrentFile = "<struct calls>", tsCurrentFunction = "<struct calls>", tsFunctionLoc = Nothing }
+    modify $ \s -> (setCurrentFile "<struct calls>" s) { tsCurrentFunction = "<struct calls>", tsFunctionLoc = Nothing }
     applyStructCalls reg
+    modify flushFileNodes
     return reg
 
 -- | Register signatures from function definitions (@True@) or forward

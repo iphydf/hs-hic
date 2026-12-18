@@ -33,7 +33,8 @@ import qualified Data.Text                           as T
 import           Language.Cimple                     (Lexeme (..), NodeF (..))
 import qualified Language.Cimple                     as C
 import           Language.Cimple.Pretty              (showNodePlain)
-import           Language.Hic.Core.AstUtils          (getParamName, unwrapParam)
+import           Language.Hic.Core.AstUtils          (getParamName,
+                                                      parseInteger, unwrapParam)
 import           Language.Hic.Refined.BufferSize.Env (subnodes)
 
 type Node = C.Node (Lexeme Text)
@@ -592,7 +593,7 @@ unrollSmallLoops files = [ (path, map go nodes) | (path, nodes) <- files ]
         BinaryExpr (Fix (VarExpr (L _ _ j'))) C.BopLt bound | j' == j -> count arrays bound
         _                                                            -> Nothing
     count arrays (Fix b) = case b of
-        LiteralExpr C.Int (L _ _ t) | [(n, "")] <- reads (T.unpack t) -> Just n
+        LiteralExpr C.Int (L _ _ t) | Just n <- parseInteger t -> Just (fromInteger n)
         BinaryExpr (Fix (SizeofExpr (Fix (VarExpr (L _ _ a)))))
                    C.BopDiv
                    (Fix (SizeofExpr (Fix (ArrayAccess (Fix (VarExpr (L _ _ a'))) (Fix (LiteralExpr C.Int (L _ _ "0")))))))

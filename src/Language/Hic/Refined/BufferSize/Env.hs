@@ -56,6 +56,8 @@ module Language.Hic.Refined.BufferSize.Env
     , stringBytes
     , subnodes
     , topSubnodes
+    , functionDefns
+    , declSubnodes
     , unaryFields
     , structsWithin
     , structsAround
@@ -445,7 +447,7 @@ data ConstKind
 collectEnv :: [C.Node (Lexeme Text)] -> Env
 collectEnv program = collectEnvOf (program ++ filter fromLibrary Libraries.libraryDecls)
   where
-    declared = Set.fromList (concatMap names (concatMap subnodes program))
+    declared = Set.fromList (concatMap names (concatMap topSubnodes program))
     fromLibrary n = case unFix n of
         AggregateDecl{} -> all (`Set.notMember` declared) (concatMap names (subnodes n))
         Struct{}        -> all (`Set.notMember` declared) (concatMap names (subnodes n))
@@ -461,10 +463,11 @@ collectEnvOf nodes =
     let defs = Map.fromListWith (\_ old -> old) (concatMap constDefs nodes)
         aggregates = Map.fromListWith (\_ old -> old) (concatMap aggregatesOf nodes)
         aliases = Map.fromListWith (\_ old -> old) (concatMap aliasesOf nodes)
+        enumDecls =
+            [ (tag, tdef, map fst (concatMap enumeratorOf ms))
+            | Fix (EnumDecl (L _ _ tag) ms (L _ _ tdef)) <- concatMap topSubnodes nodes ]
         enums = Map.fromListWith (\_ old -> old)
-            [ (name, map fst (concatMap enumeratorOf ms))
-            | Fix (EnumDecl (L _ _ tag) ms (L _ _ tdef)) <- concatMap subnodes nodes
-            , name <- [tag, tdef] ]
+            [ (name, members) | (tag, tdef, members) <- enumDecls, name <- [tag, tdef] ]
         -- Constants and type sizes are mutually recursive (array field sizes
         -- use constants; #define macros use sizeof), so evaluate jointly up to
         -- a fixed depth.
@@ -516,9 +519,8 @@ collectEnvOf nodes =
         env0 = Env
             { envConstants = consts
             , envEnums = Map.fromList
-                [ (name, enumType (mapMaybe (\(e, _) -> rLow (Map.findWithDefault unknownRange e consts)) members))
-                | Fix (EnumDecl (L _ _ tag) ms (L _ _ tdef)) <- concatMap subnodes nodes
-                , let members = concatMap enumeratorOf ms
+                [ (name, enumType (mapMaybe (\e -> rLow (Map.findWithDefault unknownRange e consts)) members))
+                | (tag, tdef, members) <- enumDecls
                 , name <- [tag, tdef] ]
             , envConstForms = Map.fromList
                 [ (name, e)
@@ -598,7 +600,8 @@ collectEnvOf nodes =
             , envHeldIndexes = []
             , envPreconditions = Map.empty
             }
-        typedefs = Map.fromList (concatMap (typedefsOf env0) nodes)
+        rawTypedefs = Map.fromList (concatMap (typedefsOf env0) nodes)
+        typedefs = flattenTypedefs rawTypedefs
         env1 = env0 { envTypedefs = typedefs }
         -- Infer the 'IntType' of constants up to @depth@ references.
         constT :: Int -> Text -> Maybe IntType
@@ -625,8 +628,10 @@ collectEnvOf nodes =
         env2 = env1 { envStructs = structs, envGlobals = globals, envAllocSizes = allocSizes, envFreshAllocs = freshAllocs, envReallocs = reallocs }
         named = Map.fromListWith (\_ old -> old) (concatMap (pairsOf env1) nodes)
         made = Map.fromListWith (++) (concatMap (madePairsOf env2) nodes)
+        fieldStores = if Map.null made then [] else fieldStoresOf env2 =<< nodes
+        fieldOrder = Map.fromListWith (\_ old -> old) (concatMap fieldOrderOf nodes)
         paired = Map.unionWith (++) (Map.mapWithKey (\st -> map (allocatedAs (Map.findWithDefault [] st made))) named)
-            (Map.mapWithKey (\st -> madeToo (fieldStoresOf env2 =<< nodes) st (Map.findWithDefault [] st named)) made)
+            (Map.mapWithKey (\st -> madeToo fieldStores st (Map.findWithDefault [] st named)) made)
         -- When a name-paired buffer (without an explicit count) is allocated
         -- using a different field @l@, treat @l@ as its capacity and demote
         -- the name-paired field to 'fpCount'.
@@ -649,7 +654,7 @@ collectEnvOf nodes =
         { envConstTypes = Map.mapMaybe id (Map.mapWithKey (\name _ -> constT depth name) defs)
             `Map.union` Map.map fst limits
         , envStructs = structs
-        , envFieldOrder = Map.fromListWith (\_ old -> old) (concatMap fieldOrderOf nodes)
+        , envFieldOrder = fieldOrder
         , envPairs = Map.mapWithKey (map . countOf env1 structs) (Map.mapWithKey withSiblings paired)
         , envBuilds = Map.fromList (concatMap fieldBuildsOf nodes)
         , envFunctions = callbacksSized nodes (Map.mapWithKey unpairSizes (Map.unions [protos, defns, builtinFunctions]))
@@ -663,7 +668,7 @@ collectEnvOf nodes =
         , envZeroConsts = zeroConsts
         , envComparators = comparatorsOf env2 nodes
         , envPreconditions = preconditionsOf nodes
-        , envOwnedFields = ownedFieldsOf env2 { envZeroConsts = zeroConsts, envFieldOrder = Map.fromListWith (\_ old -> old) (concatMap fieldOrderOf nodes) } nodes
+        , envOwnedFields = ownedFieldsOf env2 { envZeroConsts = zeroConsts, envFieldOrder = fieldOrder } nodes
         , envConstStrings = Map.mapMaybe (\case
             ConstExpr Defined e -> constString env1 e
             _ -> Nothing) defs
@@ -688,14 +693,20 @@ collectEnvOf nodes =
         , [(l, stride)] <- [nub [ (fpLength pr, fpStride pr) | pr <- made, fpBuffer pr == x ]]
         , and [ Set.member (st, x) fs | fs <- stores, Set.member (st, l) fs ]
         , not (nulledApart x l) ]
+    -- Per-function sets of fields assigned @nullptr@ and fields assigned a
+    -- non-zero value, precomputed once for 'nulledApart'.
+    nulledFns =
+        [ (Set.fromList nulled, Set.fromList nonZero)
+        | Fix (FunctionDefn _ _ body) <- concatMap functionDefns nodes
+        , let assigns = [ (f, rhs) | Fix (AssignExpr (Fix lhs) C.AopEq rhs) <- subnodes body, Just f <- [fieldName lhs] ]
+              nulled = [ f | (f, rhs) <- assigns, isNullptr rhs ]
+              nonZero = [ f | (f, rhs) <- assigns, not (isZero rhs) ]
+        , not (null nulled), not (null nonZero)
+        ]
     -- Return 'True' if any function sets field @x@ to @nullptr@ while setting
     -- field @l@ to a non-zero value (matched by field name), indicating @x@ is
     -- an independent optional/owned copy rather than governed by @l@.
-    nulledApart x l = or
-        [ x `elem` given isNullptr && l `elem` given (not . isZero)
-        | Fix (FunctionDefn _ _ body) <- concatMap subnodes nodes
-        , let given ok = [ f | Fix (AssignExpr (Fix lhs) C.AopEq rhs) <- subnodes body, ok rhs, Just f <- [fieldName lhs] ]
-        ]
+    nulledApart x l = any (\(ns, nz) -> Set.member x ns && Set.member l nz) nulledFns
     fieldName lhs = case lhs of
         PointerAccess _ (L _ _ f) -> Just f
         MemberAccess _ (L _ _ f)  -> Just f
@@ -789,7 +800,7 @@ isZeroValue env shadowed e = zeroInitialiser e || case unFix (stripped e) of
 zeroedFunctions :: Map Text [Int] -> [C.Node (Lexeme Text)] -> Set.Set Text
 zeroedFunctions allocSizes nodes = grow (Set.filter Platform.returnsZeros (Map.keysSet allocSizes))
   where
-    defns = [ (name, stmts) | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) (Fix (CompoundStmt stmts))) <- concatMap subnodes nodes ]
+    defns = [ (name, stmts) | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) _)) (Fix (CompoundStmt stmts))) <- concatMap functionDefns nodes ]
     grow known =
         let known' = known <> Set.fromList [ name | (name, stmts) <- defns, zeroes known stmts ]
         in if known' == known then known else grow known'
@@ -897,10 +908,9 @@ allocSizesOf (Fix node) = case node of
 reallocsOf :: Env -> [C.Node (Lexeme Text)] -> Map Text Int
 reallocsOf env nodes = grow builtinReallocs
   where
-    allNodes = concatMap subnodes nodes
     fnList =
         [ (name, pNames, typesIn env params body, subnodes body)
-        | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- allNodes
+        | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- concatMap functionDefns nodes
         , let pNames = map fst (mapMaybe (declType env) params)
         ]
     grow cur =
@@ -1101,14 +1111,32 @@ envNamedSize env n =
 
 typedefsOf :: Env -> C.Node (Lexeme Text) -> [(Text, CType)]
 typedefsOf env (Fix node) = case node of
-    Typedef (Fix (Struct (L _ _ s) _)) (L _ _ name) _ -> [(name, CType s 0 [])]
-    Typedef (Fix (Union (L _ _ s) _)) (L _ _ name) _  -> [(name, CType s 0 [])]
+    Typedef (Fix (Struct (L _ _ s) _)) (L _ _ name) _ -> [(name, CType s 0 []) | name /= s]
+    Typedef (Fix (Union (L _ _ s) _)) (L _ _ name) _  -> [(name, CType s 0 []) | name /= s]
     Typedef ty (L _ _ name) dims ->
         let ct = typeOfDecl ty
             dims' = map (dimOf (envConstRange env)) dims
         in [(name, ct { ctDims = dims' }) | ctName ct /= name || ctPointers ct > 0 || not (null dims')]
     FunctionDefn{} -> []
     _ -> concatMap (typedefsOf env) (toList node)
+
+-- | Transitively flatten typedef chains once so 'resolveType' needs at most
+-- a single map lookup.
+flattenTypedefs :: Map Text CType -> Map Text CType
+flattenTypedefs raw = Map.mapMaybeWithKey resolveOne raw
+  where
+    resolveOne name t0 =
+        let r = step (10 :: Int) t0
+        in if ctName r == name && ctPointers r == 0 && null (ctDims r)
+           then Nothing
+           else Just r
+    step 0 t = t
+    step n t = case Map.lookup (ctName t) raw of
+        Just u | ctName u /= ctName t || not (null (ctDims u)) ->
+            if ctPointers t > 0 && not (null (ctDims u))
+            then unknownType
+            else step (n - 1) u { ctPointers = ctPointers u + ctPointers t, ctDims = ctDims t ++ ctDims u }
+        _ -> t
 
 structsOf :: Env -> C.Node (Lexeme Text) -> [(Text, Map Text CType)]
 structsOf env (Fix node) = case node of
@@ -1231,12 +1259,15 @@ fieldAllocsOf env (Fix node) = case node of
 -- | Functions referenced solely as comparator arguments to @qsort@, mapped to
 -- the minimum element byte size passed across all @qsort@ calls.
 comparatorsOf :: Env -> [C.Node (Lexeme Text)] -> Map Text Integer
-comparatorsOf env nodes = Map.filterWithKey (\f _ -> named f == Map.findWithDefault 0 f uses) sizes
+comparatorsOf env nodes
+    | null calls = Map.empty
+    | otherwise = Map.filterWithKey (\f _ -> Map.findWithDefault 0 f namedCounts == Map.findWithDefault 0 f uses) sizes
   where
     calls = [ (f, size) | Fix (FunctionCall (Fix (VarExpr (L _ _ "qsort"))) [_, _, size, cmp]) <- everything, Just f <- [nameOf cmp] ]
     uses = Map.fromListWith (+) [ (f, 1 :: Int) | (f, _) <- calls ]
     sizes = Map.mapMaybe id (Map.fromListWith (\a b -> min <$> a <*> b) [ (f, rLow (envConstRange env size)) | (f, size) <- calls ])
-    named f = length [ () | Fix (VarExpr (L _ _ g)) <- everything, g == f ]
+    cmpNames = Map.keysSet sizes
+    namedCounts = Map.fromListWith (+) [ (g, 1 :: Int) | Fix (VarExpr (L _ _ g)) <- everything, Set.member g cmpNames ]
     everything = concatMap subnodes nodes
     nameOf (Fix e) = case e of
         VarExpr (L _ _ f)                                -> Just f
@@ -1598,10 +1629,11 @@ callbacksSized nodes fns = Map.mapWithKey given typed
 preconditionsOf :: [C.Node (Lexeme Text)] -> Map Text [Precondition]
 preconditionsOf nodes = Map.fromListWith (++)
     [ (name, pcs)
-    | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) (Fix (CompoundStmt body))) <- concatMap subnodes nodes
+    | Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) (Fix (CompoundStmt body))) <- concatMap functionDefns nodes
     , let ps = mapMaybe getParamName params
-          changed = Set.fromList [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- concatMap subnodes body, o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] ]
-              <> Set.fromList [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- concatMap subnodes body ]
+          bodyNodes = concatMap subnodes body
+          changed = Set.fromList [ v | Fix (UnaryExpr o (Fix (VarExpr (L _ _ v)))) <- bodyNodes, o `elem` [C.UopIncr, C.UopDecr, C.UopAddress] ]
+              <> Set.fromList [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- bodyNodes ]
           pcs = leading ps changed [] Set.empty True body
     , not (null pcs)
     ]
@@ -1639,11 +1671,13 @@ preconditionsOf nodes = Map.fromListWith (++)
 -- | Return 'True' if an expression has no side effects (no calls, assignments,
 -- increments, or decrements).
 changesNothing :: C.Node (Lexeme Text) -> Bool
-changesNothing x = null [ () | Fix n <- subnodes x, case n of
-                                                     FunctionCall{} -> True
-                                                     AssignExpr{}   -> True
-                                                     UnaryExpr o _  -> o `elem` [C.UopIncr, C.UopDecr]
-                                                     _              -> False ]
+changesNothing = go
+  where
+    go (Fix n) = case n of
+        FunctionCall{}                                  -> False
+        AssignExpr{}                                    -> False
+        UnaryExpr o _ | o `elem` [C.UopIncr, C.UopDecr] -> False
+        _                                               -> all go n
 
 paramsOf :: Env -> [C.Node (Lexeme Text)] -> [Maybe Param]
 paramsOf env params =
@@ -1773,19 +1807,18 @@ builtinReallocs = Map.fromList [("realloc", 0), ("reallocarray", 0), ("memory_re
 builtinAllocSizes :: Map Text [Int]
 builtinAllocSizes = Map.insert "realloc" [2] builtinFreshAllocs
 
--- | Expand typedefs (up to 10 steps), accumulating pointer depth and array
--- dimensions.
+-- | Expand typedefs (pre-flattened in 'envTypedefs'), accumulating pointer
+-- depth and array dimensions.
 resolveType :: Env -> CType -> CType
-resolveType env = go (10 :: Int)
-  where
-    go 0 t = t
-    go n t = case Map.lookup (ctName t) (envTypedefs env) of
-        Just u | ctName u /= ctName t || not (null (ctDims u)) ->
+resolveType env t
+    | Map.null (envTypedefs env) = t
+    | otherwise = case Map.lookup (ctName t) (envTypedefs env) of
+        Just u
+            | u == unknownType -> unknownType
             -- Fail closed on pointer-to-array typedefs (@typedef T Arr[N]; Arr *p@).
-            if ctPointers t > 0 && not (null (ctDims u))
-            then unknownType
-            else go (n - 1) u { ctPointers = ctPointers u + ctPointers t, ctDims = ctDims t ++ ctDims u }
-        _ -> t
+            | ctPointers t > 0 && not (null (ctDims u)) -> unknownType
+            | otherwise -> u { ctPointers = ctPointers u + ctPointers t, ctDims = ctDims t ++ ctDims u }
+        Nothing -> t
 
 isPointerType :: CType -> Bool
 isPointerType t = ctPointers t > 0 || not (null (ctDims t))
@@ -1828,13 +1861,14 @@ typeOfExpr env types = fmap (resolveType env) . go
 -- to reference @sizeof@ of earlier locals (e.g.
 -- @uint8_t packet[1 + sizeof(plain)]@).
 localsOf :: Env -> Map Text CType -> C.Node (Lexeme Text) -> [(Text, CType)]
-localsOf env outer body = reverse (foldl' add [] (subnodes body))
+localsOf env outer body = reverse (foldl' add [] bodyNodes)
   where
+    bodyNodes = subnodes body
     -- Infer the outer dimension of unsized arrays from their initialiser list
     -- length.
     given = Map.fromList
         [ (name, length es)
-        | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ name) (Fix (DeclSpecArray _ Nothing) : _))) (Just (Fix (InitialiserList es)))) <- subnodes body
+        | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ name) (Fix (DeclSpecArray _ Nothing) : _))) (Just (Fix (InitialiserList es)))) <- bodyNodes
         ]
     add acc n@(Fix node) = case node of
         VarDecl{} | Just (name, t) <- declTypeWith env (sizeofIn acc) n ->
@@ -1864,6 +1898,23 @@ topSubnodes n = go n []
         FunctionDefn{} -> rest
         node           -> x : foldr go rest node
 
+-- | All 'FunctionDefn' nodes in an AST without descending into function bodies.
+functionDefns :: C.Node (Lexeme Text) -> [C.Node (Lexeme Text)]
+functionDefns n = go n []
+  where
+    go x rest = case unFix x of
+        FunctionDefn{} -> x : rest
+        node           -> foldr go rest node
+
+-- | All AST nodes outside 'FunctionDefn' bodies, including each 'FunctionDefn'
+-- node and its prototype (but not its body statements).
+declSubnodes :: C.Node (Lexeme Text) -> [C.Node (Lexeme Text)]
+declSubnodes n = go n []
+  where
+    go x rest = case unFix x of
+        FunctionDefn _ proto _ -> x : go proto rest
+        node                   -> x : foldr go rest node
+
 -- | Struct fields referenced under one of the given unary operators across
 -- function bodies (using each function's local type map) and top-level
 -- declarations outside functions (using 'envGlobals').
@@ -1888,12 +1939,16 @@ unaryFields env ops fieldIn fnBodies nodes = Set.fromList
 -- | Get @sts@ and the structs inside them at any depth. A struct in an array
 -- field counts. Writing one of @sts@ whole writes all of these.
 structsWithin :: Env -> Set.Set Text -> Set.Set Text
-structsWithin env = closeOver (\st -> [ inner | (outer, inner) <- embedded env, outer == st ])
+structsWithin env = closeOver (\st -> Map.findWithDefault [] st byOuter)
+  where
+    byOuter = Map.fromListWith (++) [ (outer, [inner]) | (outer, inner) <- embedded env ]
 
 -- | Return @sts@ and all enclosing structs at any depth that embed them in a
 -- field or array field.
 structsAround :: Env -> Set.Set Text -> Set.Set Text
-structsAround env = closeOver (\st -> [ outer | (outer, inner) <- embedded env, inner == st ])
+structsAround env = closeOver (\st -> Map.findWithDefault [] st byInner)
+  where
+    byInner = Map.fromListWith (++) [ (inner, [outer]) | (outer, inner) <- embedded env ]
 
 -- | List @(outer, inner)@ pairs where @outer@ embeds @inner@ in a field or
 -- array field.

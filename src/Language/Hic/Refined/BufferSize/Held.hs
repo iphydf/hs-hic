@@ -19,9 +19,9 @@ import           Data.Text                             (Text)
 import qualified Data.Text                             as T
 import           Language.Cimple                       (Lexeme (..), NodeF (..))
 import qualified Language.Cimple                       as C
+import           Language.Hic.Core.AstUtils            (parseInteger)
 import           Language.Hic.Refined.BufferSize.Env
 import           Language.Hic.Refined.BufferSize.Paths (readPathOf)
-import           Text.Read                             (readMaybe)
 
 -- | Parsed function definition: name, typed parameters (in positional order),
 -- raw parameter AST nodes, and body.
@@ -37,7 +37,7 @@ withHeld nodes env = env
     defns =
         [ Defn name (mapMaybe (declType env) params) params body
         | node <- nodes
-        , Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- subnodes node
+        , Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- functionDefns node
         ]
     -- Restrict insertion tracking to array fields returned by some function.
     arrays = Set.fromList (map hrArray (Map.elems returns))
@@ -218,7 +218,7 @@ returnOf env known (Defn _ params _ body) = do
         | otherwise = Nothing
     -- Classify a return expression into negative sentinels and array sources.
     side r = case unwrap r of
-        Fix (UnaryExpr C.UopMinus (Fix (LiteralExpr C.Int (L _ _ n)))) | Just c <- readMaybe (T.unpack n), c > 0 -> Just ([negate c], [])
+        Fix (UnaryExpr C.UopMinus (Fix (LiteralExpr C.Int (L _ _ n)))) | Just c <- parseInteger n, c > 0 -> Just ([negate c], [])
         Fix (ArrayAccess (Fix (PointerAccess (Fix (VarExpr (L _ _ v))) (L _ _ e))) _)
             | Just k <- paramIndex v
             , Just (_, t) <- lookup k (zip [0 ..] params)

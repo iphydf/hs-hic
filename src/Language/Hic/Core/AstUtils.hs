@@ -1,4 +1,5 @@
-{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE LambdaCase        #-}
+{-# LANGUAGE OverloadedStrings #-}
 module Language.Hic.Core.AstUtils
     ( getLexeme
     , getAlexPosn
@@ -22,6 +23,7 @@ import           Data.List           (find)
 import           Data.Maybe          (isJust)
 import           Data.Text           (Text)
 import qualified Data.Text           as T
+import qualified Data.Text.Read      as TR
 import           Language.Cimple     (AlexPosn (..), Lexeme (..))
 import qualified Language.Cimple     as C
 
@@ -75,12 +77,20 @@ isLvalue = foldFix $ \case
     _                        -> False
 
 parseInteger :: Text -> Maybe Integer
-parseInteger val =
-    case T.unpack val of
-        ('0':'x':xs) -> Just (fromIntegral $ readHex xs)
-        xs -> case reads xs of
-            [(n, "")] -> Just n
-            _         -> Nothing
+parseInteger val = case TR.decimal val of
+    Right (n, rest) | T.null rest -> Just n
+    _ -> case T.stripPrefix "0x" val <|> T.stripPrefix "0X" val of
+        Just hex -> case TR.hexadecimal hex of
+            Right (n, rest) | T.null rest -> Just n
+            _                             -> Nothing
+        Nothing -> case T.stripPrefix "-" val of
+            Just neg -> negate <$> parseInteger neg
+            Nothing
+                | T.isPrefixOf "0o" val || T.isPrefixOf "0O" val || T.isPrefixOf "0b" val || T.isPrefixOf "0B" val ->
+                    case reads (T.unpack val) of
+                        [(n, "")] -> Just n
+                        _         -> Nothing
+                | otherwise -> Nothing
 
 readHex :: String -> Integer
 readHex xs = foldl (\acc x -> acc * 16 + fromIntegral (digitToInt x)) (0 :: Integer) xs

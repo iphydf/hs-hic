@@ -15,6 +15,8 @@ module Language.Hic.Refined.Inference.Types
     , addConstraintCoerced
     , addCastConstraint
     , addNode
+    , setCurrentFile
+    , flushFileNodes
     , addInherit
     , TargetKind (..)
     , addFunction
@@ -130,8 +132,11 @@ data TranslatorState = TranslatorState
     -- ^ Source location of the current function, used as a fallback for
     -- constraints without one.
     , tsNodesByFunction :: Map (FilePath, Text) Int
-    -- ^ Count of type nodes created while collecting each function
-    -- (for cost reporting).
+    -- ^ Accumulated type node counts from previously visited files.
+    , tsCurFileNodes    :: Map Text Int
+    -- ^ Type node counts per function in 'tsCurrentFile', flushed into
+    -- 'tsNodesByFunction' only when switching files so 'addNode' never
+    -- compares 'FilePath' strings.
     , tsFunctionStarts  :: Map FilePath (Map Int Text)
     -- ^ Starting line of each function per file, used to map source lines back
     -- to functions.
@@ -249,11 +254,26 @@ valueFlow loc ctx l0 r s0 =
 addNode :: Word32 -> AnyRigidNodeF TemplateId Word32 -> TranslatorState -> TranslatorState
 addNode nid node s = s
     { tsNodes = Map.insert nid node (tsNodes s)
-    , tsNodesByFunction = Map.insertWith (+) (tsCurrentFile s, tsCurrentFunction s) 1 (tsNodesByFunction s)
+    , tsCurFileNodes = Map.insertWith (+) (tsCurrentFunction s) 1 (tsCurFileNodes s)
     , tsVarNodes = case node of
         AnyRigidNodeF (RObject (VVar tid _) _) -> Map.insertWith max tid nid (tsVarNodes s)
         _                                      -> tsVarNodes s
     }
+
+-- | Merge 'tsCurFileNodes' into 'tsNodesByFunction' and clear the per-file
+-- accumulator.
+flushFileNodes :: TranslatorState -> TranslatorState
+flushFileNodes s
+    | Map.null (tsCurFileNodes s) = s
+    | otherwise = s
+        { tsNodesByFunction = Map.foldlWithKey' (\acc fn n -> Map.insertWith (+) (tsCurrentFile s, fn) n acc) (tsNodesByFunction s) (tsCurFileNodes s)
+        , tsCurFileNodes = Map.empty
+        }
+
+-- | Switch 'tsCurrentFile', flushing the previous file's per-function node
+-- counts into 'tsNodesByFunction'.
+setCurrentFile :: FilePath -> TranslatorState -> TranslatorState
+setCurrentFile path s = (flushFileNodes s) { tsCurrentFile = path }
 
 addFunction :: Text -> Word32 -> TranslatorState -> TranslatorState
 addFunction name nid s = s { tsFunctions = Map.insert name nid (tsFunctions s) }
@@ -297,6 +317,7 @@ emptyTranslatorState ts = TranslatorState
     , tsCurrentFunction = "<top level>"
     , tsFunctionLoc = Nothing
     , tsNodesByFunction = Map.empty
+    , tsCurFileNodes = Map.empty
     , tsFunctionStarts = Map.empty
     , tsOwnParams = Map.empty
     , tsCasts = Set.empty

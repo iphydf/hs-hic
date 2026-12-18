@@ -81,7 +81,7 @@ registeredIn env withBytes nodes = Registered
     defns =
         [ (name, ps, types, body, storesIn types body, assignedIn body, touchedIn body, declCountsIn body)
         | node <- nodes
-        , Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- subnodes node
+        , Fix (FunctionDefn _ (Fix (FunctionPrototype _ (L _ _ name) params)) body) <- functionDefns node
         , let ps = map fst (mapMaybe (declType env) params)
               types = typesIn env params body
         ]
@@ -202,7 +202,7 @@ growingFields env withBytes nodes = Set.fromList
     bodies =
         [ (typesIn env params body, body)
         | node <- nodes
-        , Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ params)) body) <- subnodes node
+        , Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ params)) body) <- functionDefns node
         ]
     shrunk = Set.fromList
         [ (st, f)

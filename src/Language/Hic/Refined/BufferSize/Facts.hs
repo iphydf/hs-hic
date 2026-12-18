@@ -1,4 +1,6 @@
+{-# LANGUAGE BangPatterns      #-}
 {-# LANGUAGE LambdaCase        #-}
+{-# LANGUAGE MagicHash         #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms   #-}
 {-# LANGUAGE StrictData        #-}
@@ -7,6 +9,9 @@
 -- sizes, integer interval bounds, affine equalities, and linear inequalities.
 module Language.Hic.Refined.BufferSize.Facts
     ( Lin (..)
+    , Coeffs
+    , mkCoeffs
+    , coeffsMap
     , linConstant
     , linVar
     , linPlus
@@ -25,6 +30,7 @@ module Language.Hic.Refined.BufferSize.Facts
     , beforeVar
     , wrapVar
     , Facts (Unreached, Facts, fPointers, fInts, fLinear, fIneqs, fDefs)
+    , ineqVars
     , noFacts
     , mapRanges
     , addSums
@@ -32,7 +38,9 @@ module Language.Hic.Refined.BufferSize.Facts
     , substitute
     , lowerLin
     , lowerLinUpTo
+    , lowerLinAtLeast
     , upperLin
+    , upperLinAtMost
     , boundsIn
     , provedLower
     , provedNonNegative
@@ -50,6 +58,7 @@ module Language.Hic.Refined.BufferSize.Facts
     , forgetInt
     , forgetVar
     , setRange
+    , addRangeBounds
     , setLinear
     , addIneq
     , settle
@@ -63,22 +72,59 @@ module Language.Hic.Refined.BufferSize.Facts
     ) where
 
 import           Control.Applicative                      ((<|>))
+import           Data.Bits                                ((.&.), (.|.))
 import           Data.Containers.ListUtils                (nubOrd)
-import qualified Data.IntMap                              as IntMap
+import           Data.Hashable                            (hashWithSalt)
+import qualified Data.IntMap.Strict                       as IntMap
 import qualified Data.IntSet                              as IntSet
 import qualified Data.List                                as List
 import qualified Data.Map.Merge.Strict                    as Merge
 import           Data.Map.Strict                          (Map)
 import qualified Data.Map.Strict                          as Map
-import           Data.Maybe                               (fromMaybe, isNothing,
+import           Data.Maybe                               (fromMaybe, isJust,
+                                                           isNothing,
                                                            listToMaybe,
                                                            mapMaybe)
 import qualified Data.Set                                 as Set
 import           Data.Text                                (Text)
 import qualified Data.Text                                as T
+import qualified Data.Text.Read                           as TR
+import           Data.Word                                (Word8)
+import           GHC.Arr                                  (Array, listArray,
+                                                           (!))
+import           GHC.Exts                                 (isTrue#,
+                                                           reallyUnsafePtrEquality#)
 import qualified Language.Cimple                          as C
 import           Language.Hic.Refined.BufferSize.Integers
-import           Text.Read                                (readMaybe)
+
+-- | Hashed variable-coefficient map used as keys in 'fIneqs'. Comparing the
+-- unpacked hash first rejects unequal vectors in O(1) without converting both
+-- maps via 'Map.toAscList'.
+data Coeffs = Coeffs {-# UNPACK #-} !Int !(Map Text Integer)
+    deriving (Show)
+
+mkCoeffs :: Map Text Integer -> Coeffs
+mkCoeffs m = Coeffs (Map.foldlWithKey' (\h k v -> hashWithSalt (hashWithSalt h k) v) 0 m) m
+{-# INLINE mkCoeffs #-}
+
+coeffsMap :: Coeffs -> Map Text Integer
+coeffsMap (Coeffs _ m) = m
+{-# INLINE coeffsMap #-}
+
+instance Eq Coeffs where
+    a@(Coeffs h1 m1) == b@(Coeffs h2 m2)
+        | isTrue# (reallyUnsafePtrEquality# a b) = True
+        | h1 /= h2 = False
+        | otherwise = m1 == m2
+    {-# INLINE (==) #-}
+
+instance Ord Coeffs where
+    compare a@(Coeffs h1 m1) b@(Coeffs h2 m2)
+        | isTrue# (reallyUnsafePtrEquality# a b) = EQ
+        | otherwise = case compare h1 h2 of
+            EQ -> compare m1 m2
+            o  -> o
+    {-# INLINE compare #-}
 
 -- | Affine linear expression over integer variables: @sum (k_i * v_i) + c@.
 data Lin = Lin
@@ -94,13 +140,33 @@ linVar :: Text -> Lin
 linVar v = Lin (Map.singleton v 1) 0
 
 linPlus :: Lin -> Lin -> Lin
-linPlus (Lin a c) (Lin b d) = Lin (Map.filter (/= 0) (Map.unionWith (+) a b)) (c + d)
+linPlus (Lin a c) (Lin b d)
+    | Map.null a = Lin b (c + d)
+    | Map.null b = Lin a (c + d)
+    | otherwise = Lin (Merge.merge Merge.preserveMissing Merge.preserveMissing
+        (Merge.zipWithMaybeMatched (\_ x y -> let !s = x + y in if s == 0 then Nothing else Just s)) a b) (c + d)
 
 linScale :: Integer -> Lin -> Lin
-linScale k (Lin a c) = Lin (Map.filter (/= 0) (Map.map (* k) a)) (k * c)
+linScale 0 _            = Lin Map.empty 0
+linScale 1 l            = l
+linScale (-1) (Lin a c) = Lin (Map.map negate a) (negate c)
+linScale k (Lin a c)    = Lin (Map.map (* k) a) (k * c)
 
 linMinus :: Lin -> Lin -> Lin
-linMinus a b = linPlus a (linScale (-1) b)
+linMinus (Lin a c) (Lin b d)
+    | Map.null b = Lin a (c - d)
+    | Map.null a = Lin (Map.map negate b) (c - d)
+    | otherwise = Lin (Merge.merge Merge.preserveMissing
+        (Merge.mapMissing (\_ y -> negate y))
+        (Merge.zipWithMaybeMatched (\_ x y -> let !s = x - y in if s == 0 then Nothing else Just s)) a b) (c - d)
+
+-- | Fast integer multiply avoiding bignum calls for unit and zero coefficients.
+mul :: Integer -> Integer -> Integer
+mul 1 x    = x
+mul (-1) x = negate x
+mul 0 _    = 0
+mul a b    = a * b
+{-# INLINE mul #-}
 
 linMentions :: Text -> Lin -> Bool
 linMentions v = Map.member v . linVars
@@ -161,19 +227,134 @@ noneVar v k = v <> "=" <> T.pack (show k)
 -- | Parse a 'noneVar' name back into @(variable, sentinel)@.
 noneOf :: Text -> Maybe (Text, Integer)
 noneOf z = case T.breakOnEnd "=" z of
-    (pre, k) | Just v <- T.stripSuffix "=" pre, not (T.null v), Just n <- readMaybe (T.unpack k) -> Just (v, n)
+    (pre, k)
+        | Just v <- T.stripSuffix "=" pre
+        , not (T.null v)
+        , Right (n, rest) <- TR.signed TR.decimal k
+        , T.null rest -> Just (v, n)
     _ -> Nothing
 
 -- | Return 'True' if an integer variable name is a pointer 'offsetVar'.
 isOffsetVar :: Text -> Bool
 isOffsetVar = T.isSuffixOf "@"
 
--- | Facts known at a program point with lazy query indices ('Derived').
--- Constructors remain private. Updates use 'fromKnown' or reuse 'Derived' only
--- when inputs match to maintain consistency with 'Known'.
+-- | Strictly ascending @(varId, coeff)@ terms for the 64-bit 'Int' fast path.
+data Terms
+    = TNil
+    | TCons {-# UNPACK #-} !Int {-# UNPACK #-} !Int Terms
+
+-- | Indexed inequality @g >= b@ stored as unboxed 64-bit 'Int' terms when all
+-- coefficients and the right-hand side fit within overflow-safe bounds, or as
+-- exact 'Integer' terms otherwise.
+data SumEntry
+    = SmallSum Terms {-# UNPACK #-} !Int
+    | BigSum [(Int, Integer)] Integer
+
+-- | Per-ID cached interval: stores unboxed 64-bit 'Int' bounds for the fast
+-- path alongside the original 'Range' for big-bound fallback, avoiding a
+-- second 'IntMap'.
+-- Tag bits: 1 = hasLo, 2 = loFitsSmall, 4 = hasHi, 8 = hiFitsSmall.
+data CachedRange = CachedRange
+    {-# UNPACK #-} !Word8
+    {-# UNPACK #-} !Int
+    {-# UNPACK #-} !Int
+    Range
+
+data SmallBound
+    = SBNone
+    | SBOverflow
+    | SBOk {-# UNPACK #-} !Int
+
+data SplitQuerySmall
+    = SQNone
+    | SQOverflow
+    | SQOk Terms Integer
+
+is64Bit :: Bool
+is64Bit = (maxBound :: Int) >= 4611686018427387903
+
+-- Overflow-safety bounds for 64-bit 'Int' arithmetic (maxBound ~ 9.22e18):
+--   |k| <= smallMulLimit (2^20), |n| <= smallCoeffLimit (4096)
+--     => |k * n| <= 4.29e9 << maxBound
+--   |k| <= smallMulLimit (2^20), |v| <= smallValLimit (4.3e9 > UINT32_MAX)
+--     => |k * v| <= 4.51e15 << smallSumLimit (4e18)
+--   |a|, |b| <= smallSumLimit (4e18) => |a + b| <= 8e18 < maxBound.
+smallCoeffLimit :: Int
+smallCoeffLimit = 4096
+
+smallValLimit :: Int
+smallValLimit = 4300000000
+
+smallMulLimit :: Int
+smallMulLimit = 1048576
+
+smallSumLimit :: Int
+smallSumLimit = 4000000000000000000
+
+fitsSmall :: Int -> Int -> Bool
+fitsSmall lim x = x >= negate lim && x <= lim
+{-# INLINE fitsSmall #-}
+
+fitsSmallInteger :: Int -> Integer -> Bool
+fitsSmallInteger lim x = x >= negate (toInteger lim) && x <= toInteger lim
+{-# INLINE fitsSmallInteger #-}
+
+addSmall :: Int -> Int -> Maybe Int
+addSmall a b = let !s = a + b in if fitsSmall smallSumLimit s then Just s else Nothing
+{-# INLINE addSmall #-}
+
+mulCoeffVal :: Int -> Int -> Maybe Int
+mulCoeffVal 1 v    = Just v
+mulCoeffVal (-1) v = Just (negate v)
+mulCoeffVal 0 _    = Just 0
+mulCoeffVal k v
+    | fitsSmall smallMulLimit k = Just (k * v)
+    | otherwise                 = Nothing
+{-# INLINE mulCoeffVal #-}
+
+mulCoeffSmall :: Int -> Int -> Maybe Int
+mulCoeffSmall 1 n    = Just n
+mulCoeffSmall (-1) n = Just (negate n)
+mulCoeffSmall k n
+    | fitsSmall smallMulLimit k =
+        let !p = k * n
+        in if fitsSmall smallMulLimit p then Just p else Nothing
+    | otherwise = Nothing
+{-# INLINE mulCoeffSmall #-}
+
+toCachedRange :: Range -> CachedRange
+toCachedRange r@(Range mLo mHi) = CachedRange (tLo .|. tHi) loVal hiVal r
+  where
+    (!tLo, !loVal) = case mLo of
+        Nothing -> (0, 0)
+        Just x
+            | fitsSmallInteger smallValLimit x -> (3, fromInteger x)
+            | otherwise                        -> (1, 0)
+    (!tHi, !hiVal) = case mHi of
+        Nothing -> (0, 0)
+        Just x
+            | fitsSmallInteger smallValLimit x -> (12, fromInteger x)
+            | otherwise                        -> (4, 0)
+
+termsToList :: Terms -> [(Int, Integer)]
+termsToList TNil             = []
+termsToList (TCons v k rest) = (v, toInteger k) : termsToList rest
+
+entryToExact :: SumEntry -> ([(Int, Integer)], Integer)
+entryToExact (SmallSum ts b) = (termsToList ts, toInteger b)
+entryToExact (BigSum gl b)   = (gl, b)
+
+-- | Lazy per-state interval cache indexed by the local variable IDs in
+-- 'KnownSums', kept separate from 'Derived' so non-singleton 'setRange' updates
+-- can reuse 'Derived' without stale bounds.
+data IntCache = IntCache ~(IntMap.IntMap CachedRange) ~(IntMap.IntMap CachedRange)
+
+-- | Facts known at a program point with lazy query indices ('Derived') and
+-- ID-indexed intervals ('IntCache'). Constructors remain private. Updates use
+-- 'fromKnown' or reuse 'Derived' only when inputs match.
 data Facts
     = Unreached
-    | Reached Known ~Derived
+    | Reached Known ~Derived ~IntCache
 
 -- | Core abstract state without the derived query cache.
 data Known = Known
@@ -181,7 +362,7 @@ data Known = Known
     , kInts     :: Map Text Range
     , kLinear   :: Map Text (Text, Integer)
       -- ^ Affine equalities @v = w + c@.
-    , kIneqs    :: Map (Map Text Integer) Integer
+    , kIneqs    :: Map Coeffs Integer
       -- ^ Linear lower bounds @sum (k_i * v_i) >= b@.
     , kDefs     :: Map Text Lin
       -- ^ Exact linear definitions @v = l@ not represented in 'kLinear'
@@ -189,21 +370,37 @@ data Known = Known
       -- 'kIneqs'; 'kDefs' accelerates bound derivation and is invalidated
       -- whenever @v@ or any variable in @l@ changes.
     }
-    deriving (Show, Eq)
+    deriving (Show)
 
-pattern Facts :: Map Text Pointer -> Map Text Range -> Map Text (Text, Integer) -> Map (Map Text Integer) Integer -> Map Text Lin -> Facts
-pattern Facts{fPointers, fInts, fLinear, fIneqs, fDefs} <- Reached (Known fPointers fInts fLinear fIneqs fDefs) _
+eqPtr :: Eq a => a -> a -> Bool
+eqPtr a b = isTrue# (reallyUnsafePtrEquality# a b) || a == b
+{-# INLINE eqPtr #-}
+
+instance Eq Known where
+    a == b
+        | isTrue# (reallyUnsafePtrEquality# a b) = True
+        | otherwise =
+            eqPtr (kInts a) (kInts b)
+            && eqPtr (kPointers a) (kPointers b)
+            && eqPtr (kLinear a) (kLinear b)
+            && eqPtr (kDefs a) (kDefs b)
+            && eqPtr (kIneqs a) (kIneqs b)
+
+pattern Facts :: Map Text Pointer -> Map Text Range -> Map Text (Text, Integer) -> Map Coeffs Integer -> Map Text Lin -> Facts
+pattern Facts{fPointers, fInts, fLinear, fIneqs, fDefs} <- Reached (Known fPointers fInts fLinear fIneqs fDefs) _ _
 
 {-# COMPLETE Unreached, Facts #-}
 
 instance Eq Facts where
-    Unreached == Unreached     = True
-    Reached a _ == Reached b _ = a == b
-    _ == _                     = False
+    Unreached == Unreached = True
+    Reached a _ _ == Reached b _ _
+        | isTrue# (reallyUnsafePtrEquality# a b) = True
+        | otherwise = a == b
+    _ == _ = False
 
 instance Show Facts where
-    showsPrec _ Unreached     = showString "Unreached"
-    showsPrec d (Reached k _) = showsPrec d k
+    showsPrec _ Unreached       = showString "Unreached"
+    showsPrec d (Reached k _ _) = showsPrec d k
 
 -- | Lazily computed index over 'Known' for linear bound queries: normalised
 -- inequalities (directly and with 'kDefs' expanded), plus non-unit
@@ -213,45 +410,126 @@ data Derived = Derived
     { dDirect    :: ~KnownSums
     , dThrough   :: ~KnownSums
     , dManyTimes :: ~(Map Text [Integer])
+    , dIneqVars  :: ~(Set.Set Text)
     }
 
--- | Indexed inequalities @g >= b@ (by sequential ID) together with a reverse
--- map from each variable to the IDs of inequalities mentioning it.
-data KnownSums = KnownSums (IntMap.IntMap (Map Text Integer, Integer)) (Map Text IntSet.IntSet)
+-- | Variables occurring in any stored linear inequality in 'fIneqs' (cached in
+-- 'Derived').
+ineqVars :: Facts -> Set.Set Text
+ineqVars Unreached       = Set.empty
+ineqVars (Reached _ d _) = dIneqVars d
+
+-- | Indexed inequalities @g >= b@ (by sequential ID) with dense local variable
+-- IDs so 'lowerWith' runs on 'Int' IDs and O(1) indexed sum storage without
+-- 'Text' comparisons.
+data KnownSums = KnownSums
+    (Map Text Int)
+    [(Int, Text)]
+    {-# UNPACK #-} !Int
+    (Array Int SumEntry)
+    (IntMap.IntMap IntSet.IntSet)
+    (IntMap.IntMap IntSet.IntSet)
+
+emptyArray :: Array Int a
+emptyArray = listArray (0, -1) []
+
+intCache :: Known -> Derived -> IntCache
+intCache k d = IntCache (build (dDirect d)) (build (dThrough d))
+  where
+    ints = kInts k
+    build (KnownSums _ vs _ _ _ _)
+        | Map.null ints = IntMap.empty
+        | otherwise = IntMap.fromDistinctAscList [ (i, toCachedRange r) | (i, v) <- vs, Just r <- [Map.lookup v ints] ]
 
 fromKnown :: Known -> Facts
-fromKnown k = let facts = Reached k (derive facts) in facts
+fromKnown k =
+    let d = derive facts
+        facts = Reached k d (intCache k d)
+    in facts
 
 -- | Transform 'Known' and recompute 'Derived'.
 withKnown :: (Known -> Known) -> Facts -> Facts
-withKnown _ Unreached     = Unreached
-withKnown f (Reached k _) = fromKnown (f k)
+withKnown _ Unreached       = Unreached
+withKnown f (Reached k _ _) = fromKnown (f k)
 
--- | Transform the pointer map while reusing 'Derived', since linear bound
--- indices do not depend on pointers.
+-- | Transform the pointer map while reusing 'Derived' and 'IntCache', since
+-- linear bound indices do not depend on pointers.
 withPointers :: (Map Text Pointer -> Map Text Pointer) -> Facts -> Facts
-withPointers _ Unreached     = Unreached
-withPointers f (Reached k d) = Reached k { kPointers = f (kPointers k) } d
+withPointers _ Unreached        = Unreached
+withPointers f (Reached k d ic) = Reached k { kPointers = f (kPointers k) } d ic
 
 derive :: Facts -> Derived
 derive facts = Derived
     { dDirect = knownSums (normalise facts) facts
     , dThrough = knownSums (expanded facts) facts
-    , dManyTimes = Map.fromListWith (++) [ (x, [n]) | g <- Map.keys (fIneqs facts), (x, n) <- Map.toList g, abs n > 1 ]
+    , dManyTimes = Map.fromListWith (++) [ (x, [n]) | cg <- Map.keys (fIneqs facts), (x, n) <- Map.toList (coeffsMap cg), abs n > 1 ]
+    , dIneqVars = Map.foldlWithKey' (\acc cg _ -> Set.union acc (Map.keysSet (coeffsMap cg))) Set.empty (fIneqs facts)
     }
 
 -- | Normalise every inequality in 'fIneqs' using @norm@ and index the
--- non-empty results by their remaining variables.
+-- non-empty results by dense local variable IDs and coefficient signs.
 knownSums :: (Lin -> Lin) -> Facts -> KnownSums
-knownSums norm facts = KnownSums
-    (IntMap.fromDistinctAscList (zip [0 ..] entries))
-    (Map.fromListWith IntSet.union [ (v, IntSet.singleton i) | (i, (g', _)) <- zip [0 ..] entries, v <- Map.keys g' ])
+knownSums norm facts
+    | Map.null (fIneqs facts) = KnownSums Map.empty [] 0 emptyArray IntMap.empty IntMap.empty
+    | otherwise = case rawEntries of
+        [] -> KnownSums Map.empty [] 0 emptyArray IntMap.empty IntMap.empty
+        _  -> KnownSums varId varList numSums sumsArr byPos byNeg
   where
-    entries = [ (g', b - gc) | (g, b) <- Map.toList (fIneqs facts), let Lin g' gc = norm (Lin g 0), not (Map.null g') ]
+    rawEntries =
+        [ (g', b - gc)
+        | (cg, b) <- Map.toList (fIneqs facts)
+        , let Lin g' gc = norm (Lin (coeffsMap cg) 0)
+        , not (Map.null g')
+        ]
+    allVars = List.foldl' (\acc (g', _) -> Set.union acc (Map.keysSet g')) Set.empty rawEntries
+    varList = zip [0 :: Int ..] (Set.toAscList allVars)
+    varId = Map.fromDistinctAscList [ (v, i) | (i, v) <- varList ]
+    -- Force each term list and entry strictly so the frozen 'Array' never
+    -- retains thunks pointing back to @rawEntries@ or @varId@.
+    forceTerms []              = ()
+    forceTerms ((!_, !_) : xs) = forceTerms xs
+    buildTerms = Map.foldrWithKey (\v n acc -> case acc of
+        Just ts | fitsSmallInteger smallCoeffLimit n ->
+            let !vid = varId Map.! v
+            in Just (TCons vid (fromInteger n) ts)
+        _ -> Nothing) (Just TNil)
+    mkBig g' rhs =
+        let !gl = [ let !vid = varId Map.! v in (vid, n) | (v, n) <- Map.toAscList g' ]
+        in forceTerms gl `seq` rhs `seq` BigSum gl rhs
+    entries =
+        [ if is64Bit && fitsSmallInteger smallValLimit rhs
+          then case buildTerms g' of
+              Just terms -> SmallSum terms (fromInteger rhs)
+              Nothing    -> mkBig g' rhs
+          else mkBig g' rhs
+        | (g', rhs) <- rawEntries
+        ]
+    numSums = length entries
+    sumsArr = listArray (0, numSums - 1) entries
+    (!byPos, !byNeg) = List.foldl' addEntry (IntMap.empty, IntMap.empty) (zip [0 :: Int ..] entries)
+    addEntry acc (i, SmallSum ts _) = addTerms i acc ts
+    addEntry acc (i, BigSum gl _)   = List.foldl' (addTerm i) acc gl
+    addTerms _ acc TNil = acc
+    addTerms i (!pos, !neg) (TCons vid n rest)
+        | n > 0     = addTerms i (IntMap.alter (ins i) vid pos, neg) rest
+        | n < 0     = addTerms i (pos, IntMap.alter (ins i) vid neg) rest
+        | otherwise = addTerms i (pos, neg) rest
+    addTerm i (!pos, !neg) (vid, n)
+        | n > 0 = (IntMap.alter (ins i) vid pos, neg)
+        | n < 0 = (pos, IntMap.alter (ins i) vid neg)
+        | otherwise = (pos, neg)
+    ins i Nothing  = Just (IntSet.singleton i)
+    ins i (Just s) = Just (IntSet.insert i s)
 
 -- | Normalise a linear expression and expand 'fDefs' up to two levels deep.
 expanded :: Facts -> Lin -> Lin
-expanded facts = normalise facts . substitute defined . substitute defined . normalise facts
+expanded facts l =
+    let l1 = normalise facts l
+        defs = fDefs facts
+    in if Map.null defs || Map.disjoint (linVars l1) defs then l1
+       else let l2 = substitute defined l1
+                l3 = if Map.disjoint (linVars l2) defs then l2 else substitute defined l2
+            in normalise facts l3
   where
     defined v = Map.findWithDefault (linVar v) v (fDefs facts)
 
@@ -263,8 +541,10 @@ mapRanges :: (Text -> Range -> Range) -> Facts -> Facts
 mapRanges f = withKnown (\k -> k { kInts = Map.mapWithKey f (kInts k) })
 
 -- | Insert linear lower bounds for keys not already present in 'fIneqs'.
-addSums :: Map (Map Text Integer) Integer -> Facts -> Facts
-addSums sums = withKnown (\k -> k { kIneqs = Map.union (kIneqs k) sums })
+addSums :: Map Coeffs Integer -> Facts -> Facts
+addSums sums
+    | Map.null sums = id
+    | otherwise = withKnown (\k -> k { kIneqs = Map.union (kIneqs k) sums })
 
 -- | Substitute exact equalities into a linear expression: replace @v = w + c@
 -- from 'fLinear' and exact constants from 'fInts'. Used only for bound
@@ -273,18 +553,31 @@ normalise :: Facts -> Lin -> Lin
 normalise Unreached l = l
 normalise facts l
     -- Fast path when no variable can be substituted or stripped.
-    | all (\(v, n) -> n /= 0 && Map.notMember v (fLinear facts) && not (exact v)) (Map.toList (linVars l)) = l
-    | otherwise = substitute known (substitute made l)
+    | unchanged = l
+    | otherwise =
+        let (vs', c') = Map.foldlWithKey' step (Map.empty, linConst l) (linVars l)
+        in Lin vs' c'
   where
-    exact v = case Map.lookup v (fInts facts) of
-        Just (Range (Just lo) (Just hi)) -> lo == hi
-        _                                -> False
-    made v = case Map.lookup v (fLinear facts) of
-        Just (w, d) -> linPlus (linVar w) (linConstant d)
-        Nothing     -> linVar v
-    known v = case Map.lookup v (fInts facts) of
-        Just (Range (Just lo) (Just hi)) | lo == hi -> linConstant lo
-        _                                           -> linVar v
+    linMap = fLinear facts
+    intMap = fInts facts
+    noLin = Map.null linMap
+    noInts = Map.null intMap
+    exactVal v
+        | noInts = Nothing
+        | otherwise = case Map.lookup v intMap of
+            Just (Range (Just lo) (Just hi)) | lo == hi -> Just lo
+            _                                           -> Nothing
+    unchanged = Map.foldrWithKey (\v n ok -> n /= 0 && (noLin || Map.notMember v linMap) && isNothing (exactVal v) && ok) True (linVars l)
+    addVar k = \case
+        Nothing -> Just k
+        Just old -> let !s = old + k in if s == 0 then Nothing else Just s
+    step (!accV, !accC) v k
+        | k == 0 = (accV, accC)
+        | otherwise =
+            let (w, d) = if noLin then (v, 0) else fromMaybe (v, 0) (Map.lookup v linMap)
+            in case exactVal w of
+                Just lo -> (accV, accC + mul k (lo + d))
+                Nothing -> (Map.alter (addVar k) w accV, accC + mul k d)
 
 substitute :: (Text -> Lin) -> Lin -> Lin
 substitute f (Lin vars c) = foldl' (\acc (v, k) -> linPlus acc (linScale k (f v))) (linConstant c) (Map.toList vars)
@@ -303,9 +596,18 @@ lowerLin facts = \l -> case lows l of
 -- @most@.
 lowerLinUpTo :: Facts -> Integer -> Lin -> Maybe Integer
 lowerLinUpTo facts = \most l -> case lows l of
-    []                          -> Nothing
-    bounds | any (>= most) bounds -> Just most
-           | otherwise          -> Just (maximum bounds)
+    []     -> Nothing
+    b : bs -> Just (go most b bs)
+  where
+    lows = lowerBounds facts
+    go most !best _ | best >= most = most
+    go _ !best []                  = best
+    go most !best (x : xs)         = go most (if x > best then x else best) xs
+
+-- | Return 'True' if @l >= target@ is provable, stopping as soon as any
+-- candidate bound meets @target@.
+lowerLinAtLeast :: Facts -> Integer -> Lin -> Bool
+lowerLinAtLeast facts = \target l -> any (>= target) (lows l)
   where
     lows = lowerBounds facts
 
@@ -313,12 +615,12 @@ lowerLinUpTo facts = \most l -> case lows l of
 -- 'lowerLinUpTo' can short-circuit early.
 lowerBounds :: Facts -> Lin -> [Integer]
 lowerBounds Unreached = const []
-lowerBounds facts@(Reached _ d) = \l ->
+lowerBounds facts@(Reached _ d (IntCache icDir icThr)) = \l ->
     if Map.null (linVars l) then [linConst l]
     else unscaled l ++ [ b `ceilDiv` s | s <- scales l, b <- unscaled (linScale s l) ]
   where
-    direct = lowerWith (normalise facts) (dDirect d) facts
-    throughDefs = lowerWith (expanded facts) (dThrough d) facts
+    direct = lowerWith (normalise facts) (dDirect d) icDir facts
+    throughDefs = lowerWith (expanded facts) (dThrough d) icThr facts
     unscaled x
         | Map.null (fDefs facts) = direct x
         | otherwise = direct x ++ throughDefs x
@@ -335,60 +637,448 @@ ceilDiv b s = negate (negate b `div` s)
 -- | Derive lower bounds for @l@ under normalisation @norm@ and pre-indexed
 -- 'KnownSums': first from variable intervals alone, then by subtracting one
 -- inequality plus interval bounds on the remainder, then by subtracting two.
-lowerWith :: (Lin -> Lin) -> KnownSums -> Facts -> Lin -> [Integer]
-lowerWith norm (KnownSums sums byVar) facts = \l ->
+-- Uses an overflow-checked 64-bit 'Int' fast path on 64-bit platforms and
+-- handles individual big-bound variables (such as @uint64_t@/@size_t@ upper
+-- bounds) in place on 'Terms' without re-running the query.
+lowerWith :: (Lin -> Lin) -> KnownSums -> IntMap.IntMap CachedRange -> Facts -> Lin -> [Integer]
+lowerWith norm (KnownSums varId _ numSums sums byPos byNeg) intsById facts = \l ->
     let Lin vars c = norm l
-        -- Subtract integer multiples @k@ of inequalities @g >= b@ from @among@
-        -- that eliminate at least one variable from @left@.
-        taken left among = [ (k * b, minus left k g)
-                           | i <- IntSet.toAscList among
-                           , let (g, b) = sums IntMap.! i
-                           , Just k <- [timesIn left g] ]
-        once = taken vars (sharing vars)
-        fromSums = [ b1 + r | (b1, left1) <- once, Just r <- [fromRanges left1] ]
-            ++ [ b1 + r | (b1, left1) <- once, r <- afterAnother left1 ]
-        candidates = maybe fromSums (: fromSums) (fromRanges vars)
-    in map (+ c) candidates
+    in if numSums == 0
+       then case fromRangesText vars of
+           Just !r -> [r + c]
+           Nothing -> []
+       else if is64Bit
+            then case splitQuerySmall vars c of
+                SQNone             -> []
+                SQOk TNil !baseC   -> [baseC]
+                SQOk varsId !baseC -> lowerWithSmall vars c baseC varsId
+                SQOverflow         -> lowerWithExact vars c
+            else lowerWithExact vars c
   where
-    sharing left = IntSet.unions [ is | v <- Map.keys left, Just is <- [Map.lookup v byVar] ]
-    -- Bound @left@ after subtracting a second inequality incrementally from
-    -- @before@: only variables in that inequality change, and any variable
-    -- currently lacking a bound in its required direction must appear in it.
-    afterAnother left =
-        let unbounded = [ v | (v, k) <- Map.toList left, isNothing (bound (v, k)) ]
-            before = sum (mapMaybe bound (Map.toList left))
-            among = case unbounded of
-                [] -> sharing left
-                _  -> foldr1 IntSet.intersection [ Map.findWithDefault IntSet.empty v byVar | v <- unbounded ]
-            change k acc (v, n) =
-                let old = Map.findWithDefault 0 v left
-                    new = old - k * n
-                    acc' = acc - (if old /= 0 then fromMaybe 0 (bound (v, old)) else 0)
-                in if new == 0 then Just acc' else (acc' +) <$> bound (v, new)
-        in [ k * b + r
-           | i <- IntSet.toAscList among
-           , let (g, b) = sums IntMap.! i
-           , Just k <- [timesIn left g]
-           , Just r <- [Map.foldlWithKey' (\acc v n -> acc >>= \a -> change k a (v, n)) (Just before) g]
-           ]
-    -- Positive integer multiple @q@ by which inequality @g@ eliminates a
-    -- variable from @left@ (using the first variable that divides evenly).
-    timesIn left = Map.foldrWithKey (\x n rest -> case Map.lookup x left of
-        Just m | (q, 0) <- m `quotRem` n, q > 0 -> Just q
-        _                                       -> rest) Nothing
-    -- Compute @left - k * g@, dropping zeroed coefficients.
-    minus left k g = Merge.merge (Merge.mapMaybeMissing (const nonZero))
-        (Merge.mapMaybeMissing (\_ n -> nonZero (negate k * n)))
-        (Merge.zipWithMaybeMatched (\_ m n -> nonZero (m - k * n)))
-        left g
-    nonZero n = if n == 0 then Nothing else Just n
-    fromRanges vs = sum <$> traverse bound (Map.toList vs)
-    bound (v, k) =
-        let Range lo hi = Map.findWithDefault unknownRange v (fInts facts)
-        in (* k) <$> (if k > 0 then lo else hi)
+    ints = fInts facts
+    fromRangesText = Map.foldrWithKey (\v k rest -> case boundValText v k of
+        Just !bv -> case rest of
+            Just !r -> Just (bv + r)
+            Nothing -> Nothing
+        Nothing -> Nothing) (Just 0)
+    boundValText v k = case Map.lookup v ints of
+        Just (Range lo hi) -> mul k <$> (if k > 0 then lo else hi)
+        Nothing            -> Nothing
+    sameSignMap k = if k > 0 then byPos else byNeg
+
+    -- Split query variables into ascending 'Terms' for indexed variables plus
+    -- exact 'Integer' base constant from @c0@ and non-indexed variables.
+    splitQuerySmall vars c0 = Map.foldrWithKey step (SQOk TNil c0) vars
+      where
+        step v k rest = case Map.lookup v varId of
+            Just vid -> case rest of
+                SQOk ts !acc
+                    | fitsSmallInteger smallCoeffLimit k -> SQOk (TCons vid (fromInteger k) ts) acc
+                    | otherwise                          -> SQOverflow
+                SQNone     -> SQNone
+                SQOverflow -> SQOverflow
+            Nothing -> case boundValText v k of
+                Just !bv -> case rest of
+                    SQOk ts !acc -> SQOk ts (acc + bv)
+                    SQNone       -> SQNone
+                    SQOverflow   -> SQOverflow
+                Nothing -> SQNone
+
+    boundValSmall vid k = case IntMap.lookup vid intsById of
+        Nothing -> SBNone
+        Just (CachedRange tag lo hi _)
+            | k > 0 ->
+                if tag .&. 1 == 0 then SBNone
+                else if tag .&. 2 == 0 then SBOverflow
+                else maybe SBOverflow SBOk (mulCoeffVal k lo)
+            | otherwise ->
+                if tag .&. 4 == 0 then SBNone
+                else if tag .&. 8 == 0 then SBOverflow
+                else maybe SBOverflow SBOk (mulCoeffVal k hi)
+
+    fromRangesSmall = go 0
+      where
+        go !acc TNil = SBOk acc
+        go !acc (TCons vid k rest) = case boundValSmall vid k of
+            SBOk !bv -> case addSmall acc bv of
+                Just !acc' -> go acc' rest
+                Nothing    -> SBOverflow
+            SBNone     -> SBNone
+            SBOverflow -> SBOverflow
+
+    fromRangesTermsExact = go 0
+      where
+        go !acc TNil = Just acc
+        go !acc (TCons vid k rest) = case boundValExact vid (toInteger k) of
+            Just !bv -> go (acc + bv) rest
+            Nothing  -> Nothing
+
+    sharingTerms = go IntSet.empty
+      where
+        go !acc TNil = acc
+        go !acc (TCons vid k rest) =
+            let !acc' = maybe acc (IntSet.union acc) (IntMap.lookup vid (sameSignMap k))
+            in go acc' rest
+
+    disjointTerms TNil _ = True
+    disjointTerms _ TNil = True
+    disjointTerms xs@(TCons x _ xr) ys@(TCons y _ yr)
+        | x < y     = disjointTerms xr ys
+        | x > y     = disjointTerms xs yr
+        | otherwise = False
+
+    -- Positive integer multiple @q@ (or 0 when none divides evenly) by which
+    -- @gl@ eliminates a variable from @left@.
+    timesInTerms = go
+      where
+        go TNil _ = 0
+        go _ TNil = 0
+        go ls@(TCons lx m lrest) gs@(TCons gx n grest)
+            | lx < gx = go lrest gs
+            | lx > gx = go ls grest
+            | n == 1 = if m > 0 then m else go lrest grest
+            | n == -1 = if m < 0 then negate m else go lrest grest
+            | m == n = 1
+            | (m > 0) == (n > 0)
+            , (q, 0) <- m `quotRem` n = q
+            | otherwise = go lrest grest
+
+    minusTerms left k = go left
+      where
+        go xs TNil = Just xs
+        go TNil (TCons gx n grest) = do
+            kn <- mulCoeffSmall k n
+            rest' <- go TNil grest
+            return (TCons gx (negate kn) rest')
+        go ls@(TCons lx a lrest) gs@(TCons gx n grest)
+            | lx < gx = TCons lx a <$> go lrest gs
+            | lx > gx = do
+                kn <- mulCoeffSmall k n
+                rest' <- go ls grest
+                return (TCons gx (negate kn) rest')
+            | otherwise = do
+                kn <- mulCoeffSmall k n
+                let !d = a - kn
+                if d == 0 then go lrest grest
+                else if fitsSmall smallMulLimit d then TCons lx d <$> go lrest grest
+                else Nothing
+
+    deltaGExactOnTerms left k = go 0 left
+      where
+        go !acc _ TNil = Just acc
+        go !acc TNil (TCons gx n grest) =
+            let !new = negate (mul k (toInteger n))
+            in case boundValExact gx new of
+                Just !d -> go (acc + d) TNil grest
+                Nothing -> Nothing
+        go !acc ls@(TCons lx old lrest) gs@(TCons gx n grest)
+            | lx < gx = go acc lrest gs
+            | lx > gx =
+                let !new = negate (mul k (toInteger n))
+                in case boundValExact gx new of
+                    Just !d -> go (acc + d) ls grest
+                    Nothing -> Nothing
+            | otherwise =
+                let !kn = mul k (toInteger n)
+                    !oldI = toInteger old
+                    !new = oldI - kn
+                in case IntMap.lookup gx intsById of
+                    Nothing -> if new == 0 then go acc lrest grest else Nothing
+                    Just (CachedRange _ _ _ (Range lo hi)) ->
+                        let !ob = case (if old > 0 then lo else hi) of
+                                Just x  -> mul oldI x
+                                Nothing -> 0
+                        in if new == 0 then go (acc - ob) lrest grest
+                           else case (if new > 0 then lo else hi) of
+                               Just y  -> go (acc + (mul new y - ob)) lrest grest
+                               Nothing -> Nothing
+
+    lowerWithSmall vars c !baseC varsId =
+        let emitInt !x rest = (if baseC == 0 then toInteger x else toInteger x + baseC) : rest
+            emitBig !x rest = (if baseC == 0 then x else x + baseC) : rest
+            fallback = lowerWithExact vars c
+            s0 = sharingTerms varsId
+            (!once, !onceFallback) = IntSet.foldr takeStep ([], False) s0
+            takeStep i (!acc, !fb) = case sums ! i of
+                BigSum{} -> (acc, True)
+                SmallSum gl b -> case timesInTerms varsId gl of
+                    0 -> (acc, fb)
+                    k -> case minusTerms varsId k gl of
+                        Nothing -> (acc, True)
+                        Just left1 ->
+                            let !b1 = if k == 1 then b else k * b
+                            in ((i, gl, b1, left1) : acc, fb)
+            tailEnd = if onceFallback then fallback else []
+            afterOnce []                       = tailEnd
+            afterOnce ((_, _, _, TNil) : rest) = afterOnce rest
+            afterOnce ((i1, gl1, b1, left1) : rest) =
+                afterAnotherSmall emitInt emitBig fallback s0 i1 gl1 b1 left1 (afterOnce rest)
+            fromOnce [] = afterOnce once
+            fromOnce ((_, _, b1, left1) : rest) = case fromRangesSmall left1 of
+                SBOk !r -> case addSmall b1 r of
+                    Just !s -> emitInt s (fromOnce rest)
+                    Nothing -> emitBig (toInteger b1 + toInteger r) (fromOnce rest)
+                SBNone -> fromOnce rest
+                SBOverflow -> case fromRangesTermsExact left1 of
+                    Just !r -> emitBig (toInteger b1 + r) (fromOnce rest)
+                    Nothing -> fromOnce rest
+        in case fromRangesSmall varsId of
+            SBOk !r    -> emitInt r (fromOnce once)
+            SBNone     -> fromOnce once
+            SBOverflow -> case fromRangesTermsExact varsId of
+                Just !r -> emitBig r (fromOnce once)
+                Nothing -> fromOnce once
+
+    afterAnotherSmall emitInt emitBig fallback s0 i1 gl1 !b1 left cont = scanLeft False IntSet.empty 0 left
+      where
+        -- Exact-arithmetic 'afterAnother' operating directly on 'Terms' when
+        -- @left@ contains a variable whose interval bound exceeds 64-bit
+        -- 'smallValLimit' (e.g. @uint64_t@/@size_t@ upper bounds).
+        exactOnTerms = scanExact False IntSet.empty 0 left
+          where
+            scanExact !hasUnb !unbAmong !before TNil =
+                let among = if hasUnb then unbAmong else sharingTerms left
+                in if IntSet.null among then cont
+                   else IntSet.foldr stepExact cont among
+              where
+                !b1I = toInteger b1
+                stepExact i2 rest = case sums ! i2 of
+                    BigSum{} -> fallback
+                    SmallSum gl2 b2
+                        | i2 < i1 && IntSet.member i2 s0 && disjointTerms gl1 gl2 -> rest
+                        | otherwise -> case timesInTerms left gl2 of
+                            0 -> rest
+                            k -> case deltaGExactOnTerms left (toInteger k) gl2 of
+                                Nothing -> rest
+                                Just !d ->
+                                    let !b2' = if k == 1 then b2 else k * b2
+                                    in emitBig (b1I + toInteger b2' + before + d) rest
+            scanExact !hasUnb !unbAmong !before (TCons vid k rest) = case boundValExact vid (toInteger k) of
+                Just !bv -> scanExact hasUnb unbAmong (before + bv) rest
+                Nothing ->
+                    let s = IntMap.findWithDefault IntSet.empty vid (sameSignMap k)
+                        !u' = if hasUnb then IntSet.intersection unbAmong s else s
+                    in if IntSet.null u' then cont else scanExact True u' before rest
+        scanLeft !hasUnb !unbAmong !before TNil =
+            let among = if hasUnb then unbAmong else sharingTerms left
+            in if IntSet.null among then cont
+               else IntSet.foldr step2 cont among
+          where
+            deltaGSmall k = go 0 left
+              where
+                go !acc _ TNil = SBOk acc
+                go !acc TNil (TCons gx n grest) = case mulCoeffSmall k n of
+                    Nothing -> SBOverflow
+                    Just !kn -> case boundValSmall gx (negate kn) of
+                        SBOk !d -> case addSmall acc d of
+                            Just !acc' -> go acc' TNil grest
+                            Nothing    -> SBOverflow
+                        SBNone     -> SBNone
+                        SBOverflow -> SBOverflow
+                go !acc ls@(TCons lx old lrest) gs@(TCons gx n grest)
+                    | lx < gx = go acc lrest gs
+                    | lx > gx = case mulCoeffSmall k n of
+                        Nothing -> SBOverflow
+                        Just !kn -> case boundValSmall gx (negate kn) of
+                            SBOk !d -> case addSmall acc d of
+                                Just !acc' -> go acc' ls grest
+                                Nothing    -> SBOverflow
+                            SBNone     -> SBNone
+                            SBOverflow -> SBOverflow
+                    | otherwise = case mulCoeffSmall k n of
+                        Nothing -> SBOverflow
+                        Just !kn ->
+                            let !new = old - kn
+                            in case IntMap.lookup gx intsById of
+                                Nothing -> if new == 0 then go acc lrest grest else SBNone
+                                Just (CachedRange tag lo hi _) ->
+                                    let !obRes =
+                                            if old > 0 then
+                                                if tag .&. 1 == 0 then SBOk 0
+                                                else if tag .&. 2 == 0 then SBOverflow
+                                                else maybe SBOverflow SBOk (mulCoeffVal old lo)
+                                            else
+                                                if tag .&. 4 == 0 then SBOk 0
+                                                else if tag .&. 8 == 0 then SBOverflow
+                                                else maybe SBOverflow SBOk (mulCoeffVal old hi)
+                                    in case obRes of
+                                        SBOverflow -> SBOverflow
+                                        SBNone     -> SBNone
+                                        SBOk !ob
+                                            | new == 0 -> case addSmall acc (negate ob) of
+                                                Just !acc' -> go acc' lrest grest
+                                                Nothing    -> SBOverflow
+                                            | otherwise ->
+                                                let !nbRes =
+                                                        if new > 0 then
+                                                            if tag .&. 1 == 0 then SBNone
+                                                            else if tag .&. 2 == 0 then SBOverflow
+                                                            else maybe SBOverflow SBOk (mulCoeffVal new lo)
+                                                        else
+                                                            if tag .&. 4 == 0 then SBNone
+                                                            else if tag .&. 8 == 0 then SBOverflow
+                                                            else maybe SBOverflow SBOk (mulCoeffVal new hi)
+                                                in case nbRes of
+                                                    SBNone     -> SBNone
+                                                    SBOverflow -> SBOverflow
+                                                    SBOk !nb   -> case addSmall acc (nb - ob) of
+                                                        Just !acc' -> go acc' lrest grest
+                                                        Nothing    -> SBOverflow
+            step2 i2 rest = case sums ! i2 of
+                BigSum{} -> fallback
+                SmallSum gl2 b2
+                    | i2 < i1 && IntSet.member i2 s0 && disjointTerms gl1 gl2 -> rest
+                    | otherwise -> case timesInTerms left gl2 of
+                        0 -> rest
+                        k -> case deltaGSmall k gl2 of
+                            SBNone -> rest
+                            SBOverflow -> case deltaGExactOnTerms left (toInteger k) gl2 of
+                                Nothing -> rest
+                                Just !d ->
+                                    let !b2' = if k == 1 then b2 else k * b2
+                                    in emitBig (toInteger b1 + toInteger b2' + toInteger before + d) rest
+                            SBOk !d ->
+                                let !b2' = if k == 1 then b2 else k * b2
+                                in case addSmall before d >>= addSmall b2' >>= addSmall b1 of
+                                    Just !total -> emitInt total rest
+                                    Nothing     -> emitBig (toInteger b1 + toInteger b2' + toInteger before + toInteger d) rest
+        scanLeft !hasUnb !unbAmong !before (TCons vid k rest) = case boundValSmall vid k of
+            SBOk !bv -> case addSmall before bv of
+                Just !before' -> scanLeft hasUnb unbAmong before' rest
+                Nothing       -> exactOnTerms
+            SBOverflow -> exactOnTerms
+            SBNone ->
+                let s = IntMap.findWithDefault IntSet.empty vid (sameSignMap k)
+                    !u' = if hasUnb then IntSet.intersection unbAmong s else s
+                in if IntSet.null u' then cont else scanLeft True u' before rest
+
+    -- Exact 'Integer' fallback used when coefficients or intermediate bounds
+    -- exceed the 64-bit 'Int' fast path.
+    lowerWithExact vars c = case splitQuery vars c of
+        Nothing           -> []
+        Just ([], !baseC) -> [baseC]
+        Just (varsId, !baseC) ->
+            let s0 = sharing varsId
+                once = taken varsId s0
+                fromSums = [ b1 + r | (_, _, b1, left1) <- once, Just r <- [fromRanges left1] ]
+                    ++ [ b1 + r | (i1, gl1, b1, left1) <- once, not (null left1), r <- afterAnother s0 i1 gl1 left1 ]
+                candidates = maybe fromSums (: fromSums) (fromRanges varsId)
+            in if baseC == 0 then candidates else map (+ baseC) candidates
+      where
+        splitQuery vs c0 = Map.foldrWithKey step (Just ([], c0)) vs
+          where
+            step v k rest = case Map.lookup v varId of
+                Just vid -> case rest of
+                    Just (xs, !acc) -> Just ((vid, k) : xs, acc)
+                    Nothing         -> Nothing
+                Nothing -> case boundValText v k of
+                    Just !bv -> case rest of
+                        Just (xs, !acc) -> Just (xs, acc + bv)
+                        Nothing         -> Nothing
+                    Nothing -> Nothing
+        sharing = List.foldl' (\acc (vid, k) -> maybe acc (IntSet.union acc) (IntMap.lookup vid (sameSignMap k))) IntSet.empty
+        taken left among = IntSet.foldr (\i rest ->
+            let (gl, b) = entryToExact (sums ! i)
+            in case timesIn left gl of
+                Just k  -> (i, gl, mul k b, minus left k gl) : rest
+                Nothing -> rest) [] among
+        afterAnother s0 i1 gl1 left =
+            let (unbounded, !before) = List.foldl' (\(us, !acc) (vid, k) -> case boundValExact vid k of
+                    Just bv -> (us, acc + bv)
+                    Nothing -> ((vid, k) : us, acc)) ([], 0) left
+                among = case unbounded of
+                    []           -> sharing left
+                    (u, ku) : us -> List.foldl' (\acc (vid, kv) -> if IntSet.null acc then IntSet.empty else IntSet.intersection acc (IntMap.findWithDefault IntSet.empty vid (sameSignMap kv)))
+                                           (IntMap.findWithDefault IntSet.empty u (sameSignMap ku)) us
+                deltaG k = go 0 left
+                  where
+                    go !acc _ [] = Just acc
+                    go !acc [] ((gx, n) : grest) =
+                        let !new = negate (if k == 1 then n else mul k n)
+                        in case boundValExact gx new of
+                            Just !d -> go (acc + d) [] grest
+                            Nothing -> Nothing
+                    go !acc ls@((lx, old) : lrest) gs@((gx, n) : grest)
+                        | lx < gx = go acc lrest gs
+                        | lx > gx =
+                            let !new = negate (if k == 1 then n else mul k n)
+                            in case boundValExact gx new of
+                                Just !d -> go (acc + d) ls grest
+                                Nothing -> Nothing
+                        | otherwise =
+                            let !kn = if k == 1 then n else mul k n
+                                !new = old - kn
+                            in case IntMap.lookup gx intsById of
+                                Nothing -> if new == 0 then go acc lrest grest else Nothing
+                                Just (CachedRange _ _ _ (Range lo hi)) ->
+                                    let !ob = case (if old > 0 then lo else hi) of
+                                            Just x  -> mul old x
+                                            Nothing -> 0
+                                    in if new == 0 then go (acc - ob) lrest grest
+                                       else case (if new > 0 then lo else hi) of
+                                           Just y  -> go (acc + (mul new y - ob)) lrest grest
+                                           Nothing -> Nothing
+            in if IntSet.null among then []
+               else IntSet.foldr (\i2 rest ->
+                   let (gl2, b2) = entryToExact (sums ! i2)
+                   in if i2 < i1 && IntSet.member i2 s0 && disjointSorted gl1 gl2
+                      then rest
+                      else case timesIn left gl2 of
+                          Just k -> case deltaG k gl2 of
+                              Just !d -> mul k b2 + before + d : rest
+                              Nothing -> rest
+                          Nothing -> rest) [] among
+        disjointSorted [] _ = True
+        disjointSorted _ [] = True
+        disjointSorted xs@((x, _) : xr) ys@((y, _) : yr)
+            | x < y     = disjointSorted xr ys
+            | x > y     = disjointSorted xs yr
+            | otherwise = False
+        timesIn = go
+          where
+            go [] _ = Nothing
+            go _ [] = Nothing
+            go ls@((lx, m) : lrest) gs@((gx, n) : grest)
+                | lx < gx = go lrest gs
+                | lx > gx = go ls grest
+                | n == 1 = if m > 0 then Just m else go lrest grest
+                | n == -1 = if m < 0 then Just (negate m) else go lrest grest
+                | m == n = Just 1
+                | (m > 0) == (n > 0)
+                , (q, 0) <- m `quotRem` n = Just q
+                | otherwise = go lrest grest
+        minus left k = go left
+          where
+            go xs [] = xs
+            go [] ((gx, n) : grest) =
+                let !kn = if k == 1 then n else mul k n
+                in (gx, negate kn) : go [] grest
+            go ls@((lx, a) : lrest) gs@((gx, n) : grest)
+                | lx < gx = (lx, a) : go lrest gs
+                | lx > gx =
+                    let !kn = if k == 1 then n else mul k n
+                    in (gx, negate kn) : go ls grest
+                | otherwise =
+                    let !kn = if k == 1 then n else mul k n
+                        !d = a - kn
+                    in if d == 0 then go lrest grest else (lx, d) : go lrest grest
+        fromRanges = go 0
+          where
+            go !acc [] = Just acc
+            go !acc ((vid, k) : rest) = case boundValExact vid k of
+                Just !bv -> go (acc + bv) rest
+                Nothing  -> Nothing
+    boundValExact vid k = case IntMap.lookup vid intsById of
+        Just (CachedRange _ _ _ (Range lo hi)) -> mul k <$> (if k > 0 then lo else hi)
+        Nothing                                -> Nothing
 
 upperLin :: Facts -> Lin -> Maybe Integer
 upperLin facts l = negate <$> lowerLin facts (linScale (-1) l)
+
+-- | Return 'True' if @l <= target@ is provable, stopping as soon as any
+-- candidate upper bound meets @target@.
+upperLinAtMost :: Facts -> Integer -> Lin -> Bool
+upperLinAtMost facts target l = lowerLinAtLeast facts (negate target) (linScale (-1) l)
 
 -- | Derive upper bounds on @target@ expressed solely in terms of @allowed@
 -- variables, using Fourier-Motzkin elimination ('eliminated'). Upper bounds on
@@ -415,7 +1105,7 @@ boundsIn allowed facts@Facts{} target =
         _         -> []
     up l = negate <$> lowerLin facts (linScale (-1) l)
     ordered ls =
-        let least = [ a | a <- ls, all (\b -> a == b || maybe False (<= 0) (up (a `linMinus` b))) ls ]
+        let least = [ a | a <- ls, all (\b -> a == b || upperLinAtMost facts 0 (a `linMinus` b)) ls ]
             rest = List.sortOn (\a -> (abs (linConst a), maybe (1 :: Int, 0) (\hi -> (0, hi)) (up a))) (filter (`notElem` least) ls)
         in least ++ filter (not . Map.null . linVars) rest ++ filter (Map.null . linVars) rest
 
@@ -439,7 +1129,7 @@ provedLower facts l = raise (1 :: Int) (lowerLin facts l)
 provedNonNegative :: Facts -> Lin -> Bool
 provedNonNegative Unreached _ = True
 provedNonNegative facts@Facts{} l0 =
-    maybe False (>= 0) (lowerLin facts l0)
+    lowerLinAtLeast facts 0 l0
     || any (\sys -> isNothing (eliminated (const False) (Lin (linVars (linScale (-1) l)) (negate (linConst l) - 1) : sys)))
            [system (const True) facts (linVars l), system (const False) facts (linVars l)]
   where
@@ -453,7 +1143,7 @@ system :: (Text -> Bool) -> Facts -> Map Text Integer -> [Lin]
 system _ Unreached _ = []
 system noMost facts@Facts{} start = sums ++ concatMap bounds (Set.toList vars)
   where
-    known = [ l | (g, b) <- Map.toList (fIneqs facts), let l = normalise facts (Lin g (negate b)), not (most l) ]
+    known = [ l | (cg, b) <- Map.toList (fIneqs facts), let l = normalise facts (Lin (coeffsMap cg) (negate b)), not (most l) ]
         ++ concat [ [d `linMinus` linVar v, linVar v `linMinus` d] | (v, d0) <- Map.toList (fDefs facts), let d = normalise facts d0 ]
     -- Expand transitively from @start@ through constraints up to @maxVars@.
     (sums, vars) = reach (Map.keysSet start) known
@@ -480,15 +1170,25 @@ eliminated keep = go . tidy
     maxSums = 160
     go ls
         | any contradiction ls = Nothing
-        | otherwise = case [ v | v <- List.nub (concatMap (Map.keys . linVars) ls), not (keep v) ] of
-            []  -> Just ls
-            vs  -> go (tidy (out (List.minimumBy (\a b -> compare (cost a) (cost b)) vs)))
+        | otherwise =
+            let counts = foldl' countLin Map.empty ls
+            in case Map.toList counts of
+                [] -> Just ls
+                cs -> go (tidy (out (fst (List.minimumBy (\(_, (p1, n1)) (_, (p2, n2)) -> compare (p1 * n1) (p2 * n2)) cs))))
       where
-        cost v = let (p, n) = signs v in length p * length n
-        signs v = (filter ((> 0) . coef v) ls, filter ((< 0) . coef v) ls)
+        countLin acc (Lin vs _) = Map.foldlWithKey' addSign acc vs
+        addSign acc v n
+            | keep v = acc
+            | n > 0 = Map.insertWith addPair v (1 :: Int, 0 :: Int) acc
+            | n < 0 = Map.insertWith addPair v (0, 1) acc
+            | otherwise = acc
+        addPair (!a, !b) (!c, !d) = (a + c, b + d)
         out v =
-            let (p, n) = signs v
-            in filter ((== 0) . coef v) ls ++ [ linScale (negate (coef v b)) a `linPlus` linScale (coef v a) b | a <- p, b <- n ]
+            let (p, n, z) = foldl' (\(ps, ns, zs) l -> case compare (coef v l) 0 of
+                    GT -> (l : ps, ns, zs)
+                    LT -> (ps, l : ns, zs)
+                    EQ -> (ps, ns, l : zs)) ([], [], []) ls
+            in z ++ [ linScale (negate (coef v b)) a `linPlus` linScale (coef v a) b | a <- p, b <- n ]
     coef v = Map.findWithDefault 0 v . linVars
     contradiction (Lin vars c) = Map.null vars && c < 0
     -- Divide each inequality by its coefficient GCD, drop tautologies, keep
@@ -499,10 +1199,7 @@ eliminated keep = go . tidy
     trivial (Lin vars c) = Map.null vars && c >= 0
     reduce l@(Lin vars c) = case Map.elems vars of
         [] -> l
-        ks -> let g = foldr1 gcd (map abs ks) in if g <= 1 then l else Lin (Map.map (`div` g) vars) (c `div'` g)
-    -- Floor division preserves soundness over integers: @g * x + c >= 0@
-    -- implies @x + floor(c / g) >= 0@.
-    div' a b = floor (fromIntegral a / fromIntegral b :: Rational)
+        ks -> let g = foldr1 gcd (map abs ks) in if g <= 1 then l else Lin (Map.map (`div` g) vars) (c `div` g)
 
 rangeOfLin :: Facts -> Lin -> Range
 rangeOfLin facts l = Range (low l) (negate <$> low (linScale (-1) l))
@@ -537,74 +1234,95 @@ arrayOrigin v = v <> "#"
 joinFacts :: (Text -> [Lin]) -> Facts -> Facts -> Facts
 joinFacts _ Unreached b = b
 joinFacts _ a Unreached = a
-joinFacts hints a b =
-    let ints = Map.intersectionWith hull (fInts a) (fInts b)
-        linear = Map.mapMaybe id (Map.intersectionWith same (fLinear a) (fLinear b))
-        -- Convert affine equalities @v = w + c@ on either side into candidate
-        -- difference inequalities so bounds survive even when constants differ.
-        made fs = Set.fromList (concat [ [Map.fromList [(v, 1), (w, -1)], Map.fromList [(v, -1), (w, 1)]] | (v, (w, _)) <- Map.toList (fLinear fs) ])
-        -- Substitute across @v = w + c@ in one branch's inequalities when the
-        -- target variable has different intervals across branches (e.g. a
-        -- loop result set to an index on one path and a constant on another).
-        renamed fs = Set.fromList
-            [ Map.insert to n (Map.delete from g)
-            | g <- Map.keys (fIneqs fs)
-            , (v, (w, _)) <- Map.toList (fLinear fs)
-            , (from, to) <- [(w, v), (v, w)]
-            , Map.lookup to (fInts a) /= Map.lookup to (fInts b)
-            , Just n <- [Map.lookup from g]
-            , Map.notMember to g
-            ]
-        -- When a 'noneVar' @z@ is 0 on side @x@ (@v /= k@), lift upper bounds
-        -- @u - v >= b@ to @u - v + (k + 1) * z >= b@ so they can survive the
-        -- join with branch @y@ where @z@ may be 1.
-        lifted x y = Set.fromList
-            [ Map.insert z (k + 1) g
-            | (z, r) <- Map.toList (fInts x)
-            , r == exactly 0
-            , Just (v, k) <- [noneOf z]
-            , Map.member z (fInts y)
-            , g <- Map.singleton v (-1) : [ g' | g' <- Set.toList sums, Map.lookup v g' == Just (-1), Map.notMember z g' ]
-            ]
-        sums = Map.keysSet (fIneqs a) <> Map.keysSet (fIneqs b) <> made a <> made b <> renamed a <> renamed b
-        -- Limit the lower-bound search to the bound already known on the other
-        -- side.
-        ineqs = Map.fromList
-            [ (g, min x y)
-            | g <- Set.toList (sums <> lifted a b <> lifted b a)
-            , let known = Map.lookup g (fIneqs b)
-            , Just x <- [Map.lookup g (fIneqs a) <|> maybe lowA lowAUpTo known (Lin g 0)]
-            , Just y <- [known <|> lowB x (Lin g 0)]
-            ]
-        lowA = lowerLin a
-        lowAUpTo = lowerLinUpTo a
-        lowB = lowerLinUpTo b
-        defs = Map.mapMaybe id (Map.intersectionWith same (fDefs a) (fDefs b))
-        -- Also substitute @w -> v@ for a one-sided link @v = w + c@ when @v@'s
-        -- interval matches on both sides and the other branch relates @v@ and
-        -- @w@; keep the result only if tighter than interval bounds alone.
-        madeOnce fs other = Set.fromList
-            [ Map.insert v n (Map.delete w g)
-            | (v, (w, _)) <- Map.toList (fLinear fs)
-            , Map.lookup v (fInts a) == Map.lookup v (fInts b)
-            , Map.notMember v (fLinear other)
-            , any (\k -> Map.member v k && Map.member w k) (Map.keys (fIneqs other))
-            , g <- Map.keys (fIneqs fs)
-            , Just n <- [Map.lookup w g]
-            , Map.notMember v g
-            ]
-        ranged = fromKnown (Known Map.empty ints linear Map.empty defs)
-        onceMade = Map.fromList
-            [ (g, d)
-            | g <- Set.toList ((madeOnce a b <> madeOnce b a) `Set.difference` sums)
-            , Just x <- [lowA (Lin g 0)]
-            , Just y <- [lowB x (Lin g 0)]
-            , let d = min x y
-            , maybe True (< d) (lowerLin ranged (Lin g 0))
-            ]
-        joined = fromKnown (Known Map.empty ints linear (Map.union ineqs onceMade) defs)
-        pointers = Map.toList (Map.intersectionWith (,) (fPointers a) (fPointers b))
-    in foldl' (joinPointer hints a b) joined pointers
+joinFacts hints a b
+    | isTrue# (reallyUnsafePtrEquality# a b) = a
+    | otherwise =
+        let ints = Map.intersectionWith hull (fInts a) (fInts b)
+            linear = Map.mapMaybe id (Map.intersectionWith same (fLinear a) (fLinear b))
+            -- Convert affine equalities @v = w + c@ on either side into candidate
+            -- difference inequalities so bounds survive even when constants differ.
+            made fs
+                | Map.null (fLinear fs) = Set.empty
+                | otherwise = Set.fromList (concat [ [mkCoeffs (Map.fromList [(v, 1), (w, -1)]), mkCoeffs (Map.fromList [(v, -1), (w, 1)])] | (v, (w, _)) <- Map.toList (fLinear fs) ])
+            -- Substitute across @v = w + c@ in one branch's inequalities when the
+            -- target variable has different intervals across branches (e.g. a
+            -- loop result set to an index on one path and a constant on another).
+            renamed fs
+                | Map.null (fLinear fs) || Map.null (fIneqs fs) = Set.empty
+                | otherwise = Set.fromList
+                    [ mkCoeffs (Map.insert to n (Map.delete from g))
+                    | cg <- Map.keys (fIneqs fs)
+                    , let g = coeffsMap cg
+                    , (v, (w, _)) <- Map.toList (fLinear fs)
+                    , (from, to) <- [(w, v), (v, w)]
+                    , Map.lookup to (fInts a) /= Map.lookup to (fInts b)
+                    , Just n <- [Map.lookup from g]
+                    , Map.notMember to g
+                    ]
+            extraBase = made a <> made b <> renamed a <> renamed b
+            -- When a 'noneVar' @z@ is 0 on side @x@ (@v /= k@), lift upper bounds
+            -- @u - v >= b@ to @u - v + (k + 1) * z >= b@ so they can survive the
+            -- join with branch @y@ where @z@ may be 1.
+            lifted x y =
+                let zeros = [ (z, v, k) | (z, r) <- Map.toList (fInts x), r == exactly 0, Just (v, k) <- [noneOf z], Map.member z (fInts y) ]
+                in if null zeros then Set.empty
+                   else let allSums = Map.keysSet (fIneqs a) <> Map.keysSet (fIneqs b) <> extraBase
+                        in Set.fromList
+                            [ mkCoeffs (Map.insert z (k + 1) g)
+                            | (z, v, k) <- zeros
+                            , g <- Map.singleton v (-1) : [ g' | cg' <- Set.toList allSums, let g' = coeffsMap cg', Map.lookup v g' == Just (-1), Map.notMember z g' ]
+                            ]
+            extraKeys = Set.filter (\cg -> Map.notMember cg (fIneqs a) && Map.notMember cg (fIneqs b)) (extraBase <> lifted a b <> lifted b a)
+            -- Limit the lower-bound search to the bound already known on the other
+            -- side, keeping shared keys directly without lookups or queries.
+            both = Map.intersectionWith min (fIneqs a) (fIneqs b)
+            onlyA = Map.mapMaybeWithKey (\cg x -> min x <$> lowB x (Lin (coeffsMap cg) 0)) (Map.difference (fIneqs a) (fIneqs b))
+            onlyB = Map.mapMaybeWithKey (\cg y -> min y <$> lowAUpTo y (Lin (coeffsMap cg) 0)) (Map.difference (fIneqs b) (fIneqs a))
+            extra = if Set.null extraKeys then Map.empty else Map.fromList
+                [ (cg, min x y)
+                | cg <- Set.toList extraKeys
+                , let l = Lin (coeffsMap cg) 0
+                , Just x <- [lowA l]
+                , Just y <- [lowB x l]
+                ]
+            ineqs = Map.unions [both, onlyA, onlyB, extra]
+            lowA = lowerLin a
+            lowAUpTo = lowerLinUpTo a
+            lowB = lowerLinUpTo b
+            defs = Map.mapMaybe id (Map.intersectionWith same (fDefs a) (fDefs b))
+            -- Also substitute @w -> v@ for a one-sided link @v = w + c@ when @v@'s
+            -- interval matches on both sides and the other branch relates @v@ and
+            -- @w@; keep the result only if tighter than interval bounds alone.
+            madeOnce fs other
+                | Map.null (fLinear fs) || Map.null (fIneqs fs) || Map.null (fIneqs other) = Set.empty
+                | otherwise = Set.fromList
+                    [ mkCoeffs (Map.insert v n (Map.delete w g))
+                    | (v, (w, _)) <- Map.toList (fLinear fs)
+                    , Map.lookup v (fInts a) == Map.lookup v (fInts b)
+                    , Map.notMember v (fLinear other)
+                    , Map.foldrWithKey (\ck _ ok -> let k = coeffsMap ck in (Map.member v k && Map.member w k) || ok) False (fIneqs other)
+                    , cg <- Map.keys (fIneqs fs)
+                    , let g = coeffsMap cg
+                    , Just n <- [Map.lookup w g]
+                    , Map.notMember v g
+                    ]
+            onceKeys = Set.filter (\cg -> Map.notMember cg (fIneqs a) && Map.notMember cg (fIneqs b) && Set.notMember cg extraBase) (madeOnce a b <> madeOnce b a)
+            onceMade
+                | Set.null onceKeys = Map.empty
+                | otherwise =
+                    let ranged = fromKnown (Known Map.empty ints linear Map.empty defs)
+                    in Map.fromList
+                        [ (cg, d)
+                        | cg <- Set.toList onceKeys
+                        , let l = Lin (coeffsMap cg) 0
+                        , Just x <- [lowA l]
+                        , Just y <- [lowB x l]
+                        , let d = min x y
+                        , not (lowerLinAtLeast ranged d l)
+                        ]
+            joined = fromKnown (Known Map.empty ints linear (if Map.null onceMade then ineqs else Map.union ineqs onceMade) defs)
+            pointers = Map.toList (Map.intersectionWith (,) (fPointers a) (fPointers b))
+        in foldl' (joinPointer hints a b) joined pointers
 
 -- | Loop-header join extending 'joinFacts': discovers linear invariants
 -- between variables that change across the first iteration (constant
@@ -632,12 +1350,13 @@ joinLoopFacts hints guesses a b = case joinFacts hints a b of
                 , let step = (x, y, k)
                 ]
             apart = Map.fromList
-                [ (g, min p q)
+                [ (cg, min p q)
                 | (u : ws) <- List.tails moved
                 , w <- ws
                 , (x, y, k) <- steps u w
                 , g <- [Map.fromList [(x, 1), (y, negate k)], Map.fromList [(x, -1), (y, k)]]
-                , Map.notMember g (fIneqs joined)
+                , let cg = mkCoeffs g
+                , Map.notMember cg (fIneqs joined)
                 , Just p <- [lowerLin a (Lin g 0)]
                 -- Constant-sum invariants (@k == -1@) require exact equality
                 -- @p == q@, so avoid capping @q@ at @p@.
@@ -647,13 +1366,16 @@ joinLoopFacts hints guesses a b = case joinFacts hints a b of
             -- Retain caller-supplied loop-step guesses that have a finite
             -- lower bound on both entry and back-edge.
             stepped = Map.fromList
-                [ (g, min p q)
+                [ (cg, min p q)
                 | g <- guesses
-                , Map.notMember g (fIneqs joined)
+                , let cg = mkCoeffs g
+                , Map.notMember cg (fIneqs joined)
                 , Just p <- [lowerLin a (Lin g 0)]
                 , Just q <- [lowerLinUpTo b p (Lin g 0)]
                 ]
-        in withKnown (\k -> k { kIneqs = Map.unions [fIneqs joined, apart, stepped] }) joined
+        in if Map.null apart && Map.null stepped
+           then joined
+           else withKnown (\k -> k { kIneqs = Map.unions [fIneqs joined, apart, stepped] }) joined
     joined -> joined
 
 -- | Join a pointer present on both branches: keep it unchanged if both sides
@@ -715,7 +1437,7 @@ strided _         = False
 
 -- | Return 'True' if @l >= c@ is provable in @facts@.
 atLeast :: Facts -> Lin -> Lin -> Bool
-atLeast facts l c = maybe False (>= 0) (lowerLin facts (l `linMinus` c))
+atLeast facts l c = lowerLinAtLeast facts 0 (l `linMinus` c)
 
 -- | Return 'True' if a pointer offset expression is provably 0.
 atStart :: Facts -> Lin -> Bool
@@ -740,7 +1462,7 @@ keepingEntry _ Unreached joined = joined
 keepingEntry _ _ Unreached = Unreached
 keepingEntry keep before@Facts{} joined@Facts{} = withKnown (\k -> k
     { kInts = Map.restrictKeys (fInts before) kept `Map.union` fInts joined
-    , kIneqs = Map.unionWith max (Map.filterWithKey (\g _ -> Map.keysSet g `Set.isSubsetOf` kept) (fIneqs before)) (fIneqs joined)
+    , kIneqs = Map.unionWith max (Map.filterWithKey (\cg _ -> Map.keysSet (coeffsMap cg) `Set.isSubsetOf` kept) (fIneqs before)) (fIneqs joined)
     }) joined
   where
     kept = keep <> Set.fromList [ z | z <- Map.keys (fInts before), Just (v, _) <- [noneOf z], Set.member v keep ]
@@ -754,7 +1476,7 @@ widenFactsKeeping keep old@Facts{} new@Facts{} = fromKnown Known
     { kPointers = Map.mapMaybe id (Map.intersectionWith pointer (fPointers old) (fPointers new))
     , kInts = Map.restrictKeys (fInts new) keep `Map.union` Map.intersectionWith bound (fInts old) (fInts new)
     , kLinear = Map.mapMaybe id (Map.intersectionWith same (fLinear old) (fLinear new))
-    , kIneqs = Map.filterWithKey (\g _ -> Map.keysSet g `Set.isSubsetOf` keep) (fIneqs new) `Map.union` Map.mapMaybe id (Map.intersectionWith same (fIneqs old) (fIneqs new))
+    , kIneqs = Map.filterWithKey (\cg _ -> Map.keysSet (coeffsMap cg) `Set.isSubsetOf` keep) (fIneqs new) `Map.union` Map.mapMaybe id (Map.intersectionWith same (fIneqs old) (fIneqs new))
     , kDefs = Map.mapMaybe id (Map.intersectionWith same (fDefs old) (fDefs new))
     }
   where
@@ -777,21 +1499,29 @@ same x y = if x == y then Just x else Nothing
 forgetInt :: Text -> Facts -> Facts
 forgetInt _ Unreached = Unreached
 forgetInt v facts
-    | not (mentioned v facts) = facts
+    | not inOther = if Map.member v (fInts facts) then setRange v unknownRange facts else facts
     | otherwise = case Map.lookup v (fLinear facts) of
         Just (w, c) -> moveTo w c
         Nothing -> case [ (x, d) | (x, (r, d)) <- Map.toList (fLinear facts), r == v ] ++ equalities of
             (x, d) : _ -> moveTo x (negate d)
             []         -> eliminateInt v facts
   where
+    inOther = Map.member v (fLinear facts)
+        || Map.foldr (\r ok -> fst r == v || ok) False (fLinear facts)
+        || Map.foldrWithKey (\cg _ ok -> Map.member v (coeffsMap cg) || ok) False (fIneqs facts)
+        || Map.member v (fDefs facts)
+        || Map.foldr (\l ok -> linMentions v l || ok) False (fDefs facts)
+        || Map.foldr (\pt ok -> sizeMentions v (ptBase pt) || ok) False (fPointers facts)
     -- Recover @x = v + d@ from @x - v >= d@ and @v - x >= -d@.
-    equalities =
+    equalities = List.sortOn fst
         [ (x, d)
-        | (g, d) <- Map.toList (fIneqs facts)
-        , [(x, 1)] <- [Map.toList (Map.delete v g)]
+        | (cg, d) <- Map.toList touched
+        , let g = coeffsMap cg
+        , Map.size g == 2
         , Map.lookup v g == Just (-1)
+        , [(x, 1)] <- [Map.toList (Map.delete v g)]
         , x /= v
-        , Map.lookup (Map.fromList [(v, 1), (x, -1)]) (fIneqs facts) == Just (negate d)
+        , Map.lookup (mkCoeffs (Map.fromList [(v, 1), (x, -1)])) touched == Just (negate d)
         ]
     -- Substitute @v = w + c@ everywhere and re-anchor links from @v@ onto @w@.
     moveTo w c =
@@ -812,23 +1542,14 @@ forgetInt v facts
                 , kLinear = Map.mapMaybeWithKey (\y (r, e) -> if y == v || y == w then Nothing
                                                                else if r == v then Just (w, e + c) else Just (r, e)) (fLinear facts)
                 , kIneqs = Map.unionWith max untouched $ Map.fromListWith max
-                    [ (g', negate c')
-                    | (g, b) <- Map.toList touched
-                    , let Lin g' c' = put (Lin g (negate b))
+                    [ (mkCoeffs g', negate c')
+                    | (cg, b) <- Map.toList touched
+                    , let Lin g' c' = put (Lin (coeffsMap cg) (negate b))
                     , not (Map.null g')
                     ]
                 }
         in setRange w wRange moved
-    (touched, untouched) = Map.partitionWithKey (\g _ -> Map.member v g) (fIneqs facts)
-
--- | Return 'True' if variable @v@ appears anywhere in @facts@.
-mentioned :: Text -> Facts -> Bool
-mentioned _ Unreached = False
-mentioned v facts =
-    Map.member v (fInts facts) || Map.member v (fLinear facts) || any ((== v) . fst) (Map.elems (fLinear facts))
-    || any (Map.member v) (Map.keys (fIneqs facts))
-    || Map.member v (fDefs facts) || any (linMentions v) (Map.elems (fDefs facts))
-    || any (sizeMentions v . ptBase) (Map.elems (fPointers facts))
+    (touched, untouched) = Map.partitionWithKey (\cg _ -> Map.member v (coeffsMap cg)) (fIneqs facts)
 
 -- | Maximum coefficient magnitude allowed in inequalities synthesised by
 -- 'eliminateInt' (2 is sufficient for halving patterns).
@@ -846,26 +1567,29 @@ eliminateInt v facts = fromKnown Known
     , kLinear = Map.filter ((/= v) . fst) (Map.delete v (fLinear facts))
     , kDefs = without v (fDefs facts)
     , kIneqs = Map.unionWith max untouched $ Map.fromListWith max $
-        [ (g', b')
-        | (g, b) <- Map.toList touched
+        [ (mkCoeffs g', b')
+        | (g, b) <- touchedList
         , Just (Lin g' b') <- [eliminate (Lin g (negate b))]
         , not (Map.null g')
         ] ++
         -- Pairwise Fourier-Motzkin elimination on @v@ (combining @k1 > 0@ with
         -- @k2 < 0@), reducing by coefficient GCD and rounding the lower bound
         -- up. Cap variable count and coefficients to prevent loop blowup.
-        [ (Map.map (`div` d) g', ceilDiv b' d)
-        | (g1, b1) <- Map.toList touched, Just k1 <- [Map.lookup v g1], k1 > 0
-        , (g2, b2) <- Map.toList touched, Just k2 <- [Map.lookup v g2], k2 < 0
-        , let g' = Map.filter (/= 0) (Map.unionWith (+) (Map.map (* negate k2) (Map.delete v g1)) (Map.map (* k1) (Map.delete v g2)))
-              b' = negate k2 * b1 + k1 * b2
+        [ (mkCoeffs (if d <= 1 then g' else Map.map (`div` d) g'), if d <= 1 then b' else ceilDiv b' d)
+        | (g1, k1, b1) <- posTouched
+        , (g2, k2, b2) <- negTouched
+        , let g' = Map.filter (/= 0) (Map.unionWith (+) (Map.map (* negate k2) g1) (Map.map (* k1) g2))
+              b' = mul (negate k2) b1 + mul k1 b2
               d = List.foldl' gcd 0 (Map.elems g')
         , not (Map.null g'), Map.size g' <= 3
-        , all ((<= mostTimesEliminated) . abs . (`div` d)) g'
+        , all ((<= mostTimesEliminated) . abs . (\c -> if d <= 1 then c else c `div` d)) g'
         ]
     }
   where
-    (touched, untouched) = Map.partitionWithKey (\g _ -> Map.member v g) (fIneqs facts)
+    (touched, untouched) = Map.partitionWithKey (\cg _ -> Map.member v (coeffsMap cg)) (fIneqs facts)
+    touchedList = [ (coeffsMap cg, b) | (cg, b) <- Map.toList touched ]
+    posTouched = [ (Map.delete v g, k, b) | (g, b) <- touchedList, Just k <- [Map.lookup v g], k > 0 ]
+    negTouched = [ (Map.delete v g, k, b) | (g, b) <- touchedList, Just k <- [Map.lookup v g], k < 0 ]
     Range lo hi = Map.findWithDefault unknownRange v (fInts facts)
     -- Replace @v@ in @g >= b@ with its worst-case interval bound.
     eliminate l = case Map.lookup v (linVars l) of
@@ -889,10 +1613,13 @@ eliminateInt v facts = fromKnown Known
     -- @v <= rest - b@ (when @k < 0@).
     bounds k =
         [ if k > 0 then Lin (Map.map negate rest) b else Lin rest (negate b)
-        | (g, b) <- Map.toList touched
-        , Map.lookup v g == Just (signum k)
+        | (g, b) <- List.sortOn fst
+            [ (g, b)
+            | (g, b) <- touchedList
+            , Map.lookup v g == Just (signum k)
+            , Map.size g > 1, Map.size g <= 4
+            ]
         , let rest = Map.delete v g
-        , not (Map.null rest), Map.size rest <= 3
         ]
 
 -- | Forget all facts about a variable (its pointer target, null indicator,
@@ -902,26 +1629,64 @@ forgetVar v = withPointers (Map.delete v) . forgetInt (nullVar v) . forgetInt (o
 
 setRange :: Text -> Range -> Facts -> Facts
 setRange _ _ Unreached = Unreached
-setRange v r (Reached k d)
+setRange v r facts@(Reached k d _)
     -- Contradictory interval makes the program point unreachable.
     | isEmptyRange r = Unreached
+    | cur == next = facts
     -- Reuse 'Derived' unless the singleton value of @v@ changed.
-    | value (Map.lookup v (kInts k)) == value (Just r) = Reached k' d
+    | exactValue cur == exactValue next = Reached k' d (intCache k' d)
     | otherwise = fromKnown k'
   where
+    cur = Map.lookup v (kInts k)
+    next = if r == unknownRange then Nothing else Just r
     k' = k { kInts = if r == unknownRange then Map.delete v (kInts k) else Map.insert v r (kInts k) }
-    value = \case
-        Just (Range (Just lo) (Just hi)) | lo == hi -> Just lo
-        _                                           -> Nothing
+
+exactValue :: Maybe Range -> Maybe Integer
+exactValue = \case
+    Just (Range (Just lo) (Just hi)) | lo == hi -> Just lo
+    _                                           -> Nothing
+
+-- | Intersect multiple variable ranges into 'fInts' in a single pass,
+-- allocating at most one 'Known' and reusing 'Derived' unless a singleton
+-- bound changed.
+addRangeBounds :: [(Text, Range)] -> Facts -> Facts
+addRangeBounds _ Unreached = Unreached
+addRangeBounds updates facts@(Reached k d _) = go (kInts k) False False updates
+  where
+    go !ints !changed !exactChanged []
+        | not changed = facts
+        | exactChanged = fromKnown k'
+        | otherwise = Reached k' d (intCache k' d)
+      where
+        k' = k { kInts = ints }
+    go !ints !changed !exactChanged ((v, canHold) : rest) = case Map.lookup v ints of
+        Just r
+            | r `within` canHold -> go ints changed exactChanged rest
+            | otherwise ->
+                let r' = intersectRange canHold r
+                in if isEmptyRange r' then Unreached
+                   else let ints' = if r' == unknownRange then Map.delete v ints else Map.insert v r' ints
+                            ec = exactChanged || exactValue (Just r) /= exactValue (if r' == unknownRange then Nothing else Just r')
+                        in go ints' True ec rest
+        Nothing
+            | isEmptyRange canHold -> Unreached
+            | canHold == unknownRange -> go ints changed exactChanged rest
+            | otherwise ->
+                let ec = exactChanged || isJust (exactValue (Just canHold))
+                in go (Map.insert v canHold ints) True ec rest
 
 -- | Record the affine equality @v = w + c@ in 'fLinear'.
 setLinear :: Text -> Maybe (Text, Integer) -> Facts -> Facts
 setLinear _ _ Unreached = Unreached
 setLinear v rel facts = case rel of
     -- Flatten chains so @v@ points directly to the root of @w@.
-    Just (w, c) | w /= v -> case Map.lookup w (fLinear facts) of
-        Just (u, d) | u /= v -> withKnown (\k -> k { kLinear = Map.insert v (u, c + d) (kLinear k) }) facts
-        _                    -> withKnown (\k -> k { kLinear = Map.insert v (w, c) (kLinear k) }) facts
+    Just (w, c) | w /= v ->
+        let target = case Map.lookup w (fLinear facts) of
+                Just (u, d) | u /= v -> (u, c + d)
+                _                    -> (w, c)
+        in if Map.lookup v (fLinear facts) == Just target
+           then facts
+           else withKnown (\k -> k { kLinear = Map.insert v target (kLinear k) }) facts
     _ -> facts
 
 -- | Record a linear inequality @l >= 0@ (tightening 'fInts' directly when @l@
@@ -932,7 +1697,11 @@ addIneq l facts = case Map.toList vars of
     []        -> facts
     [(v, 1)]  -> raise v (Just bound) Nothing
     [(v, -1)] -> raise v Nothing (Just (negate bound))
-    _         -> withKnown (\k -> k { kIneqs = Map.insertWith max vars bound (kIneqs k) }) facts
+    _         ->
+        let cg = mkCoeffs vars
+        in case Map.lookup cg (fIneqs facts) of
+            Just old | old >= bound -> facts
+            _                       -> withKnown (\k -> k { kIneqs = Map.insert cg bound (kIneqs k) }) facts
   where
     -- Store @vars >= -c@ un-normalised so it updates when variables move.
     Lin vars c = l
@@ -946,7 +1715,7 @@ addIneq l facts = case Map.toList vars of
 settle :: Text -> Integer -> Facts -> Facts
 settle _ _ Unreached = Unreached
 settle v n facts = foldl' (flip addIneq) (setRange v (exactly n) facts)
-    [ Lin (Map.delete v g) (c * n - b) | (g, b) <- Map.toList (fIneqs facts), Just c <- [Map.lookup v g], Map.size g > 1 ]
+    [ Lin (Map.delete v g) (c * n - b) | (cg, b) <- Map.toList (fIneqs facts), let g = coeffsMap cg, Just c <- [Map.lookup v g], Map.size g > 1 ]
 
 -- | Given @v = w + d@, propagate inequalities mentioning either variable to
 -- the other.
@@ -955,7 +1724,8 @@ equate _ _ _ Unreached = Unreached
 equate v w d facts = foldl' (flip addIneq) facts
     [ Lin (Map.insert to n (Map.delete from g)) (n * shift - b)
     | (from, to, shift) <- [(v, w, d), (w, v, negate d)]
-    , (g, b) <- Map.toList (fIneqs facts)
+    , (cg, b) <- Map.toList (fIneqs facts)
+    , let g = coeffsMap cg
     , Just n <- [Map.lookup from g]
     , Map.notMember to g
     ]
@@ -965,8 +1735,10 @@ equate v w d facts = foldl' (flip addIneq) facts
 setIntLin :: Text -> Lin -> Facts -> Facts
 setIntLin _ _ Unreached = Unreached
 setIntLin v l facts@Facts{} =
-    let defs = without v (fDefs facts)
-        facts' = setRange v (rangeOfLin facts l) (withKnown (\k -> k { kDefs = defs }) facts)
+    let base = if Map.null (fDefs facts) then facts
+               else let defs = without v (fDefs facts)
+                    in if Map.size defs == Map.size (fDefs facts) then facts else withKnown (\k -> k { kDefs = defs }) facts
+        facts' = setRange v (rangeOfLin facts l) base
     in case Map.toList (linVars l) of
         [(w, 1)] -> setLinear v (Just (w, linConst l)) facts'
         []       -> facts'
@@ -1008,13 +1780,20 @@ moveInt v e facts = case Map.findWithDefault unknownRange v (fInts facts) of
         , kLinear = case linVars e of
             vars | Map.null vars -> Map.mapWithKey (shiftLinear (linConst e)) (fLinear facts)
             _ -> Map.filter ((/= v) . fst) (Map.delete v (fLinear facts))
-        , kIneqs = Map.fromListWith max
-            [ (g', b + k * linConst e)
-            | (g, b) <- Map.toList (fIneqs facts)
-            , let k = Map.findWithDefault 0 v g
-            , let Lin g' _ = Lin g 0 `linMinus` linScale k (Lin (linVars e) 0)
-            , not (Map.null g')
-            ]
+        , kIneqs = if Map.null (linVars e)
+            then Map.mapWithKey (\cg b -> case Map.lookup v (coeffsMap cg) of
+                Just k  -> b + mul k (linConst e)
+                Nothing -> b) (fIneqs facts)
+            else let (touched, untouched) = Map.partitionWithKey (\cg _ -> Map.member v (coeffsMap cg)) (fIneqs facts)
+                 in if Map.null touched then untouched
+                    else Map.unionWith max untouched $ Map.fromListWith max
+                        [ (mkCoeffs g', b + mul k (linConst e))
+                        | (cg, b) <- Map.toList touched
+                        , let g = coeffsMap cg
+                              k = Map.findWithDefault 0 v g
+                              Lin g' _ = Lin g 0 `linMinus` linScale k (Lin (linVars e) 0)
+                        , not (Map.null g')
+                        ]
         }
     -- v_old = v - e
     subst l = case Map.lookup v (linVars l) of

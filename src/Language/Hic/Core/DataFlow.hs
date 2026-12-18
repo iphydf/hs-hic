@@ -9,6 +9,7 @@
 {-# LANGUAGE OverloadedStrings      #-}
 {-# LANGUAGE ScopedTypeVariables    #-}
 {-# LANGUAGE TupleSections          #-}
+{-# LANGUAGE TypeApplications       #-}
 
 -- | This module provides a generic framework for forward data flow analysis
 -- on C code, represented by the 'Language.Cimple.Ast'. It includes tools
@@ -133,6 +134,11 @@ class (Eq a, Show a, Monad m, Ord callCtx) => DataFlow m (c :: Type -> Type) l a
     -- header so path-only analysis can be shared across iterations.
     atLoopHead :: c l -> [[C.Node (C.Lexeme l)]] -> a -> a -> a -> m a
     atLoopHead _ _ _ _ = return
+    -- | Whether 'transfer' is deterministic and free of monadic side effects,
+    -- allowing 'fixpoint' to skip re-evaluating a visited block when its entry
+    -- facts have not changed.
+    pureTransfer :: c l -> Bool
+    pureTransfer _ = False
 
 -- | A generic fixpoint solver for forward data flow analysis. This function
 -- iteratively applies the transfer function to each node in the CFG until
@@ -157,14 +163,20 @@ fixpoint ctx funcName (cfg :: CFG l a) =
         descents = 2 :: Int
 
         (heads, order, bodies) = loopStructure cfg
-        loopStmts h = concatMap cfgStmts (mapMaybe (`Map.lookup` cfg) (Set.toList (Map.findWithDefault Set.empty h bodies)))
-        -- Pre-apply 'atLoopHead' once per loop header so instances can share
-        -- path-only analysis across iterations.
+        pureT = pureTransfer @m @c @l @a @callCtx ctx
+        loopStmtsMap = Map.fromSet (\h -> concatMap cfgStmts (mapMaybe (`Map.lookup` cfg) (Set.toList (Map.findWithDefault Set.empty h bodies)))) heads
+        loopStmts h = Map.findWithDefault [] h loopStmtsMap
+        loopPathsMap = Map.fromSet buildLoopPaths heads
+        loopPaths h = Map.findWithDefault [] h loopPathsMap
+        -- Pre-apply loop-header operators once per loop header so instances
+        -- can share AST/path-only analysis across iterations.
         atHeads = Map.fromSet (atLoopHead ctx . loopPaths) heads
+        joinHeads = Map.fromSet (joinLoopHead ctx . loopStmts) heads
+        widenHeads = Map.fromSet (\h -> widenLoop ctx (loopStmts h) (loopPaths h)) heads
         -- Enumerate all simple paths from a loop header back to itself,
         -- returning empty if the loop contains a nested loop or exceeds
         -- 'maxPaths'.
-        loopPaths h = maybe [] (map (concatMap (maybe [] cfgStmts . (`Map.lookup` cfg)))) (walk [h] h)
+        buildLoopPaths h = maybe [] (map (concatMap (maybe [] cfgStmts . (`Map.lookup` cfg)))) (walk [h] h)
           where
             body = Map.findWithDefault Set.empty h bodies
             maxPaths = 64 :: Int
@@ -179,7 +191,7 @@ fixpoint ctx funcName (cfg :: CFG l a) =
             preds | Set.member h heads, (back@(_:_), entry@(_:_)) <- partition ((`Set.member` body) . cfgNodeId) preds -> do
                 before <- joinAll (joinLoop ctx) entry
                 round' <- joinAll (joinLoop ctx) back
-                joinLoopHead ctx (loopStmts h) before round' >>= maybe return (\f -> f before round') (Map.lookup h atHeads)
+                (joinHeads Map.! h) before round' >>= maybe return (\f -> f before round') (Map.lookup h atHeads)
             preds -> joinAll (if Set.member h heads then joinLoop ctx else join ctx) preds
           where
             h = cfgNodeId node
@@ -191,36 +203,45 @@ fixpoint ctx funcName (cfg :: CFG l a) =
         go worklist cfg' changeCounts accumulatedWork widened
             | Just (next, worklist') <- Set.minView worklist, Just currentId <- Map.lookup next blockAt = do
                 let node = lookupOrError "fixpoint" cfg' currentId
-                let timesChanged = Map.findWithDefault 0 currentId changeCounts
-                let widening = timesChanged >= widenAfter && Set.member currentId heads
+                let mTimesChanged = Map.lookup currentId changeCounts
+                let timesChanged = maybe 0 id mTimesChanged
+                let isHead = Set.member currentId heads
+                let widening = timesChanged >= widenAfter && isHead
 
                 joined <- joinedFacts cfg' node
-                inFacts' <- if widening then widenLoop ctx (loopStmts currentId) (loopPaths currentId) (cfgInFacts node) joined else return joined
+                inFacts' <- if widening then (widenHeads Map.! currentId) (cfgInFacts node) joined else return joined
 
-                (outFacts', steps, blockWork) <-
-                    foldM
-                        (\(accFacts, accSteps, accWork) stmt -> do
-                            (newFacts, newWork) <- transfer ctx funcName (cfgNodeId node) (dtrace ("fixpoint fold: accFacts=" <> show accFacts) accFacts) stmt
-                            return (newFacts, newFacts : accSteps, Set.union accWork newWork))
-                        (inFacts', [], Set.empty)
-                        (cfgStmts node)
+                if pureT && maybe False (const True) mTimesChanged && inFacts' == cfgInFacts node
+                    then go worklist' cfg' changeCounts accumulatedWork (widened || widening)
+                    else do
+                        (outFacts', steps, blockWork) <-
+                            foldM
+                                (\(accFacts, accSteps, accWork) stmt -> do
+                                    (newFacts, newWork) <- transfer ctx funcName (cfgNodeId node) (dtrace ("fixpoint fold: accFacts=" <> show accFacts) accFacts) stmt
+                                    return (newFacts, newFacts : accSteps, Set.union accWork newWork))
+                                (inFacts', [], Set.empty)
+                                (cfgStmts node)
 
-                let outFactsChanged = outFacts' /= cfgOutFacts node
-                let cfg'' = dtrace (unlines [ "fixpoint (" <> show funcName <> ", node " <> show currentId <> "):"
-                                            , "  inFacts': " <> show inFacts'
-                                            , "  outFacts': " <> show outFacts'
-                                            , "  old outFacts: " <> show (cfgOutFacts node)
-                                            , "  outFactsChanged: " <> show outFactsChanged
-                                            ]) $ Map.insert currentId (node { cfgInFacts = inFacts', cfgOutFacts = outFacts', cfgSteps = reverse steps }) cfg'
-                let worklist'' = if outFactsChanged
-                        then worklist' <> places (cfgSuccs node)
-                        else worklist'
-                let accumulatedWork' = Set.union accumulatedWork blockWork
-                -- Do not count the initial update from the starting facts as a
-                -- change toward the widening threshold.
-                let changedFromKnown = inFacts' /= cfgInFacts node && cfgInFacts node /= cfgInFacts (lookupOrError "fixpoint" cfg currentId)
-                let timesChanged' = if changedFromKnown then timesChanged + 1 else timesChanged
-                go worklist'' cfg'' (Map.insert currentId timesChanged' changeCounts) accumulatedWork' (widened || widening)
+                        let outFactsChanged = outFacts' /= cfgOutFacts node
+                        let cfg'' = dtrace (unlines [ "fixpoint (" <> show funcName <> ", node " <> show currentId <> "):"
+                                                    , "  inFacts': " <> show inFacts'
+                                                    , "  outFacts': " <> show outFacts'
+                                                    , "  old outFacts: " <> show (cfgOutFacts node)
+                                                    , "  outFactsChanged: " <> show outFactsChanged
+                                                    ]) $ Map.insert currentId (node { cfgInFacts = inFacts', cfgOutFacts = outFacts', cfgSteps = reverse steps }) cfg'
+                        let worklist'' = if outFactsChanged
+                                then worklist' <> places (cfgSuccs node)
+                                else worklist'
+                        let accumulatedWork' = Set.union accumulatedWork blockWork
+                        -- Do not count the initial update from the starting facts as a
+                        -- change toward the widening threshold. Only loop headers
+                        -- consult the counter.
+                        let changedFromKnown = isHead
+                                && maybe False (const True) mTimesChanged
+                                && (pureT || inFacts' /= cfgInFacts node)
+                                && cfgInFacts node /= cfgInFacts (lookupOrError "fixpoint" cfg currentId)
+                        let timesChanged' = if changedFromKnown then timesChanged + 1 else timesChanged
+                        go worklist'' cfg'' (Map.insert currentId timesChanged' changeCounts) accumulatedWork' (widened || widening)
             | widened = descend descents cfg' accumulatedWork
             | otherwise = return (cfg', accumulatedWork)
 
@@ -228,19 +249,23 @@ fixpoint ctx funcName (cfg :: CFG l a) =
         descend n cfg' accumulatedWork
             | n <= 0 = return (cfg', accumulatedWork)
             | otherwise = do
-                (cfg'', work) <- foldM again (cfg', accumulatedWork) order
-                if cfg'' == cfg' then return (cfg'', work) else descend (n - 1) cfg'' work
-        again (cfg', work) nodeId = do
+                (cfg'', work, changed) <- foldM again (cfg', accumulatedWork, False) order
+                if not changed then return (cfg'', work) else descend (n - 1) cfg'' work
+        again (cfg', work, changed) nodeId = do
             let node = lookupOrError "fixpoint" cfg' nodeId
             inFacts' <- joinedFacts cfg' node
-            (outFacts', steps, blockWork) <-
-                foldM
-                    (\(accFacts, accSteps, accWork) stmt -> do
-                        (newFacts, newWork) <- transfer ctx funcName (cfgNodeId node) accFacts stmt
-                        return (newFacts, newFacts : accSteps, Set.union accWork newWork))
-                    (inFacts', [], Set.empty)
-                    (cfgStmts node)
-            return (Map.insert nodeId node { cfgInFacts = inFacts', cfgOutFacts = outFacts', cfgSteps = reverse steps } cfg', Set.union work blockWork)
+            if pureT && inFacts' == cfgInFacts node
+                then return (cfg', work, changed)
+                else do
+                    (outFacts', steps, blockWork) <-
+                        foldM
+                            (\(accFacts, accSteps, accWork) stmt -> do
+                                (newFacts, newWork) <- transfer ctx funcName (cfgNodeId node) accFacts stmt
+                                return (newFacts, newFacts : accSteps, Set.union accWork newWork))
+                            (inFacts', [], Set.empty)
+                            (cfgStmts node)
+                    let nodeChanged = pureT || inFacts' /= cfgInFacts node || outFacts' /= cfgOutFacts node
+                    return (Map.insert nodeId node { cfgInFacts = inFacts', cfgOutFacts = outFacts', cfgSteps = reverse steps } cfg', Set.union work blockWork, changed || nodeChanged)
 
 -- | Identify loop headers (targets of DFS back-edges, which are the only
 -- blocks widened), compute a reverse postorder of all CFG nodes, and map each
